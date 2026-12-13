@@ -7,7 +7,7 @@
 // Uses puppeteer-core from rhwp-studio's node_modules.
 
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -159,10 +159,10 @@ async function converge(peers: Peer[]): Promise<string> {
 
 async function main(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
-  const docPath = join(root, values.blank ? '공동문서.cowork' : '공동문서.hwp');
+  const docPath = join(root, values.blank ? '공동문서.json' : '공동문서.hwp');
   if (!values.blank) copyFileSync(values.doc!, docPath);
   const host = await startHost({
-    ...(values.blank ? { blank: { templatePath: join(repo, 'vendor/rhwp/saved/blank2010.hwp'), savePath: docPath } } : { docPath }),
+    ...(values.blank ? { blank: { template: new Uint8Array(readFileSync(join(repo, 'vendor/rhwp/saved/blank2010.hwp'))), savePath: docPath } } : { docPath }),
     sessionsRoot: join(root, 'sessions'),
     editorDir: join(repo, 'packages/client/dist'),
     joinDir: join(repo, 'packages/join-page'),
@@ -305,7 +305,7 @@ async function main(): Promise<void> {
     await h.page.evaluate(() => (window as Any).__rhwpCowork.session.checkpoint('e2e'));
     await waitFor('highlights reset', async () => (await Promise.all(peers.map(state))).every((s) => s.runs.length === 0));
     const confirmedDir = join(root, '확인본');
-    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.cowork')));
+    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.json')));
     await focusDoc(kim);
     await kim.page.keyboard.press('ArrowDown'); // paragraph 0 belongs to lee now
     await sleep(300);
@@ -319,8 +319,46 @@ async function main(): Promise<void> {
     const saved = await host.hub.save();
     assert.ok(existsSync(saved.path));
     if (values.blank) assert.equal(saved.path, docPath, 'a blank session saves under the chosen name');
-    assert.ok(saved.path.endsWith('.cowork'), 'saved copies never use .hwp (DRM agents encrypt by extension)');
+    assert.ok(saved.path.endsWith('.json'), 'intermediate saves are JSON (DRM agents encrypt documents on write)');
+    assert.ok(readFileSync(saved.path, 'utf8').startsWith('{'));
     console.log('✔ saved', saved.path);
+
+    // "한글 파일로 저장": the final .hwp is the same document
+    const fin = await host.hub.saveFinal();
+    assert.ok(fin.path.endsWith('.hwp') && existsSync(fin.path));
+    console.log('✔ final Hangul file', fin.path);
+
+    // both files open again with the same content: the JSON working copy (continued in place) and the final .hwp
+    const content = (await state(h)).digest.split('\n').slice(1).join('\n');
+    for (const reopen of [saved.path, fin.path]) {
+      const again = await startHost({
+        docPath: reopen,
+        sessionsRoot: join(root, 'sessions2'),
+        outputDir: join(root, 'reopened'),
+        editorDir: join(repo, 'packages/client/dist'),
+        joinDir: join(repo, 'packages/join-page'),
+        port: 0,
+        bind: '127.0.0.1',
+        hostName: '호스트',
+        lanAddress: '127.0.0.1',
+      });
+      try {
+        const p = await open(browser, again.hostUrl.replace(/^http:\/\/[^/]+/, `http://127.0.0.1:${again.port}`), '다시 연 호스트');
+        try {
+          await ready(p);
+          assert.equal((await state(p)).digest.split('\n').slice(1).join('\n'), content, `${reopen} reopens with the same content`);
+        } finally {
+          await p.page.close();
+        }
+        if (reopen === saved.path) {
+          const m = again.hub.store.meta;
+          assert.equal(join(m.outputDir, m.workFile ?? ''), saved.path, 'an opened working copy is continued in place');
+        }
+      } finally {
+        await again.close();
+      }
+    }
+    console.log('✔ the JSON working copy and the final .hwp reopen with the same content');
 
     if (coworkLog.size) console.log('cowork log:\n  ' + [...coworkLog].join('\n  '));
     const errors = peers.flatMap((p) => p.errors).filter((e) => !/favicon|DevTools/.test(e));

@@ -8,6 +8,7 @@ import type { DocInfo } from '../../protocol/src/index.ts';
 import { Auth } from './auth.ts';
 import { CoworkHttp } from './http.ts';
 import { CoworkHub, looksLikeDoc, type HubOptions } from './hub.ts';
+import { decodeSaved, SAVED_EXT } from './saved-file.ts';
 import { DocStore, stamp, type LoadedSession, type SessionMeta } from './store.ts';
 
 export { Auth } from './auth.ts';
@@ -23,10 +24,11 @@ export interface HostOptions {
   resumeDir?: string;
   /**
    * ... or start from a blank document (for PCs whose documents are DRM-encrypted and cannot be
-   * opened). The template is rhwp's own blank document; the working copy is written to `savePath`
-   * itself, which must not exist yet (nothing is ever overwritten).
+   * opened). `template` is rhwp's own blank document (kept in memory: no HWP file is written on the
+   * host until the final save); the working copy (JSON) is written to `savePath` itself, which must not
+   * exist yet (nothing is ever overwritten).
    */
-  blank?: { templatePath: string; savePath: string };
+  blank?: { template: Uint8Array; savePath: string };
   /** Root of the session directories (%LOCALAPPDATA%\rhwp-cowork\sessions). */
   sessionsRoot: string;
   /** Where the working copy and confirmed versions go (default: the document's folder). */
@@ -58,7 +60,7 @@ export interface HostSession {
 
 export function docFormatOf(path: string, bytes: Uint8Array): DocInfo['format'] {
   const ext = extname(path).toLowerCase();
-  // .cowork/.coworkx are our own saved copies (see savedExt); they hold plain HWP/HWPX bytes.
+  // .cowork/.coworkx: plain HWP/HWPX copies written by v0.2.0
   const named = ext === '.hwpx' || ext === '.coworkx' ? 'hwpx' : ext === '.hwp' || ext === '.cowork' ? 'hwp' : null;
   const format = named ?? (looksLikeDoc(bytes, 'hwpx') ? 'hwpx' : 'hwp');
   if (!looksLikeDoc(bytes, format)) {
@@ -67,37 +69,58 @@ export function docFormatOf(path: string, bytes: Uint8Array): DocInfo['format'] 
   return format;
 }
 
+function newId(now: number): string {
+  return `${stamp(now)}-${randomBytes(3).toString('hex')}`;
+}
+
 export function openSession(opts: Pick<HostOptions, 'docPath' | 'resumeDir' | 'blank' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
   if (opts.resumeDir) return DocStore.open(opts.resumeDir);
   if (opts.blank) return openBlankSession(opts.blank, opts.sessionsRoot);
   if (!opts.docPath) throw new Error('docPath, resumeDir or blank is required');
-  const bytes = new Uint8Array(readFileSync(opts.docPath));
+  const path = opts.docPath;
   const now = Date.now();
-  const meta: SessionMeta = {
-    id: `${stamp(now)}-${randomBytes(3).toString('hex')}`,
-    doc: { name: basename(opts.docPath), format: docFormatOf(opts.docPath, bytes) },
-    sourcePath: opts.docPath,
-    outputDir: opts.outputDir ?? dirname(opts.docPath),
-    createdAt: now,
-  };
+  let meta: SessionMeta;
+  let bytes: Uint8Array;
+  if (extname(path).toLowerCase() === `.${SAVED_EXT}`) {
+    // our own intermediate file: the shared document keeps its original name; an opened working copy
+    // is continued in place (backups and confirmed copies start a working copy next to them)
+    const saved = decodeSaved(readFileSync(path, 'utf8'), basename(path));
+    bytes = saved.bytes;
+    meta = {
+      id: newId(now),
+      doc: { name: saved.file.doc.name, format: saved.file.doc.format },
+      sourcePath: path,
+      outputDir: dirname(path),
+      ...(saved.file.kind === 'work' ? { workFile: basename(path) } : {}),
+      createdAt: now,
+    };
+  } else {
+    bytes = new Uint8Array(readFileSync(path));
+    meta = {
+      id: newId(now),
+      doc: { name: basename(path), format: docFormatOf(path, bytes) },
+      sourcePath: path,
+      outputDir: opts.outputDir ?? dirname(path),
+      createdAt: now,
+    };
+  }
   DocStore.create(opts.sessionsRoot, meta, bytes);
   return DocStore.open(join(opts.sessionsRoot, meta.id));
 }
 
 function openBlankSession(blank: NonNullable<HostOptions['blank']>, sessionsRoot: string): LoadedSession {
   const save = blank.savePath;
-  if (extname(save).toLowerCase() !== '.cowork') throw new Error(`${basename(save)}: 새 문서는 .cowork 파일로 저장합니다.`);
+  if (extname(save).toLowerCase() !== `.${SAVED_EXT}`) throw new Error(`${basename(save)}: 새 문서는 .${SAVED_EXT} 파일로 저장합니다.`);
   if (existsSync(save)) throw new Error(`${basename(save)}: 이미 있는 파일입니다. 덮어쓰지 않도록 다른 이름을 골라 주세요.`);
-  const bytes = new Uint8Array(readFileSync(blank.templatePath));
   const now = Date.now();
   const meta: SessionMeta = {
-    id: `${stamp(now)}-${randomBytes(3).toString('hex')}`,
-    doc: { name: basename(save), format: docFormatOf(blank.templatePath, bytes) },
+    id: newId(now),
+    doc: { name: basename(save), format: docFormatOf('blank.hwp', blank.template) },
     outputDir: dirname(save),
     workFile: basename(save),
     createdAt: now,
   };
-  DocStore.create(sessionsRoot, meta, bytes);
+  DocStore.create(sessionsRoot, meta, blank.template);
   return DocStore.open(join(sessionsRoot, meta.id));
 }
 
@@ -119,6 +142,7 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
   });
   hub.on((e) => {
     if (e.t === 'saved') opts.log?.(`saved ${e.path} (seq ${e.seq})`);
+    else if (e.t === 'finalSaved') opts.log?.(`final ${e.path} (seq ${e.seq})`);
     else if (e.t === 'checkpoint') opts.log?.(`checkpoint v${e.info.n} ${e.path ?? ''}`);
     else if (e.t === 'error') opts.log?.(`error: ${e.text}`);
   });

@@ -11,9 +11,12 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
 - Target runtime: Windows 10 LTSC 2019/2021 (offline, standard user, no Edge/WebView2 on 2019). No external CDN or network access at runtime.
 - Never write session authorship/highlights into the HWP file; they live in the authorship layer only.
-- The original document is never overwritten by default (`<name>_공동편집.cowork`, confirmed versions under `확인본/`).
-- Files the host writes never use `.hwp`/`.hwpx` (DRM agents encrypt by extension and rhwp cannot read encrypted files):
-  `.cowork` for HWP, `.coworkx` for HWPX (`savedExt` in `packages/server/src/store.ts`); both are accepted as inputs.
+- The original document is never overwritten by default (`<name>_공동편집.json`, confirmed versions under `확인본/`).
+- Intermediate files the host writes (working copy, backups, confirmed copies, session base) never contain raw HWP/HWPX:
+  DRM agents encrypt documents on write (by extension and by content) and rhwp cannot read encrypted files. They are JSON with
+  the document base64 inside (`packages/server/src/saved-file.ts`) and can be opened again. The `.hwp`/`.hwpx` file is written
+  only as the final copy on request (`DocStore.saveFinal`, share panel "한글 파일로 저장", end-of-session option).
+  The blank template is bundled into the desktop main bundle (esbuild binary loader), not shipped as a file.
 
 ## Layout
 - `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.
@@ -47,5 +50,5 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   Type-check: `npm run typecheck:client` (needs `vendor/rhwp/pkg`).
 - New HwpDocument methods after an rhwp upgrade: classify them in `packages/client/src/op-catalog.ts` (unknown mutations fall back to
   class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
-- Dev host: `npm run host -- <doc.hwp>` or `npm run host -- --new <new.cowork>` (blank document; serves `packages/client/dist`, prints host and invite URLs).
+- Dev host: `npm run host -- <doc.hwp>` or `npm run host -- --new <new.json>` (blank document; serves `packages/client/dist`, prints host and invite URLs).
 - A local Node 24 may live in the git-ignored `.tools/node/bin` (survives reboots, unlike temp dirs).

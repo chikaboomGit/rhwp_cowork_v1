@@ -215,11 +215,20 @@ export class SharePanel {
         if (r.ok) window.dispatchEvent(new CustomEvent('cowork-toast', { detail: `저장했습니다: ${String(r.path)}` }));
       }),
     );
+    const ext = this.session.doc?.format ?? 'hwp';
+    const final = h('button', { type: 'button', textContent: '한글 파일로 저장', title: `최종본을 .${ext} 파일로 저장합니다 (보안 프로그램이 암호화할 수 있음)` });
+    final.addEventListener('click', () =>
+      void this.act('final', {}, (r) => {
+        if (r.ok) window.dispatchEvent(new CustomEvent('cowork-toast', { detail: `한글 파일로 저장했습니다: ${String(r.path)}` }));
+      }),
+    );
     const end = h('button', { type: 'button', textContent: '세션 종료' });
     end.addEventListener('click', () => {
-      if (confirm('문서를 저장하고 공동편집을 끝낼까요? 모든 참여자의 연결이 끊어집니다.')) void this.act('end', {});
+      if (!confirm('문서를 저장하고 공동편집을 끝낼까요? 모든 참여자의 연결이 끊어집니다.')) return;
+      const withFinal = confirm(`최종본을 한글 파일(.${ext})로도 저장할까요?\n[확인] 한글 파일로도 저장  [취소] 중간 저장 파일(.json)만`);
+      void this.act('end', { final: withFinal });
     });
-    sec.append(h('div', { cls: 'rc-row' }, save, end));
+    sec.append(h('div', { cls: 'rc-row' }, save, final, end));
     if (s.saved) sec.append(h('p', { cls: 'rc-muted' }, `마지막 저장: ${time(s.saved.ts)} — ${s.saved.path}`));
     return sec;
   }

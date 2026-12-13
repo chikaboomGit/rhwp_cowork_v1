@@ -4,38 +4,36 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { docFormatOf, openSession } from '../../packages/server/src/index.ts';
-import { savedExt } from '../../packages/server/src/store.ts';
+import { decodeSaved, encodeSaved } from '../../packages/server/src/saved-file.ts';
 
 // minimal OLE compound file signature: enough for looksLikeDoc('hwp')
 const HWP = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 5, 5, 5]);
+const ZIP = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
 
-test('blank sessions start from the template and save under the chosen name', () => {
+test('blank sessions start from the template and save under the chosen name (JSON)', () => {
   const root = mkdtempSync(join(tmpdir(), 'cowork-blank-'));
   try {
-    const templatePath = join(root, 'blank2010.hwp');
-    writeFileSync(templatePath, HWP);
     const sessionsRoot = join(root, 'sessions');
+    const blank = (savePath: string) => openSession({ blank: { template: HWP, savePath }, sessionsRoot });
 
     // never overwrite: an existing file is refused
-    const taken = join(root, '회의록.cowork');
+    const taken = join(root, '회의록.json');
     writeFileSync(taken, 'x');
-    assert.throws(() => openSession({ blank: { templatePath, savePath: taken }, sessionsRoot }), /이미 있는 파일/);
+    assert.throws(() => blank(taken), /이미 있는 파일/);
     rmSync(taken);
-    // document extensions are refused: DRM agents encrypt files saved as .hwp/.hwpx
-    for (const name of ['새 문서.hwp', '새 문서.hwpx']) {
-      assert.throws(() => openSession({ blank: { templatePath, savePath: join(root, name) }, sessionsRoot }), /\.cowork/);
-    }
+    // document extensions are refused: DRM agents encrypt documents when they are written
+    for (const name of ['새 문서.hwp', '새 문서.hwpx', '새 문서.cowork']) assert.throws(() => blank(join(root, name)), /\.json/);
 
-    const savePath = join(root, '회의록.cowork');
-    const s = openSession({ blank: { templatePath, savePath }, sessionsRoot });
-    assert.equal(s.meta.doc.name, '회의록.cowork');
+    const savePath = join(root, '회의록.json');
+    const s = blank(savePath);
+    assert.equal(s.meta.doc.name, '회의록.json');
     assert.equal(s.meta.doc.format, 'hwp');
     assert.deepEqual(s.baseBytes, HWP);
     assert.equal(existsSync(savePath), false, 'nothing is written before the first save');
 
-    const written = s.store.saveWorkingCopy(new Uint8Array([...HWP, 7]), Date.now());
+    const written = s.store.saveWorkingCopy(new Uint8Array([...HWP, 7]), Date.now(), 3);
     assert.equal(written, savePath, 'the working copy is the chosen file itself');
-    assert.equal(readFileSync(savePath).at(-1), 7);
+    assert.equal(decodeSaved(readFileSync(savePath, 'utf8'), 'x').bytes.at(-1), 7);
 
     // resuming keeps the file name (the file now exists, which is fine for our own session)
     const again = openSession({ resumeDir: s.store.dir, sessionsRoot });
@@ -45,11 +43,41 @@ test('blank sessions start from the template and save under the chosen name', ()
   }
 });
 
-test('saved copies use .cowork/.coworkx and can be opened again', () => {
-  assert.equal(savedExt('hwp'), 'cowork');
-  assert.equal(savedExt('hwpx'), 'coworkx');
+test('an opened working copy (.json) is continued in place; other saved files start a new one', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-json-'));
+  try {
+    const sessionsRoot = join(root, 'sessions');
+    const work = join(root, '보고서_공동편집.json');
+    writeFileSync(work, encodeSaved('work', { name: '보고서.hwpx', format: 'hwpx' }, 9, Date.now(), ZIP));
+    const s = openSession({ docPath: work, sessionsRoot, outputDir: join(root, 'elsewhere') });
+    assert.deepEqual(s.meta.doc, { name: '보고서.hwpx', format: 'hwpx' }, 'the original name and format are kept');
+    assert.deepEqual(s.baseBytes, ZIP);
+    assert.equal(s.store.saveWorkingCopy(ZIP, Date.now()), work);
+
+    const confirmed = join(root, '보고서_확인v1_20261214-1000.json');
+    writeFileSync(confirmed, encodeSaved('confirmed', { name: '보고서.hwpx', format: 'hwpx' }, 9, Date.now(), ZIP, { n: 1, byName: '김' }));
+    const c = openSession({ docPath: confirmed, sessionsRoot });
+    assert.equal(c.store.saveWorkingCopy(ZIP, Date.now()), join(root, '보고서_공동편집.json'));
+
+    const junk = join(root, 'package.json');
+    writeFileSync(junk, '{"name":"x"}');
+    assert.throws(() => openSession({ docPath: junk, sessionsRoot }), /공동편집 저장 파일이 아닙니다/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('saved files hold the document base64 inside JSON, never raw document bytes', () => {
+  const text = encodeSaved('work', { name: '회의록.hwp', format: 'hwp' }, 1, 0, HWP);
+  assert.ok(text.startsWith('{'));
+  assert.ok(!text.includes('ÐÏ'), 'no OLE signature');
+  const back = decodeSaved(text, 'x.json');
+  assert.deepEqual(back.bytes, HWP);
+  assert.equal(back.file.doc.format, 'hwp');
+  // a damaged document inside is refused
+  assert.throws(() => decodeSaved(text.replace(/"document": "[^"]+"/, '"document": "AAAA"'), 'x.json'), /손상/);
+  // v0.2.0 copies (.cowork/.coworkx) are plain documents and still open
   assert.equal(docFormatOf('회의록_공동편집.cowork', HWP), 'hwp');
-  const ZIP = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
   assert.equal(docFormatOf('회의록_공동편집.coworkx', ZIP), 'hwpx');
 });
 

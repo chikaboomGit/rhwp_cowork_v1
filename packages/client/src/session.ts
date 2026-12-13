@@ -348,6 +348,11 @@ export class CoworkSession {
     this.send({ t: 'save' });
   }
 
+  /** Admins: write the final .hwp/.hwpx on the host (intermediate saves are JSON). */
+  saveFinal(): void {
+    this.send({ t: 'saveFinal' });
+  }
+
   attribution(): AttributionLayer | null {
     return this.sync ? this.sync.displayLayer() : null;
   }

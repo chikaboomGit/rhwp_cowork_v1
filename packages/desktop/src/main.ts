@@ -4,7 +4,7 @@
 //                shortcuts reach the editor because the app has no menu accelerators)
 //
 //   rhwp-cowork.exe                      start screen
-//   rhwp-cowork.exe 문서.hwp              host mode with that document (.hwp/.hwpx/.cowork/.coworkx)
+//   rhwp-cowork.exe 문서.hwp              host mode with that document (.hwp/.hwpx, or a saved .json)
 //   rhwp-cowork.exe rhwp-cowork://join?u=http%3A%2F%2F192.168.0.10%3A7700%2Fj%2F...
 //   rhwp-cowork.exe http://192.168.0.10:7700/j/<token>
 //   rhwp-cowork.exe --firewall           add an inbound firewall rule (run as administrator)
@@ -29,6 +29,9 @@ import {
 } from 'electron';
 import { DocStore, startHost, type HostSession } from '../../server/src/index.ts';
 import { joinUrlOf, PROTOCOL } from './links.ts';
+// rhwp's own blank document (what rhwp-studio's "new document" uses), bundled into main.cjs:
+// no .hwp file is unpacked to disk, where a DRM agent could encrypt it.
+import BLANK_TEMPLATE from '../../../vendor/rhwp/saved/blank2010.hwp';
 
 const DEV = !app.isPackaged;
 
@@ -44,9 +47,11 @@ interface Settings {
   devTools: boolean;
   /** Where the working copy goes; default: next to the document. */
   outputDir?: string;
+  /** Default of "also save as a Hangul file (.hwp/.hwpx)" when the session ends. */
+  finalOnEnd: boolean;
 }
 
-const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false };
+const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false, finalOnEnd: true };
 
 /** Folder of the portable exe (settings file lives next to it), else the user data folder. */
 function settingsPath(): string {
@@ -62,6 +67,7 @@ function loadSettings(): Settings {
     s.port = num(s.port, DEFAULTS.port, 1024, 65535);
     s.inviteMinutes = num(s.inviteMinutes, DEFAULTS.inviteMinutes, 30, 1440);
     s.maxParticipants = num(s.maxParticipants, DEFAULTS.maxParticipants, 1, 200);
+    s.finalOnEnd = s.finalOnEnd !== false;
     return s;
   } catch {
     return { ...DEFAULTS };
@@ -79,8 +85,6 @@ function resourcePath(...p: string[]): string {
 
 const editorDir = () => (DEV ? resourcePath('client', 'dist') : resourcePath('editor'));
 const joinDir = () => resourcePath('join-page');
-/** rhwp's own blank document (what rhwp-studio's "new document" uses). */
-const blankTemplate = () => (DEV ? resourcePath('..', 'vendor', 'rhwp', 'saved', 'blank2010.hwp') : resourcePath('templates', 'blank.cowork'));
 const startPage = () => join(app.getAppPath(), 'start', 'start.html');
 const sessionsRoot = () => join(app.getPath('userData'), 'sessions');
 const recentFile = () => join(app.getPath('userData'), 'recent.json');
@@ -127,7 +131,7 @@ function parseLaunch(argv: string[]): Launch {
     const url = joinUrlOf(a);
     if (url) return { t: 'join', url };
     const ext = extname(a).toLowerCase();
-    if (['.hwp', '.hwpx', '.cowork', '.coworkx'].includes(ext) && existsSync(a)) return { t: 'host', doc: a };
+    if (['.hwp', '.hwpx', '.json', '.cowork', '.coworkx'].includes(ext) && existsSync(a)) return { t: 'host', doc: a };
   }
   return { t: 'start' };
 }
@@ -140,6 +144,9 @@ let hostWin: BrowserWindow | null = null;
 let host: HostSession | null = null;
 let tray: Tray | null = null;
 let quitting = false;
+/** "Also save as a Hangul file" when the session ends (the close dialog's checkbox; the tray and quitting use it too). */
+let finalOnEnd = settings.finalOnEnd;
+let closeAsked = false;
 
 function baseWebPreferences() {
   return {
@@ -241,7 +248,7 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
     host = await startHost({
       docPath: opts.doc,
       resumeDir: opts.resumeDir,
-      blank: opts.blankSavePath ? { templatePath: blankTemplate(), savePath: opts.blankSavePath } : undefined,
+      blank: opts.blankSavePath ? { template: BLANK_TEMPLATE, savePath: opts.blankSavePath } : undefined,
       sessionsRoot: sessionsRoot(),
       outputDir: settings.outputDir,
       editorDir: editorDir(),
@@ -265,17 +272,26 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
   hostWin.on('close', (e) => {
     if (quitting || !host) return;
     e.preventDefault();
-    const choice = dialog.showMessageBoxSync(hostWin!, {
-      type: 'question',
-      title: 'rhwp 공동편집',
-      message: '공동편집 창을 닫습니다.',
-      detail: '세션을 끝내면 문서를 저장하고 모든 참여자의 연결이 끊어집니다.\n트레이로 보내면 다른 사람들은 계속 편집할 수 있습니다.',
-      buttons: ['세션 종료(저장)', '트레이로 계속 실행', '취소'],
-      defaultId: 0,
-      cancelId: 2,
-    });
-    if (choice === 0) void endHosting();
-    else if (choice === 1) toTray();
+    if (closeAsked) return;
+    closeAsked = true;
+    void dialog
+      .showMessageBox(hostWin!, {
+        type: 'question',
+        title: 'rhwp 공동편집',
+        message: '공동편집 창을 닫습니다.',
+        detail: '세션을 끝내면 문서를 저장하고 모든 참여자의 연결이 끊어집니다.\n트레이로 보내면 다른 사람들은 계속 편집할 수 있습니다.',
+        buttons: ['세션 종료(저장)', '트레이로 계속 실행', '취소'],
+        defaultId: 0,
+        cancelId: 2,
+        checkboxLabel: `최종본을 한글 파일(.${host.hub.doc.format})로도 저장`,
+        checkboxChecked: finalOnEnd,
+      })
+      .then(({ response, checkboxChecked }) => {
+        closeAsked = false;
+        finalOnEnd = checkboxChecked;
+        if (response === 0) void endHosting();
+        else if (response === 1) toTray();
+      });
   });
 }
 
@@ -300,9 +316,9 @@ function toTray(): void {
 async function endHosting(): Promise<void> {
   const h = host;
   if (!h) return;
-  let result: { path?: string; error?: string } = {};
+  let result: { path?: string; finalPath?: string; error?: string } = {};
   try {
-    result = await h.hub.end();
+    result = await h.hub.end({ final: finalOnEnd });
   } catch (err) {
     result = { error: (err as Error).message };
   }
@@ -315,38 +331,45 @@ async function endHosting(): Promise<void> {
   await dialog.showMessageBox({
     type: result.error ? 'warning' : 'info',
     title: 'rhwp 공동편집',
-    message: result.error ? '세션을 끝냈지만 마지막 저장에 실패했습니다.' : '공동편집을 끝냈습니다.',
-    detail: result.error ? `${result.error}\n\n이전 세션 복구로 다시 열 수 있습니다.` : `저장: ${result.path ?? ''}`,
+    message: result.error ? '세션을 끝냈지만 저장에 실패했습니다.' : '공동편집을 끝냈습니다.',
+    detail: [
+      result.path ? `저장(중간 저장 파일): ${result.path}` : '',
+      result.finalPath ? `한글 파일: ${result.finalPath}` : '',
+      result.error ? `${result.error}\n\n이전 세션 복구로 다시 열 수 있습니다.` : '',
+    ]
+      .filter(Boolean)
+      .join('\n'),
   });
   win?.destroy();
-  if (result.path && !result.error) shell.showItemInFolder(result.path);
+  const shown = result.finalPath ?? result.path;
+  if (shown) shell.showItemInFolder(shown);
   showStart();
 }
 
 /**
  * Where a session started from a blank document is saved. Used on PCs whose documents are
  * DRM-encrypted (rhwp cannot read them). Existing files are never chosen: nothing is overwritten.
- * The extension is .cowork, not .hwp: DRM agents encrypt files saved under document extensions.
+ * The file is JSON (the document base64 inside), not .hwp: DRM agents encrypt documents when they are written.
  */
 async function chooseBlankSavePath(): Promise<string | null> {
   const day = new Date();
   const ymd = `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}`;
   const dir = settings.outputDir ?? app.getPath('documents');
-  let suggestion = join(dir, `공동편집 문서_${ymd}.cowork`);
-  for (let i = 2; existsSync(suggestion); i++) suggestion = join(dir, `공동편집 문서_${ymd} (${i}).cowork`);
+  let suggestion = join(dir, `공동편집 문서_${ymd}.json`);
+  for (let i = 2; existsSync(suggestion); i++) suggestion = join(dir, `공동편집 문서_${ymd} (${i}).json`);
   for (;;) {
     const parent = startWin && !startWin.isDestroyed() ? startWin : undefined;
     const options: SaveDialogOptions = {
       title: '빈 문서로 시작 — 저장할 위치와 이름',
       defaultPath: suggestion,
       buttonLabel: '시작',
-      filters: [{ name: '공동편집 문서', extensions: ['cowork'] }],
+      filters: [{ name: '공동편집 저장 파일', extensions: ['json'] }],
       properties: ['showOverwriteConfirmation'],
     };
     const r = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options);
     if (r.canceled || !r.filePath) return null;
     const ext = extname(r.filePath).toLowerCase();
-    const path = ext === '.cowork' ? r.filePath : ext === '.hwp' ? `${r.filePath.slice(0, -4)}.cowork` : `${r.filePath}.cowork`;
+    const path = ext === '.json' ? r.filePath : ext === '.hwp' ? `${r.filePath.slice(0, -4)}.json` : `${r.filePath}.json`;
     if (!existsSync(path)) return path;
     await dialog.showMessageBox({
       type: 'warning',
@@ -421,7 +444,10 @@ function registerIpc(): void {
     if (!fromStartPage(e)) return false;
     const r = await dialog.showOpenDialog(startWin!, {
       title: '공동편집할 문서 열기',
-      filters: [{ name: '한글 문서', extensions: ['hwp', 'hwpx', 'cowork', 'coworkx'] }],
+      filters: [
+        { name: '한글 문서, 공동편집 저장 파일', extensions: ['hwp', 'hwpx', 'json'] },
+        { name: '공동편집 저장 파일(이전 버전)', extensions: ['cowork', 'coworkx'] },
+      ],
       properties: ['openFile'],
     });
     if (r.canceled || !r.filePaths[0]) return false;
@@ -500,7 +526,7 @@ if (launch.t === 'firewall') {
       const h = host;
       host = null;
       void h.hub
-        .end()
+        .end({ final: finalOnEnd })
         .catch(() => undefined)
         .then(() => h.close())
         .finally(() => app.exit(0));

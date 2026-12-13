@@ -69,6 +69,7 @@ export const DEFAULT_HUB_OPTIONS: HubOptions = {
 export type HubEvent =
   | { t: 'users' }
   | { t: 'saved'; path: string; seq: number }
+  | { t: 'finalSaved'; path: string; seq: number }
   | { t: 'checkpoint'; info: CheckpointInfo; path?: string }
   | { t: 'error'; text: string };
 
@@ -382,6 +383,13 @@ export class CoworkHub {
           (e: Error) => this.notice(userId, 'error', `저장하지 못했습니다: ${e.message}`),
         );
         return;
+      case 'saveFinal':
+        if (!this.isAdmin(userId)) return this.notice(userId, 'warn', '관리자만 저장할 수 있습니다.');
+        this.saveFinal().then(
+          (r) => this.notice(userId, 'info', `한글 파일로 저장했습니다: ${r.path}`),
+          (e: Error) => this.notice(userId, 'error', `한글 파일로 저장하지 못했습니다: ${e.message}`),
+        );
+        return;
       case 'snapshotError':
         if (this.snap && this.snap.reqId === msg.reqId && this.snap.provider === userId) this.nextProvider();
         return;
@@ -674,7 +682,7 @@ export class CoworkHub {
     this.store.writeBase(seq, bytes, this.seqr.baseAttribution.toJSON(), this.seqr.since(seq));
     try {
       const ts = this.now();
-      const path = this.store.saveWorkingCopy(bytes, ts);
+      const path = this.store.saveWorkingCopy(bytes, ts, seq);
       this.lastSaved = { path, seq, ts };
       this.emit({ t: 'saved', path, seq });
     } catch (err) {
@@ -708,6 +716,20 @@ export class CoworkHub {
     if (r.seq < target) r = await this.requestSnapshot();
     if (!this.lastSaved) throw new Error('저장 파일을 쓰지 못했습니다.');
     return { path: this.lastSaved.path, seq: r.seq };
+  }
+
+  /**
+   * "한글 파일로 저장": save (the working copy stays JSON), then write the same snapshot as the
+   * final .hwp/.hwpx file. That file may be encrypted by a DRM agent; this program never reads it again.
+   */
+  async saveFinal(): Promise<{ path: string; seq: number }> {
+    const r = await this.save();
+    // after save() the base is the snapshot it wrote (adoptBase), unless a newer one replaced it meanwhile
+    if (this.seqr.baseSeq < r.seq) throw new Error('저장한 문서를 찾을 수 없습니다.');
+    const seq = this.seqr.baseSeq;
+    const path = this.store.saveFinal(this.baseBytes, this.now());
+    this.emit({ t: 'finalSaved', path, seq });
+    return { path, seq };
   }
 
   // ----------------------------------------------------------- checkpoint
@@ -745,7 +767,7 @@ export class CoworkHub {
       const ts = this.now();
       let path: string | undefined;
       try {
-        path = this.store.saveConfirmed(r.bytes, n, ts);
+        path = this.store.saveConfirmed(r.bytes, n, ts, r.seq, { n, byName, ...(f.memo ? { memo: f.memo } : {}) });
       } catch (err) {
         this.notice(by, 'error', `확인본 파일을 쓰지 못했습니다: ${(err as Error).message}`);
       }
@@ -844,9 +866,9 @@ export class CoworkHub {
     this.emit({ t: 'users' });
   }
 
-  /** Save (when possible) and close every connection. */
-  async end(): Promise<{ path?: string; error?: string }> {
-    let out: { path?: string; error?: string } = {};
+  /** Save (when possible) and close every connection. `final`: also write the .hwp/.hwpx file. */
+  async end(opts: { final?: boolean } = {}): Promise<{ path?: string; finalPath?: string; error?: string }> {
+    let out: { path?: string; finalPath?: string; error?: string } = {};
     if (this.seqr.seq !== this.seqr.baseSeq || !this.lastSaved) {
       try {
         out = { path: (await this.save()).path };
@@ -855,6 +877,13 @@ export class CoworkHub {
       }
     } else {
       out = { path: this.lastSaved.path };
+    }
+    if (opts.final && !out.error) {
+      try {
+        out.finalPath = (await this.saveFinal()).path;
+      } catch (err) {
+        out.error = `한글 파일로 저장하지 못했습니다: ${(err as Error).message}`;
+      }
     }
     this.ended = true;
     if (!out.error) this.store.markEnded(this.now());

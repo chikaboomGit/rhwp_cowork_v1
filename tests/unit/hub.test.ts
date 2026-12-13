@@ -15,6 +15,7 @@ import {
 } from '../../packages/protocol/src/index.ts';
 import { Auth, type Participant } from '../../packages/server/src/auth.ts';
 import { CoworkHub, type HubConn, type HubOptions } from '../../packages/server/src/hub.ts';
+import { decodeSaved } from '../../packages/server/src/saved-file.ts';
 import { DocStore } from '../../packages/server/src/store.ts';
 import { capInsert, capSplit, FakeDoc } from './helpers/fake-doc.ts';
 
@@ -176,10 +177,23 @@ test('save asks the host for a snapshot, writes the working copy and compacts', 
     s.answerSnapshot(kim, HWP(7));
     const r = await saving;
     assert.equal(r.seq, 2);
-    assert.ok(r.path.endsWith('보고서_공동편집.cowork'), 'never .hwp: DRM agents encrypt by extension');
-    assert.deepEqual(new Uint8Array(readFileSync(r.path)), HWP(7));
+    assert.ok(r.path.endsWith('보고서_공동편집.json'), 'intermediate saves are JSON: DRM agents encrypt documents on write');
+    const text = readFileSync(r.path, 'utf8');
+    assert.ok(text.startsWith('{'), 'no HWP signature at the start of the file');
+    const saved = decodeSaved(text, 'x.json');
+    assert.deepEqual(saved.bytes, HWP(7));
+    assert.deepEqual([saved.file.kind, saved.file.seq, saved.file.doc.name], ['work', 2, '보고서.hwp']);
     assert.equal(readdirSync(join(s.out, '보고서_공동편집_백업')).length, 1);
     assert.equal(s.hub.baseSeq, 2);
+    assert.ok(existsSync(join(s.sessions, 's1', 'base.b64')) && !existsSync(join(s.sessions, 's1', 'base.bin')), 'no raw HWP in the session folder');
+
+    // the final Hangul file is written only on request, never over an existing file
+    const fin = await s.hub.saveFinal();
+    assert.match(fin.path, /보고서_최종_\d{8}-\d{4}\.hwp$/);
+    assert.deepEqual(new Uint8Array(readFileSync(fin.path)), HWP(7));
+    const fin2 = await s.hub.saveFinal();
+    assert.notEqual(fin2.path, fin.path);
+    assert.match(fin2.path, /보고서_최종_\d{8}-\d{4}( \(2\))?\.hwp$/);
 
     const reopened = DocStore.open(join(s.sessions, 's1'));
     assert.equal(reopened.baseSeq, 2);
@@ -267,7 +281,10 @@ test('checkpoint freezes everyone, writes the confirmed copy and resets highligh
 
     const files = readdirSync(join(s.out, '확인본'));
     assert.equal(files.length, 1);
-    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.cowork$/);
+    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.json$/);
+    const confirmed = decodeSaved(readFileSync(join(s.out, '확인본', files[0]!), 'utf8'), files[0]!);
+    assert.deepEqual(confirmed.file.checkpoint, { n: 1, byName: confirmed.file.checkpoint!.byName, memo: '1차 검토' });
+    assert.deepEqual(confirmed.bytes, HWP(3));
     const reset = kim.c.last('op')!.entry;
     assert.equal(reset.seq, 2);
     assert.deepEqual(reset.batch.steps[0]!.effects, [{ t: 'reset' }]);

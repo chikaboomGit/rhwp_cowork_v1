@@ -7,7 +7,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 
 const desktop = resolve(import.meta.dirname, '..', 'packages', 'desktop');
-const common = { bundle: true, platform: 'node', format: 'cjs', target: 'node22', sourcemap: false, legalComments: 'none', external: ['electron'], logLevel: 'info' };
+const common = { loader: { '.hwp': 'binary' }, bundle: true, platform: 'node', format: 'cjs', target: 'node22', sourcemap: false, legalComments: 'none', external: ['electron'], logLevel: 'info' };
 
 await build({ ...common, entryPoints: [resolve(desktop, 'src/main.ts')], outfile: resolve(desktop, 'dist/main.cjs') });
 await build({ ...common, entryPoints: [resolve(desktop, 'src/preload.ts')], outfile: resolve(desktop, 'dist/preload.cjs') });

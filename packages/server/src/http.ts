@@ -435,6 +435,12 @@ export class CoworkHttp {
         } catch (err) {
           return json(res, 200, { ok: false, error: (err as Error).message });
         }
+      case 'final':
+        try {
+          return json(res, 200, { ok: true, ...(await this.hub.saveFinal()) });
+        } catch (err) {
+          return json(res, 200, { ok: false, error: (err as Error).message });
+        }
       case 'checkpoint': {
         const host = this.hub.auth.all().find((p) => p.role === 'host');
         if (!host || !this.hub.isConnected(host.id)) return json(res, 200, { ok: false, error: '호스트 편집기가 연결되어 있지 않습니다.' });
@@ -442,7 +448,7 @@ export class CoworkHttp {
         return json(res, 200, { ok: true });
       }
       case 'end':
-        return json(res, 200, { ok: true, ...(await this.hub.end()) });
+        return json(res, 200, { ok: true, ...(await this.hub.end({ final: body.final === true })) });
       default:
         return json(res, 404, { ok: false });
     }
