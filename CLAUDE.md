@@ -21,7 +21,8 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`.
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`), bundled with esbuild
-  (`scripts/build-desktop.mjs`) and packaged as a portable exe (`scripts/build-exe.sh`, Docker `electronuserland/builder:wine`).
+  (`scripts/build-desktop.mjs`) and packaged as a portable exe: on Linux `scripts/build-exe.sh` (Docker `electronuserland/builder:wine`),
+  on Windows `scripts/build-exe.ps1` (native, no Docker; Korean guide `docs/윈도우-빌드.md`).
 - `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.
 - `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful]` (needs the client build;
   Chrome from `$CHROME` or `.tools/browsers/chrome-headless-shell`; puppeteer-core from rhwp-studio's node_modules). Run it after
@@ -31,7 +32,12 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
 ## Commands
 - Node 24+ is required. Unit tests: `npm test` (runs `node --test "tests/unit/**/*.test.ts"`).
 - Fetch upstream: `scripts/fetch-rhwp.sh` (build set) or `scripts/fetch-rhwp.sh --studio` (editor sources only).
-- WASM build (needs Docker), from `vendor/rhwp`: `cp .env.docker.example .env.docker && docker compose --env-file .env.docker run --rm wasm`.
+  Windows: `powershell -ExecutionPolicy Bypass -File scripts\fetch-rhwp.ps1 [-Studio]`.
+- Windows exe without Docker: `powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 [-Wasm [-DevWasm]]`
+  (needs Node 24, and for `-Wasm` rustup + `wasm-pack@0.15.0`; uses upstream's `scripts\wasm-pack-locked.ps1`).
+  Keep the `.ps1` files ASCII only (Windows PowerShell 5.1 reads BOM-less scripts in the system code page) and pass
+  native arguments without double quotes (5.1 strips them).
+- WASM build with Docker (Linux), from `vendor/rhwp`: `cp .env.docker.example .env.docker && docker compose --env-file .env.docker run --rm wasm`.
   Upstream's release profile (LTO, 1 codegen unit) takes hours; for development add
   `-e CARGO_PROFILE_RELEASE_LTO=off -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8` to `run`. Release packages use the upstream profile.
 - Studio build flags for offline use: `RHWP_DISABLE_EXTERNAL_WEBFONTS=1 RHWP_WITHOUT_AI=1`.
