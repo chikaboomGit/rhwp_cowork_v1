@@ -1,0 +1,40 @@
+# Single portable exe for Windows 10 (LTSC 2019/2021 included), no installation, no admin rights.
+appId: kr.rhwp.cowork
+productName: rhwp 공동편집
+artifactName: rhwp-cowork.exe
+directories:
+  output: release
+files:
+  - package.json
+  - dist/**
+  - start/**
+extraResources:
+  - from: ../client/dist
+    to: editor
+  - from: ../join-page
+    to: join-page
+    filter: ['*.html', '*.js', '*.css']
+asar: true
+compression: maximum
+protocols:
+  - name: rhwp-cowork
+    schemes: [rhwp-cowork]
+fileAssociations:
+  - ext: [hwp, hwpx]
+    name: HWP Document
+    role: Editor
+win:
+  target:
+    - target: portable
+      arch: [x64]
+  icon: start/icon.png
+  executableName: rhwp-cowork
+  requestedExecutionLevel: asInvoker
+  signAndEditExecutable: true
+portable:
+  # unpacking to %TEMP% on every start; a per-user NSIS build can be added if this is too slow
+  unpackDirName: rhwp-cowork
+  splashImage: null
+nsis:
+  oneClick: true
+  perMachine: false

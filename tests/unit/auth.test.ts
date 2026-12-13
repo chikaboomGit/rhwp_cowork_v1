@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Auth } from '../../packages/server/src/auth.ts';
+
+function clock(start = 1_000_000) {
+  const c = { t: start, now: () => c.t };
+  return c;
+}
+
+const opts = (now: () => number) => ({ tokenTtlMs: 60_000, maxParticipants: 3, joinAttemptsPerMinute: 5, now });
+
+test('one invite token admits several people until it expires', () => {
+  const c = clock();
+  const auth = new Auth(opts(c.now));
+  const token = auth.inviteInfo().token;
+  const a = auth.join(token, '김민수', '10.0.0.2');
+  const b = auth.join(token, '이영희', '10.0.0.3');
+  assert.ok(a.ok && b.ok);
+  assert.notEqual(a.participant.sessionId, b.participant.sessionId);
+  assert.notEqual(a.participant.color, b.participant.color);
+
+  c.t += 61_000;
+  assert.deepEqual(auth.join(token, '박철수', '10.0.0.4'), { ok: false, reason: 'expired' });
+  // people who joined before the expiry keep their session
+  assert.equal(auth.bySessionId(a.participant.sessionId)?.name, '김민수');
+});
+
+test('extend, revoke and reissue', () => {
+  const c = clock();
+  const auth = new Auth(opts(c.now));
+  const old = auth.inviteInfo().token;
+  const a = auth.join(old, '김민수', '10.0.0.2');
+  assert.ok(a.ok);
+
+  c.t += 50_000;
+  auth.extend(60_000);
+  c.t += 30_000;
+  assert.ok(auth.join(old, '이영희', '10.0.0.3').ok);
+
+  auth.revoke();
+  assert.deepEqual(auth.join(old, '박철수', '10.0.0.4'), { ok: false, reason: 'expired' });
+
+  const host = auth.joinHost('호스트', '127.0.0.1');
+  const r = auth.reissue(60_000, true);
+  assert.notEqual(r.invite.token, old);
+  assert.deepEqual(auth.join(old, '박철수', '10.0.0.4'), { ok: false, reason: 'invalid-token' });
+  assert.ok(auth.join(r.invite.token, '박철수', '10.0.0.4').ok);
+  assert.equal(r.dropped.length, 2);
+  assert.equal(auth.bySessionId(a.participant.sessionId), undefined);
+  assert.equal(auth.get(host.id)?.role, 'host');
+});
+
+test('participant limit, names and per-IP rate limiting', () => {
+  const c = clock();
+  const auth = new Auth(opts(c.now));
+  const token = auth.inviteInfo().token;
+  assert.deepEqual(auth.join(token, '  <>\u0007 ', '10.0.0.9'), { ok: false, reason: 'bad-name' });
+  const n = auth.join(token, ' <홍길동> ', '10.0.0.9');
+  assert.ok(n.ok);
+  assert.equal(n.participant.name, '홍길동');
+  assert.ok(auth.join(token, 'b', '10.0.0.9').ok);
+  assert.ok(auth.join(token, 'c', '10.0.0.9').ok);
+  assert.deepEqual(auth.join(token, 'd', '10.0.0.9'), { ok: false, reason: 'full' });
+
+  for (let i = 0; i < 5; i++) assert.equal(auth.join('wrong', 'x', '10.0.0.66').ok, false);
+  assert.deepEqual(auth.join(token, 'x', '10.0.0.66'), { ok: false, reason: 'rate-limited' });
+  auth.extend(600_000);
+  c.t += 61_000;
+  // the failure window passed: the request is evaluated again (and the session is full)
+  assert.deepEqual(auth.join(token, 'x', '10.0.0.66'), { ok: false, reason: 'full' });
+});

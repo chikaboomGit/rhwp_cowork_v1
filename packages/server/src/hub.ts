@@ -1,0 +1,876 @@
+// CoworkHub: the transport-agnostic heart of the host server.
+//
+// It orders batches (Sequencer), keeps the lock table and presence, runs the
+// freeze protocol for document-wide operations and admin checkpoints, asks a
+// connected editor for snapshots (compaction, saving, confirmed versions) and
+// persists everything through DocStore. The server never runs the document
+// engine itself.
+
+import {
+  AttributionLayer,
+  blobRefs,
+  decodeFrame,
+  encodeFrame,
+  isLockTarget,
+  mapLockTarget,
+  Sequencer,
+  validateBatch,
+  type Batch,
+  type CheckpointInfo,
+  type ClientMsg,
+  type DocInfo,
+  type LockEntry,
+  type LockKind,
+  type SequencedBatch,
+  type ServerMsg,
+  type UserInfo,
+} from '../../protocol/src/index.ts';
+import { Auth, newSecret, type Participant } from './auth.ts';
+import type { DocStore, LoadedSession } from './store.ts';
+
+export interface HubConn {
+  sendText(text: string): void;
+  sendBinary(data: Uint8Array): void;
+  close(): void;
+}
+
+export interface HubOptions {
+  /** Paragraph locks without activity are released after this long. */
+  idleLockMs: number;
+  /** Ask for a snapshot once the log holds this many entries. */
+  compactEveryOps: number;
+  /** ... or this long after the last change (also the autosave interval). */
+  compactAfterMs: number;
+  /** Entries kept in the log after a compaction, for slow clients. */
+  retainEntries: number;
+  /** Time a snapshot provider gets to export the document. */
+  snapshotTimeoutMs: number;
+  /** Time other editors get to flush their edits before a document lock / checkpoint. */
+  freezeTimeoutMs: number;
+  /** A document lock is released after this long even if its holder never unlocks. */
+  docLockMaxMs: number;
+  maxDocBytes: number;
+  maxBlobBytes: number;
+  now?: () => number;
+}
+
+export const DEFAULT_HUB_OPTIONS: HubOptions = {
+  idleLockMs: 60_000,
+  compactEveryOps: 300,
+  compactAfterMs: 60_000,
+  retainEntries: 1000,
+  snapshotTimeoutMs: 20_000,
+  freezeTimeoutMs: 3_000,
+  docLockMaxMs: 120_000,
+  maxDocBytes: 200 * 1024 * 1024,
+  maxBlobBytes: 64 * 1024 * 1024,
+};
+
+export type HubEvent =
+  | { t: 'users' }
+  | { t: 'saved'; path: string; seq: number }
+  | { t: 'checkpoint'; info: CheckpointInfo; path?: string }
+  | { t: 'error'; text: string };
+
+type SnapshotPurpose = 'compact' | 'save' | 'checkpoint' | 'end';
+
+interface SnapshotJob {
+  reqId: string;
+  provider: string;
+  tried: Set<string>;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  waiters: Array<{ resolve: (r: { bytes: Uint8Array; seq: number }) => void; reject: (e: Error) => void }>;
+}
+
+interface FreezeState {
+  holder: string;
+  purpose: 'doc' | 'checkpoint';
+  waiting: Set<string>;
+  timer: ReturnType<typeof setTimeout> | null;
+  locked: boolean;
+  memo?: string;
+}
+
+const HWP_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04];
+
+export function looksLikeDoc(bytes: Uint8Array, format: DocInfo['format']): boolean {
+  const magic = format === 'hwp' ? HWP_MAGIC : ZIP_MAGIC;
+  return bytes.length > magic.length && magic.every((b, i) => bytes[i] === b);
+}
+
+export class CoworkHub {
+  readonly auth: Auth;
+  readonly store: DocStore;
+  readonly doc: DocInfo;
+  private opts: HubOptions;
+  private seqr: Sequencer;
+  private baseBytes: Uint8Array;
+  private checkpoints: CheckpointInfo[];
+  private conns = new Map<string, HubConn>();
+  private freeze: FreezeState | null = null;
+  /** A checkpoint asked for while a short document lock was running; started when it ends. */
+  private queuedCheckpoint: { by: string; memo?: string } | null = null;
+  private snap: SnapshotJob | null = null;
+  private compactTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleTimer: ReturnType<typeof setInterval> | null = null;
+  private digests = new Map<number, Map<string, string>>();
+  private lastSaved: { path: string; seq: number; ts: number } | null = null;
+  private ended = false;
+  private listeners: Array<(e: HubEvent) => void> = [];
+  /** Instance-local handle (`author:kind:id`) -> sequence of the batch that produced it. */
+  private handleSeq = new Map<string, number>();
+  /**
+   * The log after the base cannot be replayed by a newcomer before this sequence is in
+   * the base: an entry uses a handle produced before the base (an undo journal entry
+   * that only lives inside the WASM instances that saw it being produced).
+   */
+  private needBaseAt = 0;
+  /** Connected users that still wait for a welcome (they cannot provide snapshots). */
+  private awaitingBase = new Set<string>();
+
+  constructor(auth: Auth, session: LoadedSession, opts: Partial<HubOptions> = {}) {
+    this.auth = auth;
+    this.store = session.store;
+    this.doc = session.meta.doc;
+    this.opts = { ...DEFAULT_HUB_OPTIONS, ...opts };
+    this.seqr = Sequencer.restore(session.baseSeq, AttributionLayer.fromJSON(session.baseAttribution), session.log);
+    this.baseBytes = session.baseBytes;
+    this.checkpoints = session.checkpoints;
+    for (const e of session.log) this.trackHandles(e);
+    this.idleTimer = setInterval(() => this.expireIdleLocks(), Math.min(5_000, this.opts.idleLockMs));
+    this.idleTimer.unref?.();
+  }
+
+  private now(): number {
+    return this.opts.now ? this.opts.now() : Date.now();
+  }
+
+  on(listener: (e: HubEvent) => void): () => void {
+    this.listeners.push(listener);
+    return () => {
+      this.listeners = this.listeners.filter((l) => l !== listener);
+    };
+  }
+
+  private emit(e: HubEvent): void {
+    for (const l of this.listeners) {
+      try {
+        l(e);
+      } catch {
+        /* listeners must not break the hub */
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- state
+
+  get seq(): number {
+    return this.seqr.seq;
+  }
+
+  get baseSeq(): number {
+    return this.seqr.baseSeq;
+  }
+
+  lockList(): LockEntry[] {
+    return this.seqr.locks.list();
+  }
+
+  attribution(): AttributionLayer {
+    return this.seqr.attribution;
+  }
+
+  checkpointList(): CheckpointInfo[] {
+    return this.checkpoints.map((c) => ({ ...c }));
+  }
+
+  savedInfo(): { path: string; seq: number; ts: number } | null {
+    return this.lastSaved && { ...this.lastSaved };
+  }
+
+  isConnected(userId: string): boolean {
+    return this.conns.has(userId);
+  }
+
+  users(): UserInfo[] {
+    const paraLocks = new Map<string, LockEntry>();
+    for (const e of this.seqr.locks.list()) if (e.target.t === 'para') paraLocks.set(e.owner, e);
+    return this.auth
+      .all()
+      .filter((p) => p.role === 'host' || this.conns.has(p.id))
+      .map((p) => {
+        const u = this.auth.toUserInfo(p, this.conns.has(p.id));
+        const l = paraLocks.get(p.id);
+        if (l && l.target.t === 'para') u.caret = l.target.addr;
+        return u;
+      });
+  }
+
+  // ---------------------------------------------------------- connections
+
+  /** A participant's WebSocket connected (already authenticated by its session cookie). */
+  attach(p: Participant, conn: HubConn): void {
+    if (this.ended) {
+      this.sendTo(conn, { t: 'bye', reason: 'session-ended' });
+      conn.close();
+      return;
+    }
+    const old = this.conns.get(p.id);
+    if (old && old !== conn) {
+      this.sendTo(old, { t: 'bye', reason: 'replaced' });
+      old.close();
+    }
+    this.conns.set(p.id, conn);
+    this.welcome(p, conn);
+    this.broadcast({ t: 'users', list: this.users() });
+    this.emit({ t: 'users' });
+    // A newcomer must not edit while a document lock / checkpoint is running.
+    if (this.freeze && this.freeze.holder !== p.id) {
+      const h = this.auth.get(this.freeze.holder);
+      this.sendTo(conn, { t: 'freeze', holder: this.freeze.holder, holderName: h?.name ?? '' });
+    }
+  }
+
+  /** The connection closed. */
+  detach(userId: string, conn: HubConn): void {
+    if (this.conns.get(userId) !== conn) return;
+    this.conns.delete(userId);
+    this.dropUserState(userId);
+    this.broadcast({ t: 'users', list: this.users() });
+    this.emit({ t: 'users' });
+  }
+
+  private dropUserState(userId: string): void {
+    const hadLocks = this.seqr.locks.held(userId).length > 0;
+    this.seqr.locks.release(userId);
+    if (this.freeze) {
+      if (this.freeze.holder === userId) this.endFreeze();
+      else if (this.freeze.waiting.delete(userId)) this.maybeFrozen();
+    }
+    if (this.snap && this.snap.provider === userId) this.nextProvider();
+    if (hadLocks) this.broadcastLocks();
+  }
+
+  private welcome(p: Participant, conn: HubConn): void {
+    if (this.needBaseAt <= this.seqr.baseSeq) {
+      this.sendWelcome(p, conn);
+      return;
+    }
+    // Bring the base past the unreplayable entry first.
+    this.awaitingBase.add(p.id);
+    const done = () => {
+      this.awaitingBase.delete(p.id);
+      if (this.conns.get(p.id) === conn) this.sendWelcome(p, conn);
+    };
+    const attempt = (left: number): Promise<void> =>
+      this.requestSnapshot().then((r) => (r.seq < this.needBaseAt && left > 0 ? attempt(left - 1) : undefined));
+    attempt(2).then(done, (e: Error) => {
+      this.emit({ t: 'error', text: `새 참여자용 스냅샷 실패: ${e.message}` });
+      done();
+    });
+  }
+
+  private sendWelcome(p: Participant, conn: HubConn): void {
+    const log = this.seqr.since(this.seqr.baseSeq);
+    for (const id of blobRefs(log.flatMap((e) => e.batch.steps))) this.sendBlob(conn, id);
+    this.sendTo(conn, {
+      t: 'welcome',
+      you: this.auth.toUserInfo(p, true),
+      doc: this.doc,
+      baseSeq: this.seqr.baseSeq,
+      seq: this.seqr.seq,
+      log,
+      attribution: this.seqr.attribution.toJSON(),
+      locks: this.seqr.locks.list(),
+      users: this.users(),
+      checkpoints: this.checkpointList(),
+      settings: { idleLockMs: this.opts.idleLockMs },
+    });
+    conn.sendBinary(encodeFrame({ kind: 'doc', id: 'base', seq: this.seqr.baseSeq }, this.baseBytes));
+  }
+
+  private sendTo(conn: HubConn, msg: ServerMsg): void {
+    try {
+      conn.sendText(JSON.stringify(msg));
+    } catch {
+      /* a dead socket is cleaned up by detach */
+    }
+  }
+
+  private send(userId: string, msg: ServerMsg): void {
+    const c = this.conns.get(userId);
+    if (c) this.sendTo(c, msg);
+  }
+
+  private broadcast(msg: ServerMsg, except?: string): void {
+    const text = JSON.stringify(msg);
+    for (const [id, c] of this.conns) {
+      if (id === except) continue;
+      try {
+        c.sendText(text);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private broadcastLocks(): void {
+    this.broadcast({ t: 'locks', seq: this.seqr.seq, list: this.seqr.locks.list() });
+  }
+
+  private sendBlob(conn: HubConn, id: string): void {
+    const bytes = this.store.getBlob(id);
+    if (bytes) conn.sendBinary(encodeFrame({ kind: 'blob', id }, bytes));
+  }
+
+  private notice(userId: string, level: 'info' | 'warn' | 'error', text: string): void {
+    this.send(userId, { t: 'notice', level, text });
+  }
+
+  // ------------------------------------------------------------- messages
+
+  /** A text frame from `conn` (ignored unless it is the participant's current connection). */
+  handleText(userId: string, conn: HubConn, raw: string): void {
+    if (this.conns.get(userId) !== conn) return;
+    let msg: ClientMsg;
+    try {
+      msg = JSON.parse(raw) as ClientMsg;
+    } catch {
+      return;
+    }
+    if (typeof msg !== 'object' || msg === null || typeof (msg as { t?: unknown }).t !== 'string') return;
+    try {
+      this.dispatch(userId, msg);
+    } catch (err) {
+      this.emit({ t: 'error', text: `message ${msg.t} from ${userId}: ${(err as Error).message}` });
+      this.notice(userId, 'error', '서버에서 요청을 처리하지 못했습니다.');
+    }
+  }
+
+  private dispatch(userId: string, msg: ClientMsg): void {
+    switch (msg.t) {
+      case 'op':
+        this.onOp(userId, msg.baseSeq, msg.batch);
+        return;
+      case 'lock':
+        this.onLock(userId, msg);
+        return;
+      case 'unlock':
+        this.onUnlock(userId, msg.kind);
+        return;
+      case 'frozen':
+        if (this.freeze?.waiting.delete(userId)) this.maybeFrozen();
+        return;
+      case 'digest':
+        if (Number.isInteger(msg.seq) && typeof msg.hash === 'string' && msg.hash.length <= 128) this.onDigest(userId, msg.seq, msg.hash);
+        return;
+      case 'resync': {
+        const p = this.auth.get(userId);
+        const c = this.conns.get(userId);
+        if (p && c) this.welcome(p, c);
+        return;
+      }
+      case 'checkpoint':
+        if (!this.isAdmin(userId)) return this.notice(userId, 'warn', '관리자만 현재 버전을 확인할 수 있습니다.');
+        void this.checkpoint(userId, typeof msg.memo === 'string' ? msg.memo.slice(0, 200) : undefined);
+        return;
+      case 'save':
+        if (!this.isAdmin(userId)) return this.notice(userId, 'warn', '관리자만 저장할 수 있습니다.');
+        this.save().then(
+          (r) => this.notice(userId, 'info', `저장했습니다: ${r.path}`),
+          (e: Error) => this.notice(userId, 'error', `저장하지 못했습니다: ${e.message}`),
+        );
+        return;
+      case 'snapshotError':
+        if (this.snap && this.snap.reqId === msg.reqId && this.snap.provider === userId) this.nextProvider();
+        return;
+      case 'ping':
+        this.send(userId, { t: 'pong' });
+        return;
+    }
+  }
+
+  handleBinary(userId: string, conn: HubConn, data: Uint8Array): void {
+    if (this.conns.get(userId) !== conn) return;
+    let frame: ReturnType<typeof decodeFrame>;
+    try {
+      frame = decodeFrame(data);
+    } catch {
+      return;
+    }
+    const { header, payload } = frame;
+    if (header.kind === 'blob') {
+      if (payload.length > this.opts.maxBlobBytes) return this.notice(userId, 'error', '첨부 데이터가 너무 큽니다.');
+      try {
+        this.store.putBlob(header.id, payload);
+      } catch {
+        /* bad id */
+      }
+      return;
+    }
+    if (header.kind === 'doc') this.onSnapshot(userId, header.id, header.seq, payload);
+  }
+
+  private isAdmin(userId: string): boolean {
+    const r = this.auth.get(userId)?.role;
+    return r === 'host' || r === 'admin';
+  }
+
+  // ------------------------------------------------------------------ ops
+
+  private onOp(userId: string, baseSeq: unknown, batch: Batch): void {
+    const id = typeof (batch as { id?: unknown })?.id === 'string' ? batch.id.slice(0, 200) : '';
+    const reject = (reason: string, holder?: string) => this.send(userId, { t: 'reject', id, reason, ...(holder ? { holder } : {}) });
+    if (!Number.isInteger(baseSeq)) return reject('invalid');
+    const problem = validateBatch(batch);
+    if (problem) {
+      this.emit({ t: 'error', text: `invalid batch from ${userId}: ${problem}` });
+      return reject('invalid');
+    }
+    if (batch.author !== userId) return reject('invalid');
+    if (batch.cls === 'C' && this.seqr.locks.docHolder() !== userId) return reject('locked', this.seqr.locks.docHolder());
+    for (const b of blobRefs(batch.steps)) if (!this.store.getBlob(b)) return reject('missing-blob');
+
+    const now = this.now();
+    const r = this.seqr.submit(baseSeq as number, batch, now);
+    if (!r.ok) return reject(r.reason, r.holder);
+    this.store.appendLog(r.entry);
+    this.send(userId, { t: 'ack', id: batch.id, seq: r.entry.seq, ts: r.entry.ts });
+    this.broadcastEntry(r.entry, userId);
+    if (this.trackHandles(r.entry)) this.compactNow();
+    else this.scheduleCompaction();
+  }
+
+  /**
+   * Record the handles an entry produces; returns true when it uses a handle that a
+   * newcomer replaying from the current base would not have.
+   */
+  private trackHandles(entry: SequencedBatch): boolean {
+    let stale = false;
+    for (const s of entry.batch.steps) {
+      const call = s.call;
+      if (!call) continue;
+      for (const i of call.inHandles ?? []) {
+        const h = String(call.a[i]);
+        const at = this.handleSeq.get(h);
+        if (at === undefined || at <= this.seqr.baseSeq) {
+          if (!call.m.startsWith('discard')) stale = true;
+        }
+      }
+      if (call.outHandle) this.handleSeq.set(call.outHandle, entry.seq);
+    }
+    if (stale) this.needBaseAt = Math.max(this.needBaseAt, entry.seq);
+    return stale;
+  }
+
+  private broadcastEntry(entry: SequencedBatch, except?: string): void {
+    const blobs = blobRefs(entry.batch.steps);
+    const text = JSON.stringify({ t: 'op', entry } satisfies ServerMsg);
+    for (const [id, c] of this.conns) {
+      if (id === except) continue;
+      for (const b of blobs) this.sendBlob(c, b);
+      try {
+        c.sendText(text);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- locks
+
+  private onLock(userId: string, msg: Extract<ClientMsg, { t: 'lock' }>): void {
+    if (!isLockTarget(msg.target) || !Number.isInteger(msg.seq)) return;
+    const seq = this.seqr.seq;
+    const ds = this.seqr.deltasSince(msg.seq);
+    const target = ds && mapLockTarget(msg.target, ds);
+    if (!target) {
+      this.send(userId, { t: 'lockResult', seq, target: msg.target, ok: false });
+      return;
+    }
+    if (target.t === 'doc') {
+      this.requestDocLock(userId, target);
+      return;
+    }
+    if (this.freeze && this.freeze.holder !== userId) {
+      this.send(userId, { t: 'lockResult', seq, target, ok: false, holder: this.freeze.holder });
+      return;
+    }
+    const r = this.seqr.locks.acquire(userId, target, this.now());
+    this.send(userId, { t: 'lockResult', seq, target, ok: r.ok, ...(r.ok ? {} : { holder: r.holder }) });
+    if (r.ok) {
+      this.broadcastLocks();
+      this.broadcast({ t: 'users', list: this.users() });
+    }
+  }
+
+  private onUnlock(userId: string, kind: unknown): void {
+    const k = typeof kind === 'string' && ['para', 'region', 'range', 'doc'].includes(kind) ? (kind as LockKind) : undefined;
+    if (this.freeze?.holder === userId && this.freeze.purpose === 'doc' && (k === undefined || k === 'doc')) {
+      this.endFreeze();
+    }
+    if (this.seqr.locks.held(userId, k).length === 0) return;
+    this.seqr.locks.release(userId, k);
+    this.broadcastLocks();
+    this.broadcast({ t: 'users', list: this.users() });
+  }
+
+  private expireIdleLocks(): void {
+    const expired = this.seqr.locks.expireIdle(this.now(), this.opts.idleLockMs);
+    if (expired.length) {
+      this.broadcastLocks();
+      this.broadcast({ t: 'users', list: this.users() });
+    }
+  }
+
+  // ------------------------------------------------- freeze / document lock
+
+  private requestDocLock(userId: string, target: { t: 'doc' }): void {
+    if (this.freeze) {
+      const ok = this.freeze.holder === userId && this.freeze.locked && this.freeze.purpose === 'doc';
+      this.send(userId, { t: 'lockResult', seq: this.seqr.seq, target, ok, ...(ok ? {} : { holder: this.freeze.holder }) });
+      return;
+    }
+    // Region / range locks of others block a document lock (their structural edit is in progress).
+    const probe = this.seqr.locks.clone();
+    const r = probe.acquire(userId, target, this.now());
+    if (!r.ok) {
+      this.send(userId, { t: 'lockResult', seq: this.seqr.seq, target, ok: false, holder: r.holder });
+      return;
+    }
+    this.startFreeze(userId, 'doc');
+  }
+
+  private startFreeze(holder: string, purpose: FreezeState['purpose'], memo?: string): void {
+    const holderName = this.auth.get(holder)?.name ?? '';
+    const waiting = new Set([...this.conns.keys()].filter((id) => purpose === 'checkpoint' || id !== holder));
+    this.freeze = { holder, purpose, waiting, timer: null, locked: false, memo };
+    for (const id of waiting) this.send(id, { t: 'freeze', holder, holderName });
+    this.freeze.timer = setTimeout(() => this.onFrozen(), this.opts.freezeTimeoutMs);
+    this.maybeFrozen();
+  }
+
+  private maybeFrozen(): void {
+    if (this.freeze && !this.freeze.locked && this.freeze.waiting.size === 0) this.onFrozen();
+  }
+
+  /** Everybody flushed their edits (or the timeout passed): take the document lock. */
+  private onFrozen(): void {
+    const f = this.freeze;
+    if (!f || f.locked) return;
+    if (f.timer) clearTimeout(f.timer);
+    f.timer = null;
+    f.locked = true;
+    // Paragraph locks of others stay (they come back after unfreeze); the doc lock refuses their edits.
+    const r = this.seqr.locks.acquire(f.holder, { t: 'doc' }, this.now());
+    if (!r.ok) {
+      // A region lock was taken while freezing.
+      if (f.purpose === 'doc') this.send(f.holder, { t: 'lockResult', seq: this.seqr.seq, target: { t: 'doc' }, ok: false, holder: r.holder });
+      else this.notice(f.holder, 'warn', '다른 사용자가 표나 개체를 편집 중이어서 확인하지 못했습니다.');
+      this.endFreeze();
+      return;
+    }
+    this.broadcastLocks();
+    if (f.purpose === 'doc') {
+      this.send(f.holder, { t: 'lockResult', seq: this.seqr.seq, target: { t: 'doc' }, ok: true });
+      f.timer = setTimeout(() => {
+        if (this.freeze === f) {
+          this.notice(f.holder, 'warn', '문서 잠금 시간이 지나 잠금을 해제했습니다.');
+          this.endFreeze();
+        }
+      }, this.opts.docLockMaxMs);
+    } else {
+      void this.finishCheckpoint(f);
+    }
+  }
+
+  private endFreeze(): void {
+    const f = this.freeze;
+    if (!f) return;
+    if (f.timer) clearTimeout(f.timer);
+    this.freeze = null;
+    this.seqr.locks.release(f.holder, 'doc');
+    this.broadcast({ t: 'unfreeze' });
+    this.broadcastLocks();
+    const q = this.queuedCheckpoint;
+    this.queuedCheckpoint = null;
+    if (q && !this.ended && this.conns.has(q.by)) void this.checkpoint(q.by, q.memo);
+  }
+
+  // ------------------------------------------------------------- snapshots
+
+  /** Ask a connected editor to export the document at its (fully acknowledged) state. */
+  requestSnapshot(): Promise<{ bytes: Uint8Array; seq: number }> {
+    return new Promise((resolve, reject) => {
+      if (this.snap) {
+        this.snap.waiters.push({ resolve, reject });
+        return;
+      }
+      this.snap = {
+        reqId: newSecret(9),
+        provider: '',
+        tried: new Set(),
+        timer: undefined,
+        waiters: [{ resolve, reject }],
+      };
+      this.nextProvider();
+    });
+  }
+
+  /** Host first, then admins, then the longest-connected editors. */
+  private providers(): string[] {
+    const rank = (p: Participant) => (p.role === 'host' ? 0 : p.role === 'admin' ? 1 : 2);
+    return this.auth
+      .all()
+      .filter((p) => this.conns.has(p.id) && !this.awaitingBase.has(p.id))
+      .sort((a, b) => rank(a) - rank(b) || a.joinedAt - b.joinedAt)
+      .map((p) => p.id);
+  }
+
+  private nextProvider(): void {
+    const job = this.snap;
+    if (!job) return;
+    clearTimeout(job.timer);
+    const next = this.providers().find((id) => !job.tried.has(id));
+    if (!next) {
+      this.snap = null;
+      for (const w of job.waiters) w.reject(new Error('문서를 내보낼 수 있는 편집기가 연결되어 있지 않습니다.'));
+      return;
+    }
+    job.tried.add(next);
+    job.provider = next;
+    job.reqId = newSecret(9);
+    job.timer = setTimeout(() => this.nextProvider(), this.opts.snapshotTimeoutMs);
+    this.send(next, { t: 'snapshotRequest', reqId: job.reqId, format: this.doc.format });
+  }
+
+  private onSnapshot(userId: string, reqId: string, seq: number | undefined, bytes: Uint8Array): void {
+    const job = this.snap;
+    if (!job || job.reqId !== reqId || job.provider !== userId) return;
+    const valid =
+      Number.isInteger(seq) &&
+      (seq as number) >= this.seqr.baseSeq &&
+      (seq as number) <= this.seqr.seq &&
+      bytes.length <= this.opts.maxDocBytes &&
+      looksLikeDoc(bytes, this.doc.format);
+    if (!valid) {
+      this.emit({ t: 'error', text: `invalid snapshot from ${userId} (seq ${seq}, ${bytes.length} bytes)` });
+      this.nextProvider();
+      return;
+    }
+    clearTimeout(job.timer);
+    this.snap = null;
+    const copy = new Uint8Array(bytes); // detach from the socket buffer
+    this.adoptBase(copy, seq as number);
+    for (const w of job.waiters) w.resolve({ bytes: copy, seq: seq as number });
+  }
+
+  /** A snapshot becomes the new base; the working copy is written (with a rotating backup). */
+  private adoptBase(bytes: Uint8Array, seq: number): void {
+    if (seq < this.seqr.baseSeq) return;
+    this.seqr.compact(seq, this.opts.retainEntries);
+    this.baseBytes = bytes;
+    this.store.writeBase(seq, bytes, this.seqr.baseAttribution.toJSON(), this.seqr.since(seq));
+    try {
+      const ts = this.now();
+      const path = this.store.saveWorkingCopy(bytes, ts);
+      this.lastSaved = { path, seq, ts };
+      this.emit({ t: 'saved', path, seq });
+    } catch (err) {
+      this.emit({ t: 'error', text: `저장 실패: ${(err as Error).message}` });
+    }
+  }
+
+  private scheduleCompaction(): void {
+    if (this.seqr.seq - this.seqr.baseSeq >= this.opts.compactEveryOps) {
+      this.compactNow();
+      return;
+    }
+    if (this.compactTimer) clearTimeout(this.compactTimer);
+    this.compactTimer = setTimeout(() => this.compactNow(), this.opts.compactAfterMs);
+    this.compactTimer.unref?.();
+  }
+
+  private compactNow(): void {
+    if (this.compactTimer) clearTimeout(this.compactTimer);
+    this.compactTimer = null;
+    if (this.seqr.seq === this.seqr.baseSeq) return;
+    this.requestSnapshot().catch((e: Error) => this.emit({ t: 'error', text: `자동 저장 실패: ${e.message}` }));
+  }
+
+  /** Export the current document and write the working copy. */
+  async save(): Promise<{ path: string; seq: number }> {
+    if (this.seqr.seq === this.seqr.baseSeq && this.lastSaved?.seq === this.seqr.seq) return this.lastSaved;
+    const target = this.seqr.seq;
+    let r = await this.requestSnapshot();
+    // A compaction snapshot that was already in flight may be older: ask again.
+    if (r.seq < target) r = await this.requestSnapshot();
+    if (!this.lastSaved) throw new Error('저장 파일을 쓰지 못했습니다.');
+    return { path: this.lastSaved.path, seq: r.seq };
+  }
+
+  // ----------------------------------------------------------- checkpoint
+
+  /**
+   * "현재 버전 확인": freeze everybody, export the document, write the confirmed
+   * copy, then sequence an attribution reset so that only later edits stay highlighted.
+   */
+  async checkpoint(byUserId: string, memo?: string): Promise<void> {
+    if (this.freeze) {
+      // document locks are short (a command and its release); run the checkpoint right after
+      if (this.freeze.purpose === 'doc' && !this.queuedCheckpoint) {
+        this.queuedCheckpoint = { by: byUserId, ...(memo ? { memo } : {}) };
+        this.notice(byUserId, 'info', '진행 중인 문서 작업이 끝나면 현재 버전을 확인합니다.');
+      } else {
+        this.notice(byUserId, 'warn', '다른 문서 작업이 진행 중입니다. 잠시 후 다시 시도하세요.');
+      }
+      return;
+    }
+    if (this.seqr.locks.list().some((e) => e.owner !== byUserId && (e.target.t === 'region' || e.target.t === 'range'))) {
+      this.notice(byUserId, 'warn', '다른 사용자가 표나 개체를 편집 중입니다. 잠시 후 다시 시도하세요.');
+      return;
+    }
+    this.startFreeze(byUserId, 'checkpoint', memo);
+  }
+
+  private async finishCheckpoint(f: FreezeState): Promise<void> {
+    const by = f.holder;
+    const byName = this.auth.get(by)?.name ?? '';
+    try {
+      let r = await this.requestSnapshot();
+      if (r.seq !== this.seqr.seq) r = await this.requestSnapshot();
+      if (r.seq !== this.seqr.seq) throw new Error('문서가 확인 도중 바뀌었습니다.');
+      const n = (this.checkpoints[this.checkpoints.length - 1]?.n ?? 0) + 1;
+      const ts = this.now();
+      let path: string | undefined;
+      try {
+        path = this.store.saveConfirmed(r.bytes, n, ts);
+      } catch (err) {
+        this.notice(by, 'error', `확인본 파일을 쓰지 못했습니다: ${(err as Error).message}`);
+      }
+      // The reset is a sequenced batch so that clients clear highlights at exactly this point.
+      const batch: Batch = {
+        id: `checkpoint:${n}:${newSecret(6)}`,
+        author: by,
+        cls: 'C',
+        steps: [{ addrs: [], bind: [], effects: [{ t: 'reset' }] }],
+      };
+      const sub = this.seqr.submit(this.seqr.seq, batch, ts);
+      if (!sub.ok) throw new Error(`reset refused: ${sub.reason}`);
+      this.store.appendLog(sub.entry);
+      this.broadcastEntry(sub.entry);
+      const info: CheckpointInfo = { n, seq: sub.entry.seq, ts, by, byName, ...(f.memo ? { memo: f.memo } : {}), ...(path ? { file: path.split(/[\\/]/).pop()! } : {}) };
+      this.checkpoints.push(info);
+      this.store.writeCheckpoints(this.checkpoints);
+      this.broadcast({ t: 'checkpoints', list: this.checkpointList() });
+      this.emit({ t: 'checkpoint', info, ...(path ? { path } : {}) });
+      this.notice(by, 'info', `확인 v${n}을(를) 기록했습니다. 이후 편집만 하이라이트됩니다.`);
+    } catch (err) {
+      this.notice(by, 'error', `현재 버전 확인에 실패했습니다: ${(err as Error).message}`);
+      this.emit({ t: 'error', text: `checkpoint failed: ${(err as Error).message}` });
+    } finally {
+      if (this.freeze === f) this.endFreeze();
+    }
+  }
+
+  // ---------------------------------------------------------------- digests
+
+  /**
+   * Clients report a hash of their document at a sequence. The host's hash is
+   * the reference; without a connected host the majority of at least three wins.
+   */
+  private onDigest(userId: string, seq: number, hash: string): void {
+    if (seq < this.seqr.baseSeq || seq > this.seqr.seq) return;
+    let m = this.digests.get(seq);
+    if (!m) {
+      m = new Map();
+      this.digests.set(seq, m);
+      if (this.digests.size > 32) this.digests.delete(Math.min(...this.digests.keys()));
+    }
+    m.set(userId, hash);
+    const host = this.auth.all().find((p) => p.role === 'host' && m.has(p.id));
+    let ref: string | undefined = host ? m.get(host.id) : undefined;
+    if (!ref && m.size >= 3) {
+      const count = new Map<string, number>();
+      for (const h of m.values()) count.set(h, (count.get(h) ?? 0) + 1);
+      const [best, n] = [...count.entries()].sort((a, b) => b[1] - a[1])[0]!;
+      if (n * 2 > m.size) ref = best;
+    }
+    if (!ref) return;
+    for (const [u, h] of m) {
+      if (h !== ref) {
+        m.delete(u);
+        this.emit({ t: 'error', text: `digest mismatch: ${u} at seq ${seq}` });
+        this.send(u, { t: 'desync', seq });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ admin
+
+  kick(userId: string): boolean {
+    const p = this.auth.get(userId);
+    if (!p || p.role === 'host') return false;
+    this.auth.remove(userId);
+    this.disconnect(userId, 'kicked');
+    return true;
+  }
+
+  /** New invite token; optionally disconnects everybody but the host. */
+  reissue(ttlMs: number, dropParticipants: boolean): ReturnType<Auth['reissue']> {
+    const r = this.auth.reissue(ttlMs, dropParticipants);
+    for (const p of r.dropped) this.disconnect(p.id, 'kicked');
+    return r;
+  }
+
+  setRole(userId: string, role: 'admin' | 'editor'): boolean {
+    const p = this.auth.setRole(userId, role);
+    if (!p) return false;
+    this.broadcast({ t: 'users', list: this.users() });
+    this.emit({ t: 'users' });
+    return true;
+  }
+
+  private disconnect(userId: string, reason: 'kicked' | 'session-ended'): void {
+    const c = this.conns.get(userId);
+    this.conns.delete(userId);
+    if (c) {
+      this.sendTo(c, { t: 'bye', reason });
+      c.close();
+    }
+    this.dropUserState(userId);
+    this.broadcast({ t: 'users', list: this.users() });
+    this.emit({ t: 'users' });
+  }
+
+  /** Save (when possible) and close every connection. */
+  async end(): Promise<{ path?: string; error?: string }> {
+    let out: { path?: string; error?: string } = {};
+    if (this.seqr.seq !== this.seqr.baseSeq || !this.lastSaved) {
+      try {
+        out = { path: (await this.save()).path };
+      } catch (err) {
+        out = { error: (err as Error).message };
+      }
+    } else {
+      out = { path: this.lastSaved.path };
+    }
+    this.ended = true;
+    if (!out.error) this.store.markEnded(this.now());
+    for (const id of [...this.conns.keys()]) this.disconnect(id, 'session-ended');
+    this.dispose();
+    return out;
+  }
+
+  dispose(): void {
+    if (this.idleTimer) clearInterval(this.idleTimer);
+    if (this.compactTimer) clearTimeout(this.compactTimer);
+    if (this.freeze?.timer) clearTimeout(this.freeze.timer);
+    if (this.snap) {
+      clearTimeout(this.snap.timer);
+      for (const w of this.snap.waiters) w.reject(new Error('session ended'));
+      this.snap = null;
+    }
+  }
+}

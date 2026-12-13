@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rhwp 공동편집 참여</title>
+<link rel="stylesheet" href="/join/join.css">
+</head>
+<body>
+<div class="card">
+  <h1>문서 공동편집</h1>
+  <p id="doc" class="doc">초대 정보를 확인하는 중입니다...</p>
+
+  <div id="unsupported" class="box warn hidden">
+    <p><strong>이 브라우저에서는 편집기를 실행할 수 없습니다.</strong></p>
+    <p>Internet Explorer와 IE 모드에서는 편집기가 동작하지 않습니다. 아래의 <b>전용 프로그램</b>을 받아 실행하거나, Chrome 또는 Edge로 이 링크를 여세요.</p>
+  </div>
+
+  <form id="form" class="hidden" autocomplete="on">
+    <label for="name">표시 이름</label>
+    <input id="name" name="name" type="text" maxlength="20" placeholder="예: 홍길동" required>
+    <button id="go" type="submit">참여하기</button>
+    <p id="error" class="error hidden"></p>
+  </form>
+
+  <div id="expired" class="box warn hidden">
+    <p><strong>사용할 수 없는 링크입니다.</strong></p>
+    <p id="expired-text">링크가 만료되었거나 잘못되었습니다. 문서를 공유한 분에게 새 링크를 요청하세요.</p>
+  </div>
+
+  <div id="app" class="box hidden">
+    <p><b>전용 프로그램</b>을 쓰면 Internet Explorer만 있는 PC에서도 참여할 수 있고, 한글 단축키(Ctrl+N 연속 키, F5, F7 등)를 그대로 쓸 수 있습니다. 설치나 관리자 권한은 필요 없습니다.</p>
+    <p class="buttons">
+      <a id="download" class="button secondary" href="#">전용 프로그램 받기</a>
+      <a id="open-app" class="button secondary" href="#">전용 프로그램으로 열기</a>
+    </p>
+    <ol class="steps">
+      <li>[전용 프로그램 받기]로 <code>rhwp-cowork.exe</code>를 내려받습니다.</li>
+      <li>내려받은 파일을 실행합니다. Windows가 경고하면 [추가 정보] → [실행]을 누릅니다.</li>
+      <li>프로그램의 [링크로 참여]에 이 페이지 주소를 붙여넣거나, 이후에는 [전용 프로그램으로 열기]를 누릅니다.</li>
+    </ol>
+    <p class="link">이 페이지 주소: <input id="this-url" type="text" readonly></p>
+  </div>
+</div>
+<script src="/join/join.js"></script>
+</body>
+</html>

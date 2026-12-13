@@ -1,0 +1,23 @@
+// Minimal API for pages in the app windows (sandboxed preload, bundled to CommonJS).
+// Editor pages (from the host) get the version and a title setter only; the local
+// start page also gets the start actions (the main process re-checks the sender).
+
+import { contextBridge, ipcRenderer } from 'electron';
+
+const isStartPage = location.protocol === 'file:';
+
+contextBridge.exposeInMainWorld('rhwpCoworkShell', {
+  version: process.versions.electron,
+  setTitle: (title: string) => void ipcRenderer.invoke('shell:title', String(title)),
+  ...(isStartPage
+    ? {
+        start: {
+          state: () => ipcRenderer.invoke('start:state'),
+          open: () => ipcRenderer.invoke('start:open'),
+          host: (doc: string) => ipcRenderer.invoke('start:host', doc),
+          resume: (id: string) => ipcRenderer.invoke('start:resume', id),
+          join: (link: string) => ipcRenderer.invoke('start:join', link),
+        },
+      }
+    : {}),
+});

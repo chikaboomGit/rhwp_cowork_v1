@@ -1,0 +1,349 @@
+// End-to-end co-editing check with real browsers (rhwp WASM + studio + cowork client).
+//
+//   node tests/e2e/coedit.e2e.ts [--headful] [--doc path.hwp]
+//
+// Needs: packages/client/dist (npm run build:client) and a Chrome binary:
+//   CHROME=/path/to/chrome, or the chrome-headless-shell installed under .tools/browsers.
+// Uses puppeteer-core from rhwp-studio's node_modules.
+
+import assert from 'node:assert/strict';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { startHost, type HostSession } from '../../packages/server/src/index.ts';
+
+const repo = resolve(import.meta.dirname, '..', '..');
+const { values } = parseArgs({
+  options: {
+    headful: { type: 'boolean', default: false },
+    doc: { type: 'string', default: join(repo, 'vendor/rhwp/template/blank-malgun.hwp') },
+  },
+});
+
+function findChrome(): string {
+  if (process.env.CHROME) return process.env.CHROME;
+  const root = join(repo, '.tools', 'browsers', 'chrome-headless-shell');
+  for (const v of existsSync(root) ? readdirSync(root).sort().reverse() : []) {
+    const p = join(root, v, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+    if (existsSync(p)) return p;
+  }
+  throw new Error('Chrome not found: set CHROME or install chrome-headless-shell into .tools/browsers');
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+const puppeteer: Any = (await import(join(repo, 'vendor/rhwp/rhwp-studio/node_modules/puppeteer-core/lib/puppeteer/puppeteer-core.js'))).default;
+
+/** Distinct cowork diagnostics from all pages (uncatalogued methods, resyncs ...). */
+const coworkLog = new Set<string>();
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor<T>(what: string, fn: () => Promise<T | false | null | undefined>, timeoutMs = 20_000): Promise<T> {
+  const end = Date.now() + timeoutMs;
+  let last: unknown;
+  for (;;) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch (err) {
+      last = err;
+    }
+    if (Date.now() > end) throw new Error(`timeout: ${what}${last ? ` (${String(last)})` : ''}`);
+    await sleep(100);
+  }
+}
+
+interface Peer {
+  name: string;
+  page: Any;
+  errors: string[];
+}
+
+const state = (p: Peer) =>
+  p.page.evaluate(() => {
+    const c = (window as Any).__rhwpCowork;
+    const s = c?.session;
+    return {
+      online: Boolean(s?.online),
+      started: Boolean(c?.started),
+      seq: s?.sync?.seq ?? -1,
+      pending: Boolean(s?.sync?.pending),
+      text: c?.started ? String(c.digestSource()).split('\n')[0] : '',
+      digest: c?.started ? String(c.digestSource()) : '',
+      locks: (s?.locks?.() ?? []).map((e: Any) => ({ owner: e.owner, t: e.target.t, para: e.target.addr?.para })),
+      you: s?.you?.id,
+      runs: s?.attribution?.()?.toJSON?.() ?? [],
+    };
+  });
+
+async function open(browser: Any, url: string, name: string): Promise<Peer> {
+  const ctx = await browser.createBrowserContext();
+  const page = await ctx.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (e: Error) => errors.push(`${name}: ${e.message}`));
+  page.on('console', (m: Any) => {
+    const text = String(m.text());
+    if (m.type() === 'error') errors.push(`${name}: ${text}`);
+    else if (text.includes('[cowork]')) coworkLog.add(text);
+  });
+  // offline target: nothing may be fetched from outside the host
+  const origin = new URL(url).origin;
+  page.on('request', (r: Any) => {
+    const u = String(r.url());
+    if (!u.startsWith(origin) && !/^(data|blob):/.test(u)) errors.push(`${name}: external request ${u}`);
+  });
+  await page.setViewport({ width: 1280, height: 900 });
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+  return { name, page, errors };
+}
+
+async function joinPeer(browser: Any, host: HostSession, base: string, name: string): Promise<Peer> {
+  const token = host.auth.inviteInfo().token;
+  const p = await open(browser, `${base}/j/${token}`, name);
+  const ok = await p.page.evaluate(
+    async (t: string, n: string) => (await fetch('/api/join', { method: 'POST', body: JSON.stringify({ token: t, name: n }) })).ok,
+    token,
+    name,
+  );
+  assert.ok(ok, `${name} joins`);
+  await p.page.goto(`${base}/edit/`, { waitUntil: 'domcontentloaded' });
+  return p;
+}
+
+async function ready(p: Peer): Promise<void> {
+  await waitFor(`${p.name} online`, async () => {
+    // rhwp-studio asks once per document whether to probe local fonts; take the bundled substitutes
+    await p.page.evaluate(() => {
+      for (const b of document.querySelectorAll('.modal-overlay .dialog-footer button')) {
+        if (b.textContent === '대체 글꼴로 보기') (b as HTMLElement).click();
+      }
+    });
+    const s = await state(p);
+    return s.online && s.started;
+  }, 60_000);
+}
+
+/** Put the caret at the start of the document and focus the editor. */
+async function focusDoc(p: Peer): Promise<void> {
+  const box = await p.page.evaluate(() => {
+    const c = document.querySelector('#scroll-content canvas') as HTMLElement | null;
+    const r = c?.getBoundingClientRect();
+    return r ? { x: r.left + r.width * 0.3, y: r.top + 120 } : null;
+  });
+  assert.ok(box, `${p.name}: page canvas`);
+  await p.page.mouse.click(box.x, box.y);
+  await p.page.keyboard.down('Control');
+  await p.page.keyboard.press('Home');
+  await p.page.keyboard.up('Control');
+}
+
+async function converge(peers: Peer[]): Promise<string> {
+  try {
+    return await waitFor('convergence', async () => {
+      const ss = await Promise.all(peers.map(state));
+      const ok = ss.every((s) => s.online && !s.pending && s.seq === ss[0]!.seq && s.digest === ss[0]!.digest);
+      return ok ? ss[0]!.text : false;
+    });
+  } catch (err) {
+    for (const p of peers) {
+      const s = await state(p);
+      console.error(`  ${p.name}: online=${s.online} seq=${s.seq} pending=${s.pending} text=${JSON.stringify(s.text)} locks=${JSON.stringify(s.locks)}`);
+    }
+    throw err;
+  }
+}
+
+async function main(): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
+  const docPath = join(root, '공동문서.hwp');
+  copyFileSync(values.doc!, docPath);
+  const host = await startHost({
+    docPath,
+    sessionsRoot: join(root, 'sessions'),
+    editorDir: join(repo, 'packages/client/dist'),
+    joinDir: join(repo, 'packages/join-page'),
+    port: 0,
+    bind: '127.0.0.1',
+    hostName: '호스트',
+    lanAddress: '127.0.0.1',
+    hub: { compactAfterMs: 2_000 },
+  });
+  const base = `http://127.0.0.1:${host.port}`;
+  const browser = await puppeteer.launch({
+    executablePath: findChrome(),
+    headless: !values.headful,
+    args: ['--no-sandbox', '--lang=ko-KR'],
+  });
+  const peers: Peer[] = [];
+  let failed = false;
+  try {
+    const h = await open(browser, host.hostUrl.replace(/^http:\/\/[^/]+/, base), '호스트');
+    peers.push(h);
+    await ready(h);
+    console.log('✔ host editor loaded the shared document');
+
+    const kim = await joinPeer(browser, host, base, '김민수');
+    const lee = await joinPeer(browser, host, base, '이영희');
+    peers.push(kim, lee);
+    await Promise.all([ready(kim), ready(lee)]);
+    console.log('✔ two participants joined');
+
+    // host writes three paragraphs
+    await focusDoc(h);
+    await h.page.keyboard.type('first');
+    await h.page.keyboard.press('Enter');
+    await h.page.keyboard.type('second');
+    await h.page.keyboard.press('Enter');
+    await h.page.keyboard.type('third');
+    let text = await converge(peers);
+    assert.match(text, /first[\s\S]*second[\s\S]*third/);
+    console.log('✔ host typing reached everyone:', JSON.stringify(text));
+
+    // concurrent typing in different paragraphs
+    await focusDoc(kim); // paragraph 0
+    await focusDoc(lee);
+    await lee.page.keyboard.press('ArrowDown'); // paragraph 1
+    await lee.page.keyboard.press('End');
+    await sleep(300); // caret locks
+    await Promise.all([kim.page.keyboard.type('K-'), lee.page.keyboard.type('-L'), h.page.keyboard.type('!')]);
+    text = await converge(peers);
+    assert.match(text, /K-first[\s\S]*second-L[\s\S]*third!/);
+    console.log('✔ concurrent edits converged:', JSON.stringify(text));
+
+    // paragraph lock: lee cannot type into kim's paragraph
+    const sKim = await state(kim);
+    await waitFor('kim holds paragraph 0', async () => (await state(lee)).locks.some((l: Any) => l.owner === sKim.you && l.t === 'para' && l.para === 0));
+    await focusDoc(lee); // paragraph 0, locked by kim
+    await sleep(300);
+    await lee.page.keyboard.type('XX');
+    await sleep(500);
+    text = await converge(peers);
+    assert.ok(!text.includes('XX'), 'typing in a locked paragraph is blocked');
+    console.log('✔ paragraph lock blocks other users');
+
+    // a new paragraph by kim shifts lee's and host's paragraphs without a reload
+    await kim.page.keyboard.press('Enter');
+    await kim.page.keyboard.type('kim-new');
+    text = await converge(peers);
+    assert.match(text, /K-[\s\S]*kim-new[\s\S]*second-L/);
+    console.log('✔ structure change applied in place:', JSON.stringify(text));
+
+    // authorship: kim's characters are attributed to kim everywhere
+    const runs = (await state(lee)).runs as Array<{ runs: Array<{ author: string }> }>;
+    assert.ok(runs.some((e) => e.runs.some((r) => r.author === sKim.you)), 'kim has highlighted runs');
+    console.log('✔ authorship layer shared');
+
+    // newcomer replays the log (or the compacted base) and matches
+    const park = await joinPeer(browser, host, base, '박지훈');
+    peers.push(park);
+    await ready(park);
+    assert.equal(await converge(peers), text);
+    console.log('✔ late joiner matches');
+
+    // range delete across paragraphs (range lock, fragment handles) and its undo (document lock)
+    await h.page.keyboard.down('Control');
+    await h.page.keyboard.press('End');
+    await h.page.keyboard.up('Control');
+    for (const w of ['alpha', 'beta', 'gamma']) {
+      await h.page.keyboard.press('Enter');
+      await h.page.keyboard.type(w);
+    }
+    text = await converge(peers);
+    assert.match(text, /third![\s\S]*alpha[\s\S]*beta[\s\S]*gamma/);
+    await h.page.keyboard.down('Shift');
+    await h.page.keyboard.press('ArrowUp');
+    await h.page.keyboard.press('ArrowUp');
+    await h.page.keyboard.press('Home');
+    await h.page.keyboard.up('Shift');
+    await h.page.keyboard.press('Delete');
+    text = await waitFor('range delete everywhere', async () => {
+      const t = await converge(peers);
+      return !t.includes('alpha') && !t.includes('beta') ? t : false;
+    });
+    console.log('✔ range delete applied in place:', JSON.stringify(text));
+    await h.page.keyboard.down('Control');
+    await h.page.keyboard.press('KeyZ');
+    await h.page.keyboard.up('Control');
+    text = await waitFor('undo everywhere', async () => {
+      const t = await converge(peers);
+      return /alpha[\s\S]*beta[\s\S]*gamma/.test(t) ? t : false;
+    });
+    console.log('✔ undo of the range delete reached everyone:', JSON.stringify(text));
+
+    // a table through the menu command (structure op, replayed in place)
+    await h.page.keyboard.down('Control');
+    await h.page.keyboard.press('End');
+    await h.page.keyboard.up('Control');
+    await h.page.keyboard.press('Enter');
+    const controlsBefore = (await state(lee)).digest.split('\n').slice(1).join('\n');
+    await h.page.keyboard.down('Control');
+    await h.page.keyboard.press('KeyM');
+    await h.page.keyboard.up('Control');
+    await h.page.keyboard.press('KeyT');
+    // the shortcut opens rhwp's size picker; its last entry opens the full dialog
+    await waitFor('table picker', () =>
+      h.page.evaluate(() => {
+        const item = [...document.querySelectorAll('*')].find((el) => el.children.length <= 1 && /^\W*표 만들기/.test(el.textContent ?? '') && (el as HTMLElement).offsetParent);
+        (item as HTMLElement | undefined)?.click();
+        return Boolean(item);
+      }),
+    );
+    await waitFor('table dialog', () => h.page.evaluate(() => Boolean(document.querySelector('.modal-overlay .dialog-btn-primary'))));
+    await h.page.keyboard.press('Enter');
+    await waitFor('table everywhere', async () => {
+      await converge(peers);
+      const c = (await state(lee)).digest.split('\n').slice(1).join('\n');
+      return c !== controlsBefore ? c : false;
+    });
+    console.log('✔ table created in place on every client');
+
+    // "현재 버전 확인": confirmed copy written, highlights reset everywhere, new typing highlighted again
+    await h.page.evaluate(() => (window as Any).__rhwpCowork.session.checkpoint('e2e'));
+    await waitFor('highlights reset', async () => (await Promise.all(peers.map(state))).every((s) => s.runs.length === 0));
+    const confirmedDir = join(root, '확인본');
+    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.hwp')));
+    await focusDoc(kim);
+    await kim.page.keyboard.press('ArrowDown'); // paragraph 0 belongs to lee now
+    await sleep(300);
+    await kim.page.keyboard.type('Z');
+    await converge(peers);
+    const after = (await state(park)).runs as Array<{ runs: Array<{ author: string }> }>;
+    assert.ok(after.length > 0 && after.every((e) => e.runs.every((r) => r.author === sKim.you)), 'only edits after the checkpoint are highlighted');
+    console.log('✔ checkpoint saved a confirmed copy and reset the highlights');
+
+    // save through the admin API: a working copy next to the document
+    const saved = await host.hub.save();
+    assert.ok(existsSync(saved.path));
+    console.log('✔ saved', saved.path);
+
+    if (coworkLog.size) console.log('cowork log:\n  ' + [...coworkLog].join('\n  '));
+    const errors = peers.flatMap((p) => p.errors).filter((e) => !/favicon|DevTools/.test(e));
+    if (errors.length) console.log('browser errors:\n  ' + errors.join('\n  '));
+    assert.ok(!errors.some((e) => e.includes('external request')), 'no external requests');
+  } catch (err) {
+    failed = true;
+    console.error('✖', err);
+    if (coworkLog.size) console.error('cowork log:\n  ' + [...coworkLog].join('\n  '));
+    for (const p of peers) {
+      const info = await p.page
+        .evaluate(() => ({
+          toasts: [...document.querySelectorAll('.rc-toast')].map((t) => t.textContent),
+          runs: JSON.stringify((window as Any).__rhwpCowork?.session?.attribution?.()?.toJSON?.() ?? []).slice(0, 300),
+        }))
+        .catch(() => null);
+      if (info) console.error(`${p.name}: toasts=${JSON.stringify(info.toasts)} runs=${info.runs}`);
+      if (p.errors.length) console.error(`${p.name} errors:\n  ${p.errors.slice(0, 20).join('\n  ')}`);
+      await p.page.screenshot({ path: join(root, `${p.name}.png`) }).catch(() => {});
+    }
+    console.error('screenshots in', root);
+  } finally {
+    await browser.close();
+    await host.close();
+    if (!failed) rmSync(root, { recursive: true, force: true });
+  }
+  process.exit(failed ? 1 : 0);
+}
+
+await main();

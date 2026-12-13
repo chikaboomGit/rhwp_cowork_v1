@@ -1,0 +1,17 @@
+node_modules/
+dist/
+out/
+*.log
+.DS_Store
+# local build/runtime artifacts
+/work/
+/sessions/
+.env
+.env.*
+
+# upstream checkout (see vendor/rhwp.lock, scripts/fetch-rhwp.sh)
+/vendor/rhwp/
+
+# local toolchain (Node 24 for development)
+/.tools/
+packages/desktop/release/

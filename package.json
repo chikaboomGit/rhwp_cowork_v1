@@ -1,0 +1,24 @@
+{
+  "name": "rhwp-cowork",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LAN real-time co-editing utility for HWP/HWPX documents, built on rhwp",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "node --test \"tests/unit/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build:client": "node scripts/build-client.mjs",
+    "typecheck:client": "node scripts/build-client.mjs --typecheck",
+    "host": "node packages/server/src/cli.ts"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
+}

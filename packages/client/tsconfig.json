@@ -1,0 +1,23 @@
+{
+  "extends": "../../vendor/rhwp/rhwp-studio/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": [
+        "../../vendor/rhwp/rhwp-studio/src/*"
+      ],
+      "@wasm/*": [
+        "../../vendor/rhwp/pkg/*"
+      ],
+      "@rhwp/hwpctrl/studio-plugin": [
+        "../../vendor/rhwp/rhwp-studio/types/rhwp-hwpctrl-plugin.d.ts"
+      ]
+    },
+    "typeRoots": [
+      "../../vendor/rhwp/rhwp-studio/node_modules/@types"
+    ]
+  },
+  "include": [
+    "src",
+    "../../vendor/rhwp/rhwp-studio/src/vite-env.d.ts"
+  ]
+}

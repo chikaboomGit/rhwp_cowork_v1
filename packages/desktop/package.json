@@ -1,0 +1,20 @@
+{
+  "name": "rhwp-cowork",
+  "productName": "rhwp 공동편집",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LAN real-time co-editing for HWP/HWPX documents (rhwp based)",
+  "license": "MIT",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "node ../../scripts/build-desktop.mjs",
+    "start": "node ../../scripts/build-desktop.mjs && electron .",
+    "dist:win": "node ../../scripts/build-desktop.mjs && electron-builder --win portable --x64"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2"
+  }
+}

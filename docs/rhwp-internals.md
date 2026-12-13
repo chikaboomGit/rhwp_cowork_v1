@@ -1,0 +1,199 @@
+# rhwp v0.9.2 내부 구조와 공동편집 연결 지점 (0단계 정적 조사 결과)
+
+- 대상: upstream `edwardkim/rhwp` 태그 v0.9.2, 커밋 `c5208776` (`vendor/rhwp.lock`)
+- 방법: 소스 읽기만 했습니다. 빌드와 실행은 하지 않았습니다. **"확인 필요"** 표시는 실기 검증이 남은 항목입니다.
+- `HwpDocument` WASM API 전체 목록(640개 메서드, 인자, 분류)은 [rhwp-wasm-api.md](rhwp-wasm-api.md)에 있습니다.
+- 아래 경로는 `vendor/rhwp/rhwp-studio/src/` 기준이고, 줄 번호는 v0.9.2 기준입니다.
+
+## 1. 빌드와 체크아웃 전제
+
+- **WASM 패키지 경로**: `vite.config.ts`의 별칭 `@wasm/rhwp.js`는 `../pkg/rhwp.js`를 가리킵니다.
+  - `pkg/`는 git에 없으므로 빌드해서 만들어야 합니다(Docker `docker compose run --rm wasm` 또는 `scripts/wasm-pack-locked.sh`).
+  - `rhwp-studio/public/rhwp.js`·`rhwp.d.ts`는 커밋된 예전 빌드입니다. 소스보다 메서드가 24개 적습니다(표 `*ByPath` 계열 등). **반드시 소스에서 새로 빌드한 pkg를 씁니다.**
+- **글꼴 경로**: `public/fonts`는 `../../assets/fonts`를 가리키는 심볼릭 링크입니다. 그래서 `scripts/fetch-rhwp.sh --studio`에 `assets/fonts`, `assets/font-rules`를 포함시켰습니다.
+- **우리 Vite 설정이 복제할 항목**:
+  - 별칭: `@`, `@wasm/rhwp.js`
+  - define: `__APP_VERSION__`, `__RHWP_DISABLE_EXTERNAL_WEBFONTS__`, `__RHWP_HWPCTRL__`, `__RHWP_AI__`
+  - VitePWA(서비스 워커)는 넣지 않습니다.
+
+## 2. 부팅과 인스턴스 확보
+
+- `main.ts`는 모듈을 평가하는 즉시 `initialize()`를 실행합니다.
+- 다음 인스턴스는 export되지 않고, 운영 빌드에서는 `window`에도 노출되지 않습니다: `WasmBridge`, `EventBus`, `CanvasView`, `InputHandler`, `CommandDispatcher`.
+  - 노출되는 것은 `window.rhwpStudio.{automation, plugins, fonts, ...}`뿐입니다.
+- 플러그인 레지스트리는 허용 목록(hwpctrl, ai-assistant)만 받으므로, 공식 플러그인 경로로는 연결할 수 없습니다.
+- **결정**: `packages/client/src/main.ts`가 rhwp 모듈들을 먼저 import해 **프로토타입을 패치한 뒤** `vendor/rhwp/rhwp-studio/src/main.ts`를 동적 import합니다.
+  - `InputHandler`는 생성자에서 핸들러를 `bind`합니다. 따라서 `onKeyDown`, `onInput` 같은 패치는 **studio main을 import하기 전에** 설치해야 효과가 있습니다.
+
+| 확보 대상 | 패치 지점 | 비고 |
+|---|---|---|
+| 메인 `WasmBridge` | `WasmBridge.prototype.initialize`(첫 호출의 `this`) | 비교 기능(`compare/diff-engine.ts`, `ui/compare-result-window.ts`)이 `WasmBridge`를 추가로 만듭니다. 인스턴스 동일성으로 걸러야 합니다. |
+| `InputHandler`와 dispatcher | `InputHandler.prototype.setDispatcher(dispatcher)` | `main.ts` 826행에서 1회 호출됩니다. |
+| `EventBus` | `EventBus.prototype.on`의 첫 인스턴스 | `CanvasView`, `InputHandler`, `main`이 같은 버스를 씁니다. |
+| `CanvasView` | `CanvasView.prototype.getVirtualScroll` 등 | `InputHandler` 생성 직전에 호출됩니다. |
+| 문서 객체 | `wasm.borrowDocumentHandle()` | 문서를 불러올 때마다 `documentGeneration`이 증가합니다. |
+
+## 3. 변경 캡처
+
+- **가장 낮은 공통 통로**는 `HwpDocument.prototype`입니다. wasm-bindgen 클래스이고, `__wrap`도 같은 프로토타입을 씁니다.
+  - `WasmBridge`는 `this.doc.method()`, `(this.doc as any).method()` 등 여러 방식으로 호출합니다. 그래도 모두 이 프로토타입을 지납니다.
+- **변경 메서드의 권위 목록**: `core/mutation-method-registry.ts`의 `MUTATING_METHODS`(upstream 테스트가 지킴)와 `EXCLUDED_NON_DOCUMENT`.
+  - 우리 op 분류표(`packages/client/src/op-catalog.ts`)는 이 목록을 import해 기본 분류로 씁니다. **목록에 없는 변경 메서드는 C 연산으로 처리합니다.**
+- **명령 경계**: 모든 편집은 `InputHandler.executeOperation(desc)`(input-handler.ts 3422행) 한 곳을 지납니다.
+  - `desc.kind`는 `command`, `snapshot`, `record` 중 하나입니다. snapshot의 `operationType` 목록은 아래 "스냅샷 연산"에 있습니다.
+  - 예외가 하나 있습니다: 일괄 텍스트 붙여넣기(input-handler.ts 3412행)는 `history.recordWithoutExecute`를 직접 호출합니다.
+  - **결정**: 묶음(batch)의 경계는 `executeOperation` 래퍼로 정합니다. 그 바깥의 호출(IME, 드래그 중 직접 변경)은 마이크로태스크 단위로 묶습니다.
+- **IME**:
+  - 조합 중에는 `onInput`(input-handler-text.ts 570행)이 `replaceTextAtRaw`로 **이력 없이** 문서를 직접 바꿉니다.
+  - `compositionend`에서 `kind:'record'`로 `InsertTextCommand` 하나를 기록합니다.
+  - 캡처 계층은 조합 중의 개별 호출을 A 연산으로 실시간 전송합니다. 같은 문단 락 안이므로 안전합니다.
+  - 원격 연산이 조합 중에 도착하면 `ih['isComposing']`이 풀릴 때까지 화면 반영을 미룹니다. 문서에는 적용하되 렌더만 미룰지는 **확인 필요**합니다.
+- **스냅샷 연산**: 표, 쪽, 붙여넣기, 머리말 등 대부분의 구조 편집은 `SnapshotCommand`입니다(command.ts 3124행).
+  - `saveSnapshot()` 후 operation을 실행하고, 되돌리기는 `restoreSnapshot(beforeId)`로 **문서 전체를 복원**합니다. 6절을 참고하세요.
+  - 스냅샷 `operationType` 목록: addBookmark, applyCharFormatCellBlock, applyCharFormatInHeaderFooter, applyHfTemplate, applyParaFormatInFootnote, applyParaFormatInHf, applyStyle, assignPictureImage, cellNumberFormat, clearCellBlock, columnBreak, columnSettings, createHeaderFooter, createStyle, createTable, cutObject, cutTable, deleteBookmark, deleteCellBlock, deleteFootnote, deleteHeaderFooter, deleteHyperlink, deleteObject, deleteSelectionInHeaderFooter, deleteStyle, deleteTable, deleteTableColumn, deleteTableRow, document-agent:*, editHyperlink, editMemo, endnoteShape, equationEdit, formAction, formatCopyCellProps, insertEndnote, insertEquation, insertField, insertFootnote, insertNewNumber, insertPicture, insertTableColumn, insertTableRow, mergeTableCells, mergeTableWithNext, objectProps, pageBorder, pageBreak, pageHide, pageMargin, pageSetup, pasteControl, pasteHtml, pasteHwpJson, pasteImage, pasteInternal, pastePlainTextInHeaderFooter, pasteTableCellsTransposed, relocatePicture, removeField, renameBookmark, replaceAll, replaceSelectionInHeaderFooter, replaceText, resizeTableCells, resizeTableProportional, setColumnDef, splitTable, splitTableCell, tableBlockCalc, tableFormula, toggleTableCaption, updateFieldProps, updateStyle, visitHyperlink, `plugin:<id>:<label>`.
+
+## 4. 주소 체계
+
+- **오프셋 단위**: `char_offset`는 Rust `char`(유니코드 스칼라) 단위입니다. **UTF-16이 아닙니다.**
+  - 표·그림 같은 확장 컨트롤은 위치를 차지하지 않습니다. 탭, 줄바꿈, 자동번호 자리표시는 1자를 차지합니다.
+  - 캡처할 때 삽입 길이는 `[...text].length`(코드 포인트 수)로 셉니다.
+  - `*Logical` 메서드, `pasteHtml`의 offset, `splitSection`은 "논리 오프셋"(컨트롤 = 1)을 씁니다. 변환 함수는 `logicalToTextOffset`, `textToLogicalOffset`(본문 전용)입니다.
+- **셀 경로 JSON**(path_json, cell_path_json):
+  - 형식: `[{"controlIndex":c,"cellIndex":k,"cellParaIndex":p}, ...]`, `parentParaIdx`(본문 문단)는 별도 인자로 받습니다.
+  - 각 단계는 현재 문단의 `controls[c]` → 셀 k → 문단 p로 내려갑니다.
+  - 표를 가리키는 `*ByPath`(`parse_table_path`)에서는 마지막 단계의 `controlIndex`만 의미가 있습니다.
+  - `cellIndex` 65534는 표 캡션입니다.
+  - 우리 `ParaAddr{sec, path:[{para, ctrl, cell}...], para}`와 1:1로 대응합니다. `packages/protocol/src/rhwp-path.ts`가 이 코덱(`'rhwp'`)입니다.
+    - ppi = `path[0].para`
+    - i번째 단계 = `{controlIndex: path[i].ctrl, cellIndex: path[i].cell, cellParaIndex: path[i+1]?.para ?? para}`
+- **평면 주소** `(sec, ppi, ci, cei, cpi)`는 깊이 1 경로와 같습니다. `ArgBinding`의 `pathPara`/`pathCtrl`/`pathCell`(level 0)과 `para`로 묶습니다.
+- **컨트롤 인덱스**: `controls[]` 원시 배열의 인덱스입니다. 구역 정의·단 정의·필드 시작 컨트롤도 포함합니다.
+  - 컨트롤 수 조회는 본문이면 `getControlTextPositions(sec, para)`(길이 = 컨트롤 수, 값 = 앵커 위치)로 합니다.
+  - 셀 안에서는 `findNearestControlAt(place_json, ...)`이나 HwpCtrl 목록 조회를 씁니다. **확인 필요**: 셀 문단의 컨트롤 수를 세는 가장 싼 방법.
+- **문단 수와 길이**: `getParagraphCount(sec)`, `getCellParagraphCountByPath(sec, ppi, path)`, `getParagraphLength`, `getCellParagraphLengthByPath`. 문단 전체 텍스트를 한 번에 주는 API는 없으므로 `getTextRange(sec, para, 0, len)`을 씁니다.
+- **안정 문단 ID는 v0.9.2에 없습니다.** 인덱스 기반 주소와 구조 변화(`StructureDelta`) 변환을 그대로 씁니다.
+
+## 5. 다른 인스턴스에서 같게 재실행되지 않는 것과 대응
+
+| 항목 | 내용 | 대응 |
+|---|---|---|
+| 되돌리기 저널 핸들 | `saveSnapshot`, `captureDeleteRange`, `captureSectionRaw`, `capturePictureTransform`, `borderPaintUndoId`: 인스턴스마다 0부터 세는 id | `outHandle`/`inHandles`로 전파하고, 작성자별 "원래 id → 내 id" 표로 바꿔 끼웁니다(`ops.ts` `WireCall`). |
+| 내부 클립보드 | `copy*`가 인스턴스 안에 채우고 `pasteInternal*`·`pasteControl`이 읽음 | **공동편집 모드에서는 `hasInternalClipboard()`를 false로 감쌉니다.** 복사할 때 studio가 `text/html`(`exportSelectionHtml`, input-handler-keyboard.ts 1986행)을 시스템 클립보드에 넣으므로, 붙여넣기는 자체 완결형 `pasteHtml*`로 갑니다. **확인 필요**: HTML 왕복의 서식 보존 정도와 개체(`copyControl`) 붙여넣기. |
+| `paste_cascade_count` | 반복 `pasteControl`의 위치 보정값 | 위와 같이 `pasteControl`을 쓰지 않습니다. |
+| 메모 시각 | `insertMemo*`가 `Utc::now()`를 기록 | 메모 날짜만 PC마다 몇 ms 다릅니다. digest는 텍스트·구조 기반이라 영향이 없습니다. 저장본은 스냅샷 제공자 한 곳의 값을 씁니다. |
+| 활성 필드 | `setActiveField*` 상태가 누름틀 경계에서 입력 위치를 바꿈 | `setActiveField*`, `clearActiveField`도 `STATE` 호출로 묶음에 포함해 전파합니다. |
+| 쪽 번호 기반 호출 | `setPageHideOnPage`, `toggleHideHeaderFooter`(토글, 저장 안 됨) | 쪽 번호는 PC마다 배치가 달라 다를 수 있습니다. `setPageHideOnPage`는 C 연산으로 두고, `toggleHideHeaderFooter`는 전파하지 않습니다(보기 상태). |
+| 찾아 바꾸기 | `replaceOne`/`replaceAll`이 검색 결과에 의존 | studio는 `replaceText`/`replaceAll` 스냅샷 연산을 씁니다. `replaceAll`은 C 연산(문서 잠금)으로 처리합니다. |
+| 환경 의존 배치 | 편집하면 줄 배치(line_segs)가 DPI·글꼴·canvas 측정값으로 다시 계산되어 저장됨 | 내보낸 바이트는 PC마다 다를 수 있습니다. digest에 쓰지 않습니다(9절). |
+| 변경하는 getter | `getCharShapeRunsInCellByPath`, `getCellCharPropertiesAtByPath`(`&mut self`) | **확인 필요**: 내보내기 결과에 영향이 있는지. |
+| 이미지 바이트 | `insertPicture*`, `assignPictureImage`, `injectExternalImage*`, `createBullet` | `Uint8Array` 인자는 BlobRef로 바꾸고 바이너리 프레임으로 보냅니다. |
+
+## 6. 되돌리기 정책
+
+- `SnapshotCommand`의 되돌리기는 문서 전체를 복원합니다. 그 사이 들어온 원격 편집까지 지우므로, **원격 편집이 반영된 뒤에는 스냅샷 명령을 되돌릴 수 없습니다.**
+- 정밀 명령(`InsertTextCommand` 등)은 위치 기반입니다. 원격 구조 변화(문단 수 변화)가 생기면 기록된 위치가 낡습니다.
+- **결정**: 원격 묶음을 적용할 때 다음 중 하나라도 해당하면 내 되돌리기 기록을 비웁니다(`history.clear(wasm)`). 상태 표시줄에 "다른 사용자의 편집으로 되돌리기 기록을 비웠습니다"를 잠깐 보여 줍니다.
+  - (a) 원격 묶음에 구조 변화가 있음
+  - (b) 내 되돌리기 스택에 스냅샷 명령이 있음
+- 스냅샷 명령의 되돌리기(`restoreSnapshot`)는 C 연산입니다. 문서 잠금을 얻으려고 동결하는 동안 다른 사람의 편집이 들어오면 위 규칙으로 기록이 비워지므로, 되돌리기를 취소하고 안내합니다.
+
+## 7. 원격 묶음 적용 뒤 화면 갱신 (확인 필요: 순서)
+
+1. 조합 중(`ih['isComposing']`)이면 대기열에 넣습니다. 아니면 `ih.flushDeferredPaginationIfNeeded('remote', false)`를 호출합니다.
+2. 감싸지 않은 원본 `HwpDocument` 메서드로 실행합니다. 재전파는 하지 않습니다.
+3. 내 커서와 선택 앵커를 구조 변화만큼 보정해 `ih['cursor'].moveTo(pos)`로 둡니다.
+4. `eventBus.emit('document-mutated', 'remote')`와 `eventBus.emit('document-changed', 'remote')`를 보냅니다.
+   - `CanvasView`가 다시 배치하고 그립니다(`refreshPages`).
+   - 이어지는 `document-layout-refreshed`로 `InputHandler`가 커서와 선택을 다시 그립니다.
+5. `ih['updateCaret']()`를 호출합니다.
+
+- 대안: `ih.triggerAfterEdit()`(공개)는 4와 5를 한 번에 합니다.
+- 화면 반영을 확실히 끝내야 할 때는 `await canvasView.refreshDocumentAgentMutation()`을 씁니다.
+
+## 8. 커서, 선택, 오버레이 (하이라이트와 락 표시)
+
+- **커서**
+  - 위치: `InputHandler.cursor: CursorState`(private). 읽기는 `ih.getCursorPosition(): DocumentPosition`, 선택은 `ih.getSelection()`입니다.
+  - `DocumentPosition`: `sectionIndex, paragraphIndex, charOffset, parentParaIndex?, controlIndex?, cellIndex?, cellParaIndex?, cellPath?: {controlIndex, cellIndex, cellParaIndex}[]`. 머리말·꼬리말·각주 모드는 별도 필드로 표시합니다.
+  - 커서 변경 감지: `cursor-rect-updated`, `cursor-para-changed` 이벤트. 전용 "selection-changed" 이벤트는 없습니다.
+- **개체 선택**
+  - 표: `table-object-selection-changed`, `ih.getSelectedTableRef()` → `{sec, ppi, ci, cellPath?}`
+  - 그림: `picture-object-selection-changed`, `ih.getSelectedPictureRef()`
+  - → 영역 락을 요청하는 시점입니다.
+- **범위 → 사각형**
+  - 본문: `wasm.getSelectionRects(sec, sp, so, ep, eo)`
+  - 셀: `getSelectionRectsInCell` / `getSelectionRectsInCellByPath`
+  - 머리말·꼬리말과 각주에도 각각 전용 함수가 있습니다.
+  - 결과는 쪽 좌표(배율 미적용) `{pageIndex, x, y, width, height}`입니다.
+- **화면 배치**: `engine/selection-renderer.ts`의 `SelectionRenderer`가 `#scroll-content` 안에 `div.selection-layer`를 만듭니다.
+  - left = `virtualScroll.getPageLeftResolved(page, w) + x*zoom`
+  - top = `virtualScroll.getPageOffset(page) + y*zoom`
+  - 작성자 하이라이트와 락 표시는 `ui/memo-markers.ts`의 패턴을 따라 별도 층으로 그립니다.
+  - 다시 그리는 시점: `document-changed`, `document-layout-refreshed`, `zoom-changed`, 스크롤, `ResizeObserver`, `wasm.documentGeneration` 변경.
+- **원격 사용자 커서와 표 외곽선**: `wasm.getCursorRect*`, `getTableBBox`, `getTableBBoxAtPage`.
+
+## 9. 문서 불러오기와 digest
+
+- **프로그래밍 방식 불러오기**: `eventBus.emit('open-document-bytes', {bytes, fileName, fileHandle:null, skipUnsavedGuard:true, requestId})` → 완료되면 `open-document-bytes:done {requestId, ok, error}`.
+  - 내부에서 `loadBytes` → `initializeDocument` → `inputHandler.deactivate()`가 실행되며, 되돌리기 기록과 선택이 비워집니다.
+  - 최근 문서 목록에 남을 수 있습니다(**확인 필요**).
+- **새 참여자와 비상 복구**: 위 경로로 base를 연 뒤, 로그를 원본 메서드로 재실행하고 화면을 한 번 갱신합니다.
+- **digest**: 해시 API는 없습니다. 내보낸 바이트는 환경에 따라 달라질 수 있으므로 쓰지 않습니다.
+  - **결정**: digest = SHA-256(`getTextFileUnicode()` + `getStructure(...)` 같은 텍스트·구조 덤프). 정확한 조합은 **확인 필요**합니다.
+- **내보내기**: `exportHwp()` / `exportHwpx()`. 내보내기 직전 `wasm.onBeforeExport` 훅이 있습니다.
+
+## 10. 입력 차단 지점 (남의 락)
+
+- 문서 전체 읽기 전용 플래그는 없습니다. 양식 모드(`editMode:'form'`)는 의미가 다르고, `deactivate()`는 기록을 지웁니다.
+- **결정**: 아래 네 곳을 감쌉니다.
+  1. `InputHandler.prototype.executeOperation`: 실행 전에 락을 검사합니다. 대상은 desc와 `getCursorPosition()`입니다.
+  2. `CommandDispatcher.prototype.dispatchWithResult`: B·C 명령 ID를 보류하고 락을 요청합니다.
+  3. IME `onInput`과 `onPaste`: `executeOperation`보다 먼저 문서를 바꾸므로 따로 막습니다.
+  4. 최종 안전망: `HwpDocument.prototype` 래퍼가 B·C 호출을 락 없이 받으면 거부합니다.
+
+## 11. 단축키 (rhwp-studio 기본값과 한컴 한글 비교)
+
+- **rhwp-studio 기본 단축키**(`command/shortcut-map.ts`): Ctrl+Z/Y, Ctrl+B/I/U, Alt+L(글자 모양), Alt+T(문단 모양), F6(스타일), F7(편집 용지), Alt+C(모양 복사), Alt+F10(문자표), Ctrl+Enter(쪽 나누기), Ctrl+Shift+Enter(단 나누기), Alt+Enter(줄·칸 추가), Alt+Delete(줄·칸 삭제), 정렬과 글자 크기·장평·자간(Alt+Shift+…), Ctrl+F·F2·L(찾기), Alt+G(이동), Ctrl+E(지우기), Alt+N(새 문서).
+- **연속 키**:
+  - Ctrl+K,{H,B,N}
+  - **Ctrl+M,{A,Z,N,S,M}**: 한글의 Ctrl+N,x를 대신합니다. 브라우저가 Ctrl+N을 가져가기 때문입니다.
+  - Ctrl+G,{C,T,P,W,Q}, Alt+V,T
+- **한글과 다른 점**: `Ctrl+N,T`(표 만들기)는 rhwp에 연결이 없습니다. `table:create`는 단축키가 없습니다.
+  - **결정**: 오버레이 키맵(`packages/client/src/hwp-keymap.ts`)이 전용 프로그램(Electron)에서 한글식 `Ctrl+N,{T,A,Z,N,S,M,P}`를 해당 명령 ID로 연결합니다. 브라우저에서는 Ctrl+M,x 대체를 안내합니다.
+- **명령 ID 분류**(디스패처 게이트용):
+  - A: `format:*` 글자·문단 서식 대부분
+  - B: `table:*`, `insert:*`(개체), `edit:paste`/`edit:cut`(여러 문단), `hyperlink:*`, `insert:bookmark`
+  - C: `page:*`, `file:page-setup`, `format:style-dialog`(스타일 정의 변경), `edit:find-replace`(모두 바꾸기), 머리말·꼬리말
+
+## 12. 글꼴과 오프라인
+
+- `RHWP_DISABLE_EXTERNAL_WEBFONTS=1`이면 jsdelivr CDN 글꼴 95개가 목록과 `@font-face`에서 빠집니다. 함초롬바탕·함초롬돋움도 CDN 항목이라 함께 빠지고, 대체 글꼴로 그립니다.
+- 로컬에 포함되는 글꼴(`assets/fonts`, 69개 파일): Pretendard, Noto Sans/Serif KR, 나눔고딕·명조, D2Coding, 고운바탕·돋움, RHWPOldHangul, RHWPPublicBatang 등.
+- 대체 규칙: 맑은 고딕→Pretendard, 돋움·굴림→NotoSansKR, 바탕→NotoSerifKR, 궁서→GowunBatang.
+- 함초롬 글꼴을 쓰는 기관이라면 로컬 설치 글꼴을 `window.rhwpStudio.fonts.setProvider`로 공급할 수 있습니다(**확인 필요**).
+- 그 밖의 네트워크 사용: AI 플러그인은 `RHWP_WITHOUT_AI=1`로 제거합니다. 분석·업데이트 확인용 URL은 없습니다.
+
+## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
+
+2026-12-14에 개발용 WASM(LTO 끔)과 `tests/e2e/coedit.e2e.ts`(chrome-headless-shell 159, 호스트와 참여자 3명)로 확인한 결과입니다.
+
+- [x] 캡처 범위
+  - `pkg/rhwp.d.ts`의 `HwpDocument` 메서드 630개를 카탈로그·읽기 규칙과 대조했습니다.
+  - studio가 실제로 호출하는 변경 메서드 가운데 빠져 있던 것을 추가했습니다: 셀 안 개체(`cellCtrl` 주소), `createTableEx`(옵션 JSON 주소 `bodyJson`, 바인딩 `jsonSec`·`jsonPara`), 양식 값, 연결선, 셀 테두리, 결정적 부기 호출(`updateConnectorsInSection`, `ensureDefault*`, `removeBorderFillTails`).
+  - 커서 이동(`moveVertical*`)과 글꼴 환경 호출(`pageHasFootnoteFootholds`, `setObservedFontFallbacks` 등)은 읽기로 분류합니다. 이것을 문서 변경으로 잘못 분류하면 방향키 하나에도 문서 잠금이 걸리던 문제를 E2E에서 발견해 고쳤습니다.
+  - 남은 미분류 변경 메서드는 C(문서 잠금)로 처리됩니다. 처음 호출될 때 콘솔에 `[cowork] uncatalogued mutation: <이름>`이 한 번 기록됩니다.
+- [x] 그 자리 반영(E2E): 다음 동작이 다른 PC에서 다시 불러오기 없이 반영되고 모든 화면의 digest가 같았습니다.
+  - 동시 입력, 문단 나누기
+  - 여러 문단 범위 삭제와 그 되돌리기(핸들 바꿔 끼우기, 문서 잠금)
+  - 표 만들기(`Ctrl+M,T` → 크기 선택 → 대화상자)
+  - 늦은 참여자의 로그 재실행
+- [x] 7절 갱신 순서: 원격 적용 뒤 화면, 커서, 락 표시가 정상입니다(스크린샷 확인).
+- [x] 하이라이트와 확인: "현재 버전 확인" 결과 확인본 파일이 생기고 모든 화면의 하이라이트가 초기화되며, 그 뒤 입력만 다시 표시됩니다.
+  - 문서 잠금이 걸려 있는 동안 확인을 누르면, 서버가 잠금이 풀린 직후 확인을 실행합니다.
+- [x] 오프라인: 편집기 페이지에서 호스트 밖으로 나가는 요청이 없습니다(E2E 검사).
+  - 글꼴 규칙 데이터에 CDN 주소가 있지만 `__RHWP_DISABLE_EXTERNAL_WEBFONTS__`로 요청하지 않습니다.
+- [x] 로컬 글꼴 감지 대화상자: studio가 문서를 열 때마다 묻습니다. 공동편집에서는 페이지당 한 번만 묻고, 재동기화로 다시 열 때는 앞선 답을 씁니다(어댑터).
+- [ ] IME 조합 중 원격 반영 시점(문서 적용과 렌더 지연)을 확인합니다. 헤드리스 브라우저로는 한글 IME를 재현할 수 없어 실기에서 확인해야 합니다.
+- [ ] 그림 넣기, HTML 붙여넣기, 머리말 편집, 셀 안 편집의 그 자리 반영을 E2E에 추가합니다.
+- [ ] Windows 10 LTSC 2019에서 Electron portable exe를 확인합니다: 시작 시간, WASM 동작, 단축키 통과, 한글 IME.
+- [ ] 릴리스용 WASM(업스트림 프로필: LTO, codegen-units=1)으로 다시 빌드한 뒤 같은 E2E를 통과하는지 확인합니다.

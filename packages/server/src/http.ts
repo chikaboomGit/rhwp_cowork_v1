@@ -1,0 +1,508 @@
+// HTTP routes and the WebSocket endpoint of the host server.
+//
+//   GET  /j/<token>             join page (ES5, works in IE11 to show guidance)
+//   GET  /api/invite/<token>    invite status for the join page
+//   POST /api/join              {token, name} -> personal session cookie
+//   GET  /host?key=<adminKey>   loopback only: the host editor window signs in
+//   GET  /edit/...              editor (session cookie required)
+//   GET  /ws                    WebSocket (session cookie + same-origin required)
+//   GET  /download/app          the desktop program (valid invite or session)
+//   GET  /api/me                current participant
+//   *    /api/admin/...         loopback + (host session or X-Admin-Key)
+
+import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { extname, join, normalize, resolve, sep } from 'node:path';
+import type { Duplex } from 'node:stream';
+import { WebSocketServer, type RawData, type WebSocket } from 'ws';
+import { safeEqual, type Participant } from './auth.ts';
+import type { CoworkHub, HubConn } from './hub.ts';
+import { listLanAddresses, primaryLanAddress } from './lan.ts';
+
+export const SESSION_COOKIE = 'rc_sid';
+
+export interface HttpOptions {
+  /** Built editor (packages/client build output). */
+  editorDir: string;
+  /** Join page directory (packages/join-page). */
+  joinDir: string;
+  /** Path of the running rhwp-cowork.exe, offered at /download/app. */
+  appExePath?: string;
+  /** Name shown in the host's notices / logs. */
+  hostName?: string;
+  maxPayloadBytes?: number;
+  /** Close a connection whose send buffer grows beyond this (slow client). */
+  maxBufferedBytes?: number;
+  heartbeatMs?: number;
+  /** Preferred LAN address for invite links. */
+  lanAddress?: string;
+  log?: (line: string) => void;
+}
+
+const TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json',
+};
+
+// The editor needs WebAssembly compilation, inline styles (canvas layout) and blob/data images.
+// Checked against the real build in phase 0 (docs/rhwp-internals.md).
+const EDITOR_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data: blob:",
+  "connect-src 'self' ws: wss:",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join('; ');
+
+const JOIN_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+export function parseCookies(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (header ?? '').split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const k = part.slice(0, i).trim();
+    const v = part.slice(i + 1).trim();
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+export function isLoopback(req: IncomingMessage): boolean {
+  const a = req.socket.remoteAddress ?? '';
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+}
+
+function clientIp(req: IncomingMessage): string {
+  return (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+}
+
+/** Resolve `rel` inside `root`, refusing traversal. */
+export function safeJoin(root: string, rel: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rel);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0')) return null;
+  const base = resolve(root);
+  const p = resolve(base, normalize(`.${sep}${decoded}`));
+  return p === base || p.startsWith(base + sep) ? p : null;
+}
+
+function send(res: ServerResponse, status: number, body: string | Buffer, type = 'text/plain; charset=utf-8', extra: Record<string, string> = {}): void {
+  res.writeHead(status, {
+    'Content-Type': type,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    ...extra,
+  });
+  res.end(body);
+}
+
+function json(res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void {
+  send(res, status, JSON.stringify(body), 'application/json; charset=utf-8', extra);
+}
+
+function redirect(res: ServerResponse, location: string, extra: Record<string, string> = {}): void {
+  res.writeHead(302, { Location: location, 'Cache-Control': 'no-store', ...extra });
+  res.end();
+}
+
+async function readJson(req: IncomingMessage, limit = 16 * 1024): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > limit) throw new Error('body too large');
+    chunks.push(chunk as Buffer);
+  }
+  if (!size) return {};
+  const v = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new Error('bad body');
+  return v as Record<string, unknown>;
+}
+
+function serveFile(res: ServerResponse, path: string, csp?: string, cache = 'no-cache'): boolean {
+  let st;
+  try {
+    st = statSync(path);
+  } catch {
+    return false;
+  }
+  if (!st.isFile()) return false;
+  res.writeHead(200, {
+    'Content-Type': TYPES[extname(path).toLowerCase()] ?? 'application/octet-stream',
+    'Content-Length': String(st.size),
+    'Cache-Control': cache,
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    ...(csp ? { 'Content-Security-Policy': csp } : {}),
+  });
+  createReadStream(path).pipe(res);
+  return true;
+}
+
+const sessionCookie = (sid: string) => `${SESSION_COOKIE}=${encodeURIComponent(sid)}; HttpOnly; SameSite=Strict; Path=/`;
+
+export class CoworkHttp {
+  readonly server: Server;
+  private wss: WebSocketServer;
+  private hub: CoworkHub;
+  private opts: HttpOptions;
+  private port = 0;
+  private lan: string | undefined;
+  private heartbeat: ReturnType<typeof setInterval>;
+  private alive = new WeakMap<WebSocket, boolean>();
+
+  constructor(hub: CoworkHub, opts: HttpOptions) {
+    this.hub = hub;
+    this.opts = opts;
+    this.lan = opts.lanAddress;
+    this.server = createServer((req, res) => {
+      this.route(req, res).catch((err: Error) => {
+        this.log(`http error ${req.method} ${req.url}: ${err.message}`);
+        if (!res.headersSent) json(res, 500, { ok: false, error: 'server-error' });
+        else res.destroy();
+      });
+    });
+    this.server.headersTimeout = 20_000;
+    this.server.requestTimeout = 120_000;
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: opts.maxPayloadBytes ?? 256 * 1024 * 1024, perMessageDeflate: false });
+    this.server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head));
+    this.heartbeat = setInterval(() => this.beat(), opts.heartbeatMs ?? 30_000);
+    this.heartbeat.unref?.();
+  }
+
+  private log(line: string): void {
+    this.opts.log?.(line);
+  }
+
+  /** Listen on `port` or the next free one (up to +20). Resolves with the bound port. */
+  listen(port: number, host = '0.0.0.0'): Promise<number> {
+    return new Promise((resolveListen, rejectListen) => {
+      let attempt = 0;
+      const tryPort = (p: number) => {
+        const onError = (err: NodeJS.ErrnoException) => {
+          this.server.off('listening', onListening);
+          if (err.code === 'EADDRINUSE' && port !== 0 && attempt < 20) {
+            attempt += 1;
+            tryPort(p + 1);
+          } else {
+            rejectListen(err);
+          }
+        };
+        const onListening = () => {
+          this.server.off('error', onError);
+          const addr = this.server.address();
+          this.port = typeof addr === 'object' && addr ? addr.port : p;
+          resolveListen(this.port);
+        };
+        this.server.once('error', onError);
+        this.server.once('listening', onListening);
+        this.server.listen(p, host);
+      };
+      tryPort(port);
+    });
+  }
+
+  get boundPort(): number {
+    return this.port;
+  }
+
+  setLanAddress(address: string): void {
+    this.lan = address;
+  }
+
+  inviteUrl(): string {
+    return `http://${primaryLanAddress(this.lan)}:${this.port}/j/${this.hub.auth.inviteInfo().token}`;
+  }
+
+  hostUrl(): string {
+    return `http://127.0.0.1:${this.port}/host?key=${encodeURIComponent(this.hub.auth.adminKey)}`;
+  }
+
+  close(): Promise<void> {
+    clearInterval(this.heartbeat);
+    for (const ws of this.wss.clients) ws.terminate();
+    this.wss.close();
+    return new Promise((r) => {
+      this.server.close(() => r());
+      this.server.closeAllConnections?.();
+    });
+  }
+
+  private participantOf(req: IncomingMessage): Participant | undefined {
+    return this.hub.auth.bySessionId(parseCookies(req.headers.cookie)[SESSION_COOKIE]);
+  }
+
+  // ---------------------------------------------------------------- routes
+
+  private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const path = url.pathname;
+    const method = req.method ?? 'GET';
+
+    if (method === 'GET' && (path === '/' || path === '/index.html')) {
+      return this.participantOf(req) ? redirect(res, '/edit/') : this.serveJoin(res, 'index.html');
+    }
+    if (method === 'GET' && path.startsWith('/j/')) return this.serveJoin(res, 'index.html');
+    if (method === 'GET' && path.startsWith('/join/')) {
+      const f = safeJoin(this.opts.joinDir, path.slice('/join/'.length));
+      if (f && serveFile(res, f, JOIN_CSP)) return;
+      return send(res, 404, 'not found');
+    }
+    if (method === 'GET' && path.startsWith('/api/invite/')) {
+      const status = this.hub.auth.inviteValid(path.slice('/api/invite/'.length));
+      const inv = this.hub.auth.inviteInfo();
+      return json(res, 200, {
+        status,
+        ...(status === 'invalid-token' ? {} : { doc: this.hub.doc.name, expiresAt: inv.expiresAt }),
+        app: Boolean(this.opts.appExePath && existsSync(this.opts.appExePath)),
+      });
+    }
+    if (method === 'POST' && path === '/api/join') return this.join(req, res);
+    if (method === 'GET' && path === '/host') return this.hostSignIn(req, res, url);
+    if (method === 'GET' && path === '/api/me') {
+      const p = this.participantOf(req);
+      if (!p) return json(res, 401, { ok: false });
+      return json(res, 200, { ok: true, you: this.hub.auth.toUserInfo(p, this.hub.isConnected(p.id)), doc: this.hub.doc });
+    }
+    if (method === 'GET' && path === '/download/app') return this.download(req, res, url);
+    if (path.startsWith('/api/admin/')) return this.admin(req, res, path.slice('/api/admin/'.length), method);
+    if (method === 'GET' && (path === '/edit' || path.startsWith('/edit/'))) return this.serveEditor(req, res, path);
+    return send(res, 404, 'not found');
+  }
+
+  private serveJoin(res: ServerResponse, file: string): void {
+    const f = join(this.opts.joinDir, file);
+    if (!serveFile(res, f, JOIN_CSP, 'no-store')) send(res, 500, 'join page missing');
+  }
+
+  private serveEditor(req: IncomingMessage, res: ServerResponse, path: string): void {
+    if (!this.participantOf(req)) return redirect(res, '/');
+    if (path === '/edit') return redirect(res, '/edit/');
+    const rel = path.slice('/edit/'.length) || 'index.html';
+    const f = safeJoin(this.opts.editorDir, rel);
+    if (!f) return send(res, 400, 'bad path');
+    const html = f.endsWith('.html');
+    // Vite emits content-hashed files under assets/: safe to cache.
+    const cache = rel.startsWith('assets/') ? 'private, max-age=31536000, immutable' : 'no-cache';
+    if (serveFile(res, f, html ? EDITOR_CSP : undefined, cache)) return;
+    // client-side routes fall back to the editor page
+    if (!extname(rel) && serveFile(res, join(this.opts.editorDir, 'index.html'), EDITOR_CSP)) return;
+    send(res, 404, 'not found');
+  }
+
+  private async join(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req);
+    } catch {
+      return json(res, 400, { ok: false, reason: 'bad-request' });
+    }
+    const token = typeof body.token === 'string' ? body.token : '';
+    const r = this.hub.auth.join(token, body.name, clientIp(req));
+    if (!r.ok) return json(res, r.reason === 'rate-limited' ? 429 : 403, { ok: false, reason: r.reason });
+    this.log(`join ${r.participant.name} (${r.participant.ip})`);
+    json(res, 200, { ok: true, redirect: '/edit/' }, { 'Set-Cookie': sessionCookie(r.participant.sessionId) });
+  }
+
+  private hostSignIn(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    const key = url.searchParams.get('key') ?? '';
+    if (!isLoopback(req) || !safeEqual(key, this.hub.auth.adminKey)) return send(res, 403, 'forbidden');
+    const p = this.hub.auth.joinHost(this.opts.hostName ?? '호스트', clientIp(req));
+    redirect(res, '/edit/', { 'Set-Cookie': sessionCookie(p.sessionId) });
+  }
+
+  private download(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    const allowed = this.participantOf(req) || this.hub.auth.inviteValid(url.searchParams.get('t') ?? '') === 'ok';
+    if (!allowed) return send(res, 403, 'forbidden');
+    const exe = this.opts.appExePath;
+    if (!exe || !existsSync(exe)) return send(res, 404, '전용 프로그램 파일이 없습니다.');
+    const st = statSync(exe);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(st.size),
+      'Content-Disposition': `attachment; filename="rhwp-cowork.exe"`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    createReadStream(exe).pipe(res);
+  }
+
+  // ----------------------------------------------------------------- admin
+
+  private adminAllowed(req: IncomingMessage): boolean {
+    if (!isLoopback(req)) return false;
+    const header = req.headers['x-admin-key'];
+    if (typeof header === 'string' && safeEqual(header, this.hub.auth.adminKey)) return true;
+    return this.participantOf(req)?.role === 'host';
+  }
+
+  adminState(): Record<string, unknown> {
+    const inv = this.hub.auth.inviteInfo();
+    const users = this.hub.auth.all().map((p) => ({
+      ...this.hub.auth.toUserInfo(p, this.hub.isConnected(p.id)),
+      ip: p.ip,
+      joinedAt: p.joinedAt,
+    }));
+    return {
+      doc: this.hub.doc,
+      invite: { token: inv.token, expiresAt: inv.expiresAt, revoked: inv.revoked, url: this.inviteUrl() },
+      lan: { current: primaryLanAddress(this.lan), all: listLanAddresses(), port: this.port },
+      users,
+      locks: this.hub.lockList(),
+      checkpoints: this.hub.checkpointList(),
+      seq: this.hub.seq,
+      baseSeq: this.hub.baseSeq,
+      saved: this.hub.savedInfo(),
+      app: Boolean(this.opts.appExePath && existsSync(this.opts.appExePath)),
+    };
+  }
+
+  private async admin(req: IncomingMessage, res: ServerResponse, action: string, method: string): Promise<void> {
+    if (!this.adminAllowed(req)) return json(res, 403, { ok: false, reason: 'forbidden' });
+    // Admin calls from the host's own page must be same-origin (no cross-site form posts).
+    const origin = req.headers.origin;
+    if (origin && origin !== `http://${req.headers.host}`) return json(res, 403, { ok: false, reason: 'origin' });
+    if (method === 'GET' && action === 'state') return json(res, 200, { ok: true, ...this.adminState() });
+    if (method !== 'POST') return json(res, 405, { ok: false });
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req);
+    } catch {
+      return json(res, 400, { ok: false, reason: 'bad-request' });
+    }
+    const minutes = (v: unknown, def: number) => {
+      const n = typeof v === 'number' && Number.isFinite(v) ? v : def;
+      return Math.min(24 * 60, Math.max(5, n)) * 60_000;
+    };
+    const id = typeof body.id === 'string' ? body.id : '';
+    switch (action) {
+      case 'invite/extend':
+        this.hub.auth.extend(minutes(body.minutes, 30));
+        return json(res, 200, { ok: true, ...this.adminState() });
+      case 'invite/reissue':
+        this.hub.reissue(minutes(body.minutes, 120), body.drop === true);
+        return json(res, 200, { ok: true, ...this.adminState() });
+      case 'invite/revoke':
+        this.hub.auth.revoke();
+        return json(res, 200, { ok: true, ...this.adminState() });
+      case 'kick':
+        return json(res, 200, { ok: this.hub.kick(id) });
+      case 'role':
+        return json(res, 200, { ok: body.role === 'admin' || body.role === 'editor' ? this.hub.setRole(id, body.role) : false });
+      case 'lan':
+        if (typeof body.address === 'string' && listLanAddresses().some((a) => a.address === body.address)) {
+          this.lan = body.address;
+          return json(res, 200, { ok: true, ...this.adminState() });
+        }
+        return json(res, 400, { ok: false });
+      case 'save':
+        try {
+          return json(res, 200, { ok: true, ...(await this.hub.save()) });
+        } catch (err) {
+          return json(res, 200, { ok: false, error: (err as Error).message });
+        }
+      case 'checkpoint': {
+        const host = this.hub.auth.all().find((p) => p.role === 'host');
+        if (!host || !this.hub.isConnected(host.id)) return json(res, 200, { ok: false, error: '호스트 편집기가 연결되어 있지 않습니다.' });
+        void this.hub.checkpoint(host.id, typeof body.memo === 'string' ? body.memo.slice(0, 200) : undefined);
+        return json(res, 200, { ok: true });
+      }
+      case 'end':
+        return json(res, 200, { ok: true, ...(await this.hub.end()) });
+      default:
+        return json(res, 404, { ok: false });
+    }
+  }
+
+  // ------------------------------------------------------------- websocket
+
+  private upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const reject = (code: number, text: string) => {
+      socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      socket.destroy();
+    };
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (url.pathname !== '/ws') return reject(404, 'Not Found');
+    // Browsers attach cookies to cross-site WebSocket handshakes too: insist on our own origin.
+    const origin = req.headers.origin;
+    if (!origin || origin !== `http://${req.headers.host}`) return reject(403, 'Forbidden');
+    const p = this.participantOf(req);
+    if (!p) return reject(401, 'Unauthorized');
+    this.wss.handleUpgrade(req, socket, head, (ws) => this.connected(p, ws));
+  }
+
+  private connected(p: Participant, ws: WebSocket): void {
+    const maxBuffered = this.opts.maxBufferedBytes ?? 128 * 1024 * 1024;
+    const conn: HubConn = {
+      sendText: (text) => {
+        if (ws.readyState !== ws.OPEN) return;
+        if (ws.bufferedAmount > maxBuffered) {
+          this.log(`closing slow connection of ${p.name}`);
+          ws.terminate();
+          return;
+        }
+        ws.send(text);
+      },
+      sendBinary: (data) => {
+        if (ws.readyState === ws.OPEN) ws.send(data, { binary: true });
+      },
+      close: () => ws.close(4000, 'bye'),
+    };
+    this.alive.set(ws, true);
+    ws.on('pong', () => this.alive.set(ws, true));
+    ws.on('message', (data: RawData, isBinary: boolean) => {
+      const buf = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
+      if (isBinary) this.hub.handleBinary(p.id, conn, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+      else this.hub.handleText(p.id, conn, buf.toString('utf8'));
+    });
+    ws.on('close', () => this.hub.detach(p.id, conn));
+    ws.on('error', () => ws.terminate());
+    this.hub.attach(p, conn);
+    this.log(`connected ${p.name}`);
+  }
+
+  private beat(): void {
+    for (const ws of this.wss.clients) {
+      if (this.alive.get(ws) === false) {
+        ws.terminate();
+        continue;
+      }
+      this.alive.set(ws, false);
+      ws.ping();
+    }
+  }
+}

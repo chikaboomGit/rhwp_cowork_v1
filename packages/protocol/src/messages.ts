@@ -1,0 +1,131 @@
+// WebSocket messages between editor clients and the host server.
+// Text frames carry JSON (these types); binary frames carry documents and blobs
+// (see encodeFrame / decodeFrame).
+
+import type { Run } from './ops.ts';
+import type { Batch } from './ops.ts';
+import type { LockEntry, LockTarget } from './locks.ts';
+import type { ParaAddr } from './para-addr.ts';
+import type { SequencedBatch } from './sequencer.ts';
+
+export type Role = 'host' | 'admin' | 'editor';
+
+export interface UserInfo {
+  id: string;
+  name: string;
+  color: string;
+  role: Role;
+  connected: boolean;
+  /** Paragraph the caret is in (server state), for presence display. */
+  caret?: ParaAddr;
+}
+
+export interface CheckpointInfo {
+  n: number;
+  seq: number;
+  ts: number;
+  by: string;
+  byName: string;
+  memo?: string;
+  /** File name of the confirmed copy written on the host, when saved. */
+  file?: string;
+}
+
+export interface DocInfo {
+  name: string;
+  format: 'hwp' | 'hwpx';
+}
+
+export type AttributionJSON = Array<{ addr: ParaAddr; runs: Run[] }>;
+
+export type ClientMsg =
+  | { t: 'op'; baseSeq: number; batch: Batch }
+  /** `seq`: server sequence the target's coordinates refer to (sent via ClientSync.control). */
+  | { t: 'lock'; target: LockTarget; seq: number }
+  | { t: 'unlock'; kind?: LockTarget['t'] }
+  | { t: 'frozen' }
+  | { t: 'digest'; seq: number; hash: string }
+  | { t: 'resync' }
+  | { t: 'checkpoint'; memo?: string }
+  | { t: 'save' }
+  /** The client cannot answer a snapshotRequest (export failed). */
+  | { t: 'snapshotError'; reqId: string; error: string }
+  | { t: 'ping' };
+
+export type ServerMsg =
+  /** Followed by one binary frame {kind:'doc'} with the base document. */
+  | {
+      t: 'welcome';
+      you: UserInfo;
+      doc: DocInfo;
+      baseSeq: number;
+      seq: number;
+      /** Entries after baseSeq: replay them on the base document. */
+      log: SequencedBatch[];
+      /** Authorship at `seq` (after the log). */
+      attribution: AttributionJSON;
+      /** Lock table at `seq`. */
+      locks: LockEntry[];
+      users: UserInfo[];
+      checkpoints: CheckpointInfo[];
+      settings: { idleLockMs: number };
+    }
+  | { t: 'ack'; id: string; seq: number; ts: number }
+  | { t: 'op'; entry: SequencedBatch }
+  | { t: 'reject'; id: string; reason: string; holder?: string }
+  /** Lock table in the coordinates of server sequence `seq`. */
+  | { t: 'locks'; seq: number; list: LockEntry[] }
+  /** `target` is mapped to the coordinates of `seq`. */
+  | { t: 'lockResult'; seq: number; target: LockTarget; ok: boolean; holder?: string }
+  | { t: 'users'; list: UserInfo[] }
+  /** Export the document at your current (fully acknowledged) state and send it as a {kind:'doc'} frame. */
+  | { t: 'snapshotRequest'; reqId: string; format: 'hwp' | 'hwpx' }
+  | { t: 'freeze'; holder: string; holderName: string }
+  | { t: 'unfreeze' }
+  | { t: 'checkpoints'; list: CheckpointInfo[] }
+  | { t: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
+  /** Your document digest differs from the reference: send {t:'resync'}. */
+  | { t: 'desync'; seq: number }
+  | { t: 'pong' }
+  | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' };
+
+export interface FrameHeader {
+  kind: 'doc' | 'blob';
+  /** doc: snapshot request id (client->server) or 'base' (server->client); blob: blob id. */
+  id: string;
+  seq?: number;
+}
+
+/** Binary frame: [u32 BE header length][header JSON (UTF-8)][payload]. */
+export function encodeFrame(header: FrameHeader, payload: Uint8Array): Uint8Array {
+  const h = new TextEncoder().encode(JSON.stringify(header));
+  const out = new Uint8Array(4 + h.length + payload.length);
+  new DataView(out.buffer).setUint32(0, h.length, false);
+  out.set(h, 4);
+  out.set(payload, 4 + h.length);
+  return out;
+}
+
+export function decodeFrame(data: Uint8Array): { header: FrameHeader; payload: Uint8Array } {
+  if (data.length < 4) throw new Error('short frame');
+  const len = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0, false);
+  if (4 + len > data.length) throw new Error('bad frame header length');
+  const header = JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + len))) as FrameHeader;
+  return { header, payload: data.subarray(4 + len) };
+}
+
+/** Light highlight colours (readable under black text), picked deterministically per user. */
+export const AUTHOR_COLORS = [
+  '#ffd6a5', '#caffbf', '#9bf6ff', '#bdb2ff', '#ffc6ff', '#fdffb6',
+  '#a0c4ff', '#ffadad', '#d0f4de', '#e4c1f9', '#f1c0e8', '#b9fbc0',
+];
+
+export function colorFor(seed: string, taken: ReadonlySet<string> = new Set()): string {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619) >>> 0;
+  for (let k = 0; k < AUTHOR_COLORS.length; k++) {
+    const c = AUTHOR_COLORS[(h + k) % AUTHOR_COLORS.length]!;
+    if (!taken.has(c)) return c;
+  }
+  return AUTHOR_COLORS[h % AUTHOR_COLORS.length]!;
+}

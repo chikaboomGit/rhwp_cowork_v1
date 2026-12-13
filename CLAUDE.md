@@ -1,0 +1,43 @@
+# rhwp-cowork
+
+LAN real-time co-editing utility for HWP/HWPX on top of upstream rhwp (Rust + WASM editor).
+The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in `docs/rhwp-internals.md`.
+
+## Rules
+- NEVER modify upstream rhwp under `vendor/rhwp/`. It is a pinned, git-ignored checkout (`vendor/rhwp.lock`, `scripts/fetch-rhwp.sh`).
+  If runtime wrapping cannot reach something, add a minimal patch under `patches/` applied at build time, document it, and ask the user first.
+- All access to rhwp-studio internals goes through `packages/client/src/rhwp-adapter.ts` (single place to re-check on rhwp upgrades).
+- `packages/protocol` is pure TypeScript shared by server and client: no DOM, no Node APIs, no rhwp imports.
+  Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
+- Target runtime: Windows 10 LTSC 2019/2021 (offline, standard user, no Edge/WebView2 on 2019). No external CDN or network access at runtime.
+- Never write session authorship/highlights into the HWP file; they live in the authorship layer only.
+- The original document is never overwritten by default (`<name>_공동편집.hwp`, confirmed versions under `확인본/`).
+
+## Layout
+- `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.
+- `packages/server/` — HTTP/WebSocket hub (runs inside Electron main; also standalone Node for dev/tests).
+- `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
+  `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
+  `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`.
+- `packages/join-page/` — ES5 join page (must render in IE11).
+- `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`), bundled with esbuild
+  (`scripts/build-desktop.mjs`) and packaged as a portable exe (`scripts/build-exe.sh`, Docker `electronuserland/builder:wine`).
+- `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.
+- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful]` (needs the client build;
+  Chrome from `$CHROME` or `.tools/browsers/chrome-headless-shell`; puppeteer-core from rhwp-studio's node_modules). Run it after
+  any change to capture, catalog, gates, remote apply or the adapter; failures leave screenshots and print each client's state.
+- `docs/사용설명서.md` — Korean end-user manual; keep it in sync with UI texts and behaviour.
+
+## Commands
+- Node 24+ is required. Unit tests: `npm test` (runs `node --test "tests/unit/**/*.test.ts"`).
+- Fetch upstream: `scripts/fetch-rhwp.sh` (build set) or `scripts/fetch-rhwp.sh --studio` (editor sources only).
+- WASM build (needs Docker), from `vendor/rhwp`: `cp .env.docker.example .env.docker && docker compose --env-file .env.docker run --rm wasm`.
+  Upstream's release profile (LTO, 1 codegen unit) takes hours; for development add
+  `-e CARGO_PROFILE_RELEASE_LTO=off -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8` to `run`. Release packages use the upstream profile.
+- Studio build flags for offline use: `RHWP_DISABLE_EXTERNAL_WEBFONTS=1 RHWP_WITHOUT_AI=1`.
+- Editor (client) build: `npm run build:client` → `packages/client/dist` (uses rhwp-studio's own Vite/tsc; runs `npm ci` there once).
+  Type-check: `npm run typecheck:client` (needs `vendor/rhwp/pkg`).
+- New HwpDocument methods after an rhwp upgrade: classify them in `packages/client/src/op-catalog.ts` (unknown mutations fall back to
+  class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
+- Dev host: `npm run host -- <doc.hwp>` (serves `packages/client/dist`, prints host and invite URLs).
+- A local Node 24 may live in the git-ignored `.tools/node/bin` (survives reboots, unlike temp dirs).

@@ -1,0 +1,418 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  bodyAddr,
+  decodeFrame,
+  encodeFrame,
+  type Batch,
+  type ClientMsg,
+  type FrameHeader,
+  type ServerMsg,
+  type Step,
+} from '../../packages/protocol/src/index.ts';
+import { Auth, type Participant } from '../../packages/server/src/auth.ts';
+import { CoworkHub, type HubConn, type HubOptions } from '../../packages/server/src/hub.ts';
+import { DocStore } from '../../packages/server/src/store.ts';
+import { capInsert, capSplit, FakeDoc } from './helpers/fake-doc.ts';
+
+const HWP = (n = 1) => new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, n, n, n]);
+const tick = () => new Promise((r) => setImmediate(r));
+
+class FakeConn implements HubConn {
+  texts: ServerMsg[] = [];
+  bins: Array<{ header: FrameHeader; payload: Uint8Array }> = [];
+  closed = false;
+  sendText(text: string): void {
+    this.texts.push(JSON.parse(text) as ServerMsg);
+  }
+  sendBinary(data: Uint8Array): void {
+    const f = decodeFrame(data);
+    this.bins.push({ header: f.header, payload: new Uint8Array(f.payload) });
+  }
+  close(): void {
+    this.closed = true;
+  }
+  all<T extends ServerMsg['t']>(t: T): Array<Extract<ServerMsg, { t: T }>> {
+    return this.texts.filter((m): m is Extract<ServerMsg, { t: T }> => m.t === t);
+  }
+  last<T extends ServerMsg['t']>(t: T): Extract<ServerMsg, { t: T }> | undefined {
+    return this.all(t).at(-1);
+  }
+}
+
+interface Peer {
+  p: Participant;
+  c: FakeConn;
+}
+
+function setup(hubOpts: Partial<HubOptions> = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-hub-'));
+  const out = join(root, 'out');
+  const sessions = join(root, 'sessions');
+  DocStore.create(sessions, { id: 's1', doc: { name: '보고서.hwp', format: 'hwp' }, outputDir: out, createdAt: 1 }, HWP());
+  const session = DocStore.open(join(sessions, 's1'));
+  const auth = new Auth({ tokenTtlMs: 60_000, maxParticipants: 10, joinAttemptsPerMinute: 10 });
+  const opts = { freezeTimeoutMs: 300, snapshotTimeoutMs: 300, compactAfterMs: 1e9, ...hubOpts };
+  const hub = new CoworkHub(auth, session, opts);
+  const connect = (p: Participant): Peer => {
+    const c = new FakeConn();
+    hub.attach(p, c);
+    return { p, c };
+  };
+  const host = connect(auth.joinHost('호스트', '127.0.0.1'));
+  const join1 = (name: string): Peer => {
+    const r = auth.join(auth.inviteInfo().token, name, '10.0.0.2');
+    assert.ok(r.ok);
+    return connect(r.participant);
+  };
+  const send = (peer: Peer, msg: ClientMsg) => hub.handleText(peer.p.id, peer.c, JSON.stringify(msg));
+  let n = 0;
+  const op = (peer: Peer, baseSeq: number, steps: Step[], cls: Batch['cls'] = 'A', author = peer.p.id): string => {
+    const id = `b${++n}`;
+    send(peer, { t: 'op', baseSeq, batch: { id, author, cls, steps } });
+    return id;
+  };
+  const lock = (peer: Peer, target: Extract<ClientMsg, { t: 'lock' }>['target'], seq = hub.seq) => send(peer, { t: 'lock', target, seq });
+  const answerSnapshot = (peer: Peer, bytes: Uint8Array, seq = hub.seq) => {
+    const req = peer.c.last('snapshotRequest');
+    assert.ok(req, 'expected a snapshot request');
+    hub.handleBinary(peer.p.id, peer.c, encodeFrame({ kind: 'doc', id: req.reqId, seq }, bytes));
+  };
+  const cleanup = () => {
+    hub.dispose();
+    rmSync(root, { recursive: true, force: true });
+  };
+  return { root, out, sessions, auth, hub, host, join: join1, connect, send, op, lock, answerSnapshot, cleanup };
+}
+
+test('welcome, ordering, lock validation and persistence', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const w = kim.c.last('welcome')!;
+    assert.equal(w.you.id, kim.p.id);
+    assert.equal(w.seq, 0);
+    assert.deepEqual(kim.c.bins[0]!.header, { kind: 'doc', id: 'base', seq: 0 });
+    assert.deepEqual(kim.c.bins[0]!.payload, HWP());
+
+    const doc = FakeDoc.create(['hello', 'world']);
+    s.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    assert.equal(kim.c.last('lockResult')!.ok, true);
+    assert.equal(s.host.c.last('locks')!.list[0]!.owner, kim.p.id);
+
+    const id = s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'abc')]);
+    assert.deepEqual(kim.c.last('ack'), { t: 'ack', id, seq: 1, ts: kim.c.last('ack')!.ts });
+    assert.equal(s.host.c.last('op')!.entry.seq, 1);
+    assert.equal(kim.c.all('op').length, 0, 'the author gets an ack, not its own op');
+
+    // the host cannot type in kim's paragraph, nor send a batch in kim's name
+    s.op(s.host, 1, [capInsert(doc, bodyAddr(0, 0), 0, 'x')]);
+    assert.equal(s.host.c.last('reject')!.reason, 'locked');
+    assert.equal(s.host.c.last('reject')!.holder, kim.p.id);
+    s.op(s.host, 1, [capInsert(doc, bodyAddr(0, 1), 0, 'x')], 'A', kim.p.id);
+    assert.equal(s.host.c.last('reject')!.reason, 'invalid');
+    // malformed batches are refused without touching the state
+    s.send(s.host, { t: 'op', baseSeq: 1, batch: { id: 'bad', author: s.host.p.id, cls: 'A', steps: [{ addrs: [{ sec: -1 }], bind: [], effects: [] }] } as unknown as Batch });
+    assert.equal(s.host.c.last('reject')!.reason, 'invalid');
+    assert.equal(s.hub.seq, 1);
+
+    const runs = s.hub.attribution().get(bodyAddr(0, 0));
+    assert.deepEqual(runs.map((r) => [r.start, r.end, r.author]), [[0, 3, kim.p.id]]);
+    const reopened = DocStore.open(join(s.sessions, 's1'));
+    assert.equal(reopened.log.length, 1);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('lock requests are mapped from the client sequence to the current state', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const lee = s.join('이영희');
+    const doc = FakeDoc.create(['hello', 'world']);
+    s.lock(s.host, { t: 'para', addr: bodyAddr(0, 1) }, 0);
+    s.lock(kim, { t: 'para', addr: bodyAddr(0, 0) }, 0);
+    s.op(kim, 0, [capSplit(doc, bodyAddr(0, 0), 2)]);
+    assert.equal(s.hub.seq, 1);
+    // the host's lock followed "world" to paragraph 2
+    const hostLock = s.hub.lockList().find((e) => e.owner === s.host.p.id)!;
+    assert.deepEqual(hostLock.target, { t: 'para', addr: bodyAddr(0, 2) });
+
+    // lee still sees the old document: paragraph 1 there is "world" (now 2)
+    s.lock(lee, { t: 'para', addr: bodyAddr(0, 1) }, 0);
+    let r = lee.c.last('lockResult')!;
+    assert.equal(r.ok, false);
+    assert.equal(r.holder, s.host.p.id);
+    assert.deepEqual(r.target, { t: 'para', addr: bodyAddr(0, 2) });
+    // at sequence 1, paragraph 1 is the new "llo" paragraph
+    s.lock(lee, { t: 'para', addr: bodyAddr(0, 1) }, 1);
+    r = lee.c.last('lockResult')!;
+    assert.equal(r.ok, true);
+    // a sequence outside the log cannot be mapped
+    s.lock(lee, { t: 'para', addr: bodyAddr(0, 1) }, 7);
+    assert.equal(lee.c.last('lockResult')!.ok, false);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('save asks the host for a snapshot, writes the working copy and compacts', async () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const doc = FakeDoc.create(['hello']);
+    s.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'ab')]);
+    s.op(kim, 1, [capInsert(doc, bodyAddr(0, 0), 2, 'cd')]);
+
+    const saving = s.hub.save();
+    // the host fails, the next editor answers
+    const req = s.host.c.last('snapshotRequest')!;
+    s.send(s.host, { t: 'snapshotError', reqId: req.reqId, error: 'export failed' });
+    s.answerSnapshot(kim, HWP(7));
+    const r = await saving;
+    assert.equal(r.seq, 2);
+    assert.ok(r.path.endsWith('보고서_공동편집.hwp'));
+    assert.deepEqual(new Uint8Array(readFileSync(r.path)), HWP(7));
+    assert.equal(readdirSync(join(s.out, '보고서_공동편집_백업')).length, 1);
+    assert.equal(s.hub.baseSeq, 2);
+
+    const reopened = DocStore.open(join(s.sessions, 's1'));
+    assert.equal(reopened.baseSeq, 2);
+    assert.equal(reopened.log.length, 0);
+    assert.deepEqual(reopened.baseBytes, HWP(7));
+    assert.equal(reopened.baseAttribution.length, 1);
+
+    // a newcomer starts from the new base
+    const lee = s.join('이영희');
+    assert.equal(lee.c.last('welcome')!.baseSeq, 2);
+    assert.deepEqual(lee.c.bins.at(-1)!.payload, HWP(7));
+
+    // invalid snapshots (wrong file type) are refused
+    s.op(kim, 2, [capInsert(doc, bodyAddr(0, 0), 0, 'z')]);
+    const again = s.hub.save();
+    s.answerSnapshot(s.host, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+    s.answerSnapshot(kim, HWP(8));
+    assert.equal((await again).seq, 3);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('a handle produced before the base forces a new base before newcomers are welcomed', async () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const h = `${s.host.p.id}:frag:0`;
+    const capture: Step = { call: { m: 'captureDeleteRange', a: [0, 0, 0, 0, 1], outHandle: h }, addrs: [], bind: [], effects: [] };
+    const restore: Step = { call: { m: 'restoreDeleteFragment', a: [h], inHandles: [0] }, addrs: [], bind: [], effects: [] };
+    s.op(s.host, 0, [capture]);
+    const saving = s.hub.save();
+    s.answerSnapshot(s.host, HWP(2), 1);
+    await saving;
+    assert.equal(s.hub.baseSeq, 1);
+
+    // the restore refers to a handle that only instances which saw seq 1 being applied have
+    s.op(s.host, 1, [restore], 'B');
+    assert.equal(s.hub.seq, 2);
+    const compactReq = s.host.c.last('snapshotRequest')!;
+    assert.ok(compactReq, 'an immediate compaction is requested');
+
+    const lee = s.join('이영희');
+    assert.equal(lee.c.all('welcome').length, 0, 'the welcome waits for the new base');
+    assert.ok(!kim.c.last('snapshotRequest'));
+    s.answerSnapshot(s.host, HWP(3), 2);
+    await tick();
+    const w = lee.c.last('welcome')!;
+    assert.equal(w.baseSeq, 2);
+    assert.equal(w.log.length, 0);
+    assert.deepEqual(lee.c.bins.at(-1)!.payload, HWP(3));
+
+    // releasing an unknown journal entry is harmless and does not force a base
+    const discard: Step = { call: { m: 'discardDeleteFragment', a: [h], inHandles: [0] }, addrs: [], bind: [], effects: [] };
+    const before = s.host.c.all('snapshotRequest').length;
+    s.op(s.host, 2, [discard]);
+    assert.equal(s.host.c.all('snapshotRequest').length, before);
+    const park = s.join('박지훈');
+    assert.equal(park.c.last('welcome')!.baseSeq, 2);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('checkpoint freezes everyone, writes the confirmed copy and resets highlights', async () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const doc = FakeDoc.create(['hello', 'world']);
+    s.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'ab')]);
+    assert.equal(s.hub.attribution().entries().length, 1);
+
+    s.send(kim, { t: 'checkpoint' });
+    assert.equal(kim.c.last('notice')!.level, 'warn', 'editors may not confirm');
+
+    s.send(s.host, { t: 'checkpoint', memo: '1차 검토' });
+    assert.ok(s.host.c.last('freeze') && kim.c.last('freeze'));
+    s.send(kim, { t: 'frozen' });
+    s.send(s.host, { t: 'frozen' });
+    await tick();
+    s.answerSnapshot(s.host, HWP(3), 1);
+    await tick();
+    await tick();
+
+    const files = readdirSync(join(s.out, '확인본'));
+    assert.equal(files.length, 1);
+    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.hwp$/);
+    const reset = kim.c.last('op')!.entry;
+    assert.equal(reset.seq, 2);
+    assert.deepEqual(reset.batch.steps[0]!.effects, [{ t: 'reset' }]);
+    assert.ok(s.host.c.last('op'), 'the confirming admin also receives the reset');
+    const cps = kim.c.last('checkpoints')!.list;
+    assert.equal(cps.length, 1);
+    assert.equal(cps[0]!.memo, '1차 검토');
+    assert.equal(cps[0]!.seq, 2);
+    assert.ok(kim.c.last('unfreeze'));
+    assert.equal(s.hub.attribution().entries().length, 0);
+    assert.equal(s.hub.lockList().some((e) => e.target.t === 'doc'), false);
+
+    // later edits are highlighted again
+    s.op(kim, 2, [capInsert(doc, bodyAddr(0, 0), 0, 'z')]);
+    assert.deepEqual(s.hub.attribution().get(bodyAddr(0, 0)).map((r) => [r.start, r.end]), [[0, 1]]);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('document lock: others are frozen, their edits refused until unlock', async () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const doc = FakeDoc.create(['hello', 'world']);
+    s.lock(s.host, { t: 'para', addr: bodyAddr(0, 1) });
+
+    // a document-class batch needs the document lock
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'x')], 'C');
+    assert.equal(kim.c.last('reject')!.reason, 'locked');
+
+    s.lock(kim, { t: 'doc' });
+    assert.ok(s.host.c.last('freeze'));
+    assert.equal(kim.c.last('freeze'), undefined, 'the holder is not frozen');
+    assert.equal(kim.c.all('lockResult').length, 0, 'granted only after the others flushed');
+    s.send(s.host, { t: 'frozen' });
+    assert.equal(kim.c.last('lockResult')!.ok, true);
+
+    s.op(s.host, 0, [capInsert(doc, bodyAddr(0, 1), 0, 'y')]);
+    assert.equal(s.host.c.last('reject')!.reason, 'locked');
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'x')], 'C');
+    assert.equal(kim.c.last('ack')!.seq, 1);
+
+    s.send(kim, { t: 'unlock', kind: 'doc' });
+    assert.ok(s.host.c.last('unfreeze'));
+    // the host's paragraph lock survived the freeze
+    s.op(s.host, 1, [capInsert(doc, bodyAddr(0, 1), 0, 'y')]);
+    assert.equal(s.host.c.last('ack')!.seq, 2);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('freeze times out for silent editors; the holder disconnecting unfreezes', async () => {
+  const s = setup({ freezeTimeoutMs: 30 });
+  try {
+    const kim = s.join('김민수');
+    s.lock(kim, { t: 'doc' });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(kim.c.last('lockResult')!.ok, true);
+    s.hub.detach(kim.p.id, kim.c);
+    assert.ok(s.host.c.last('unfreeze'));
+    assert.equal(s.hub.lockList().length, 0);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('digest mismatch against the host asks the editor to resync', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const lee = s.join('이영희');
+    s.send(kim, { t: 'digest', seq: 0, hash: 'bbb' });
+    s.send(lee, { t: 'digest', seq: 0, hash: 'aaa' });
+    assert.equal(kim.c.last('desync'), undefined);
+    s.send(s.host, { t: 'digest', seq: 0, hash: 'aaa' });
+    assert.deepEqual(kim.c.last('desync'), { t: 'desync', seq: 0 });
+    assert.equal(lee.c.last('desync'), undefined);
+
+    s.send(kim, { t: 'resync' });
+    assert.equal(kim.c.all('welcome').length, 2);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('kick, replaced connections and crash recovery', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const doc = FakeDoc.create(['hello', 'world']);
+    s.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'ab')]);
+
+    // the same participant opens a second window
+    const second = s.connect(kim.p);
+    assert.deepEqual(kim.c.last('bye'), { t: 'bye', reason: 'replaced' });
+    assert.ok(kim.c.closed);
+    s.op(kim, 1, [capInsert(doc, bodyAddr(0, 0), 0, 'zz')]);
+    assert.equal(s.hub.seq, 1, 'messages from the replaced connection are ignored');
+
+    assert.equal(s.hub.kick(kim.p.id), true);
+    assert.deepEqual(second.c.last('bye'), { t: 'bye', reason: 'kicked' });
+    assert.equal(s.auth.get(kim.p.id), undefined);
+    assert.equal(s.hub.lockList().length, 0);
+    assert.equal(s.hub.kick(s.host.p.id), false, 'the host cannot be kicked');
+
+    const attribution = s.hub.attribution().toJSON();
+    s.hub.dispose();
+    const restored = new CoworkHub(s.auth, DocStore.open(join(s.sessions, 's1')));
+    try {
+      assert.equal(restored.seq, 1);
+      assert.deepEqual(restored.attribution().toJSON(), attribution);
+    } finally {
+      restored.dispose();
+    }
+    assert.ok(existsSync(join(s.sessions, 's1', 'log.jsonl')));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('a checkpoint asked for during a document lock runs when the lock ends', async () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    s.lock(kim, { t: 'doc' });
+    s.send(s.host, { t: 'frozen' });
+    assert.equal(kim.c.last('lockResult')!.ok, true);
+
+    s.send(s.host, { t: 'checkpoint', memo: '대기' });
+    assert.equal(s.host.c.last('notice')!.level, 'info', 'queued, not refused');
+    const freezes = kim.c.all('freeze').length;
+
+    s.send(kim, { t: 'unlock', kind: 'doc' });
+    assert.equal(kim.c.all('freeze').length, freezes + 1, 'the checkpoint freeze starts right after');
+    s.send(kim, { t: 'frozen' });
+    s.send(s.host, { t: 'frozen' });
+    await tick();
+    s.answerSnapshot(s.host, HWP(3), 0);
+    await tick();
+    await tick();
+    assert.equal(kim.c.last('checkpoints')!.list[0]!.memo, '대기');
+  } finally {
+    s.cleanup();
+  }
+});
