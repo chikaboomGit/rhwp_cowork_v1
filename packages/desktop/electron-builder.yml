@@ -14,6 +14,11 @@ extraResources:
   - from: ../join-page
     to: join-page
     filter: ['*.html', '*.js', '*.css']
+  # license notices shipped with the exe (bundled font licenses are in editor/fonts)
+  - from: ../../LICENSE
+    to: licenses/rhwp-cowork-LICENSE.txt
+  - from: ../../vendor/rhwp/LICENSE
+    to: licenses/rhwp-LICENSE.txt
 asar: true
 compression: maximum
 protocols:

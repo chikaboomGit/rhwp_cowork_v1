@@ -100,4 +100,10 @@ node tests/e2e/coedit.e2e.ts    # 실제 브라우저 E2E (편집기 빌드와 C
 
 ## 라이선스
 
-rhwp는 MIT 라이선스입니다. 이 저장소의 라이선스는 아직 정하지 않았습니다.
+[MIT](LICENSE)
+
+실행 파일에는 다음 오픈소스가 포함되며, 각 라이선스 고지도 exe 안에 함께 들어 있습니다(`resources\licenses\`, `resources\editor\fonts\`, Electron은 프로그램 폴더의 `LICENSE.electron.txt`·`LICENSES.chromium.html`).
+
+- [rhwp](https://github.com/edwardkim/rhwp): MIT, Copyright (c) 2025-2026 Edward Kim
+- rhwp에 포함된 글꼴: 각 글꼴의 라이선스(OFL 등)
+- [Electron](https://www.electronjs.org/)과 Chromium: 각 라이선스
