@@ -86,3 +86,17 @@ test('options-object arguments (createTableEx) follow concurrent structure chang
   const [[moved]] = transformSteps([create], [split], true);
   assert.deepEqual(JSON.parse(String(moved!.call!.a[0])), { sectionIdx: 0, paraIdx: 6, charOffset: 0, rowCount: 2, colCount: 3 });
 });
+
+test('a large paste (one effect per pasted paragraph) is a valid batch', () => {
+  const paras = 20_000;
+  const paste: Step = {
+    call: { m: 'pasteHtml', a: [0, 3, 0, '<p>…</p>'] },
+    addrs: [bodyAddr(0, 3)],
+    bind: [],
+    effects: [
+      { t: 'struct', d: { t: 'para', container: { sec: 0, path: [] }, at: 3, delta: paras } },
+      ...Array.from({ length: paras }, (_, i) => ({ t: 'patch' as const, addr: bodyAddr(0, 3 + i), runs: [{ start: 0, end: 10, author: 'kim', ts: 1 }] })),
+    ],
+  };
+  assert.equal(validateBatch({ id: 'x', author: 'kim', cls: 'B', steps: [paste] }), null);
+});

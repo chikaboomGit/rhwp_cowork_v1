@@ -216,3 +216,60 @@
   color: #fff;
   cursor: pointer;
 }
+
+/* progress dialog for large pastes / large remote edits (busy.ts) */
+#rc-busy {
+  position: fixed;
+  inset: 0;
+  z-index: 10050;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(20, 24, 32, 0.25);
+}
+.rc-busy-box {
+  width: min(440px, 90vw);
+  padding: 18px 20px 16px;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  font: 13px/1.5 'Malgun Gothic', sans-serif;
+  color: #222;
+}
+.rc-busy-title {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.rc-busy-bar {
+  position: relative;
+  height: 8px;
+  border-radius: 4px;
+  background: #e5e9f0;
+  overflow: hidden;
+}
+.rc-busy-fill {
+  height: 100%;
+  border-radius: 4px;
+  background: #2f6fde;
+  transition: width 0.15s linear;
+}
+/* transform animation: keeps moving while the page is busy (runs on the compositor) */
+.rc-busy-indeterminate {
+  width: 35%;
+  animation: rc-busy-slide 1.1s ease-in-out infinite;
+  will-change: transform;
+}
+@keyframes rc-busy-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(290%); }
+}
+.rc-busy-steps {
+  margin: 12px 0 6px;
+  padding-left: 20px;
+}
+.rc-busy-steps li[data-state='done'] { color: #2b8a3e; }
+.rc-busy-steps li[data-state='done']::marker { content: '✓  '; }
+.rc-busy-steps li[data-state='active'] { font-weight: 600; }
+.rc-busy-steps li[data-state='todo'] { color: #999; }
+.rc-busy-detail { color: #444; margin-top: 6px; }

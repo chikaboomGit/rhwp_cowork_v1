@@ -7,6 +7,8 @@ import type { LockTarget } from './locks.ts';
 const MAX_DEPTH = 8;
 const MAX_STEPS = 20_000;
 const MAX_ARGS = 64;
+/** Effects of one step: a large paste records one per pasted paragraph (bounded by the WebSocket payload limit). */
+const MAX_EFFECTS = 1_000_000;
 
 function isObj(x: unknown): x is Record<string, unknown> {
   return typeof x === 'object' && x !== null && !Array.isArray(x);
@@ -73,7 +75,7 @@ function isEffect(x: unknown): boolean {
         isParaAddr(x.to) &&
         isIdx(x.toOff) &&
         Array.isArray(x.ds) &&
-        x.ds.length <= 4096 &&
+        x.ds.length <= MAX_EFFECTS &&
         x.ds.every(isDelta)
       );
     case 'struct':
@@ -81,7 +83,7 @@ function isEffect(x: unknown): boolean {
     case 'clearRegion':
       return isParaAddr(x.anchor) && isIdx(x.ctrl);
     case 'patch':
-      return isParaAddr(x.addr) && Array.isArray(x.runs) && x.runs.length <= 100_000 && x.runs.every(isRun);
+      return isParaAddr(x.addr) && Array.isArray(x.runs) && x.runs.length <= MAX_EFFECTS && x.runs.every(isRun);
     case 'reset':
       // Only the server issues resets (admin checkpoint).
       return false;
@@ -132,7 +134,7 @@ export function validateBatch(x: unknown): string | null {
     const s = x.steps[i] as unknown;
     if (!isObj(s)) return `step ${i}: not an object`;
     if (!Array.isArray(s.addrs) || s.addrs.length > 64 || !s.addrs.every(isParaAddr)) return `step ${i}: bad addrs`;
-    if (!Array.isArray(s.effects) || s.effects.length > 4096 || !s.effects.every(isEffect)) return `step ${i}: bad effects`;
+    if (!Array.isArray(s.effects) || s.effects.length > MAX_EFFECTS || !s.effects.every(isEffect)) return `step ${i}: bad effects`;
     if (!Array.isArray(s.bind)) return `step ${i}: bad bind`;
     if (s.call === undefined) {
       if (s.bind.length) return `step ${i}: bindings without a call`;

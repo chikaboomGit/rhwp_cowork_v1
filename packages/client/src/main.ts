@@ -3,6 +3,7 @@
 
 import './cowork.css';
 import type { DocInfo, SequencedBatch, Step } from '../../protocol/src/index.ts';
+import { BusyDialog, installPasteProgress, showRemoteBusy } from './busy.ts';
 import { flush, installCapture, localBlob, setCaptureSuspended } from './capture.ts';
 import { Gates } from './gates.ts';
 import { installHwpKeymap } from './hwp-keymap.ts';
@@ -12,6 +13,7 @@ import {
   digestSource,
   exportDocumentBytes,
   installStudioHooks,
+  detectInstalledFonts,
   loadDocumentBytes,
   onCaretMove,
   onRelayout,
@@ -25,7 +27,7 @@ import { SharePanel } from './share-panel.ts';
 declare global {
   interface Window {
     /** Exposed by the desktop app's preload script. */
-    rhwpCoworkShell?: { version: string; setTitle?(title: string): void };
+    rhwpCoworkShell?: { version: string; setTitle?(title: string): void; onShellKey?(cb: (key: string) => void): void };
   }
 }
 
@@ -155,13 +157,24 @@ function banner(text: string | null, kind: 'freeze' | 'offline' | 'ended' = 'fre
 }
 
 async function boot(): Promise<void> {
-  installHwpKeymap({ desktop: Boolean(window.rhwpCoworkShell) });
+  installHwpKeymap({
+    desktop: Boolean(window.rhwpCoworkShell),
+    onShellKey: window.rhwpCoworkShell?.onShellKey?.bind(window.rhwpCoworkShell),
+  });
+  if (window.rhwpCoworkShell) await detectInstalledFonts();
   await import('@/main'); // rhwp-studio boots here (unmodified)
   await studioReady;
 
   const locks = new LockOverlay(session);
   const highlights = new HighlightOverlay(session);
   const panel = new SharePanel(session, highlights);
+  const busy = new BusyDialog();
+  installPasteProgress({
+    busy,
+    online: () => started && session.online,
+    pending: () => Boolean(session.sync?.pending),
+    bufferedAmount: () => session.bufferedAmount(),
+  });
 
   const updateInput = () => {
     const ta = textarea();
@@ -232,6 +245,9 @@ async function boot(): Promise<void> {
         break;
       case 'notice':
         toast(e.text);
+        break;
+      case 'remoteBusy':
+        showRemoteBusy(busy, e.phase, session.userName(e.author), e.bytes);
         break;
     }
   });

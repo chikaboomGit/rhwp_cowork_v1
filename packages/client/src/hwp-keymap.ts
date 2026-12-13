@@ -7,7 +7,37 @@
 // Keys are matched by physical key (KeyboardEvent.code), so the Korean IME state
 // does not matter.
 
-import { dispatchCommand, toast } from './rhwp-adapter.ts';
+import { dispatchCommand, textarea, toast } from './rhwp-adapter.ts';
+
+/** Hangul's space shortcuts: Alt+Space = 고정폭 빈칸 (U+2007), Ctrl+Alt+Space = 묶음 빈칸 (U+00A0). */
+export const SPACE_KEYS: Record<string, { ch: string; label: string }> = {
+  'alt+space': { ch: '\u2007', label: '고정폭 빈칸' },
+  'ctrl+alt+space': { ch: '\u00A0', label: '묶음 빈칸' },
+};
+
+function spaceKey(e: KeyboardEvent): string | null {
+  if (e.code !== 'Space' || !e.altKey || e.shiftKey || e.metaKey) return null;
+  return e.ctrlKey ? 'ctrl+alt+space' : 'alt+space';
+}
+
+/**
+ * Type a special space at the caret through the editor's own text input path, so it is recorded,
+ * gated by paragraph locks and undoable like any typed character. False if the editor is not focused.
+ */
+export function typeSpecialSpace(key: string, composing = false): boolean {
+  const hit = SPACE_KEYS[key];
+  const ta = textarea();
+  if (!hit || !ta || document.activeElement !== ta) return false;
+  if (ta.readOnly) return true; // someone else's paragraph: the input gate shows why
+  const put = () => {
+    ta.value = hit.ch;
+    ta.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: hit.ch, bubbles: true }));
+  };
+  // A Korean syllable still being composed is committed first, then the space follows it.
+  if (composing) ta.addEventListener('compositionend', () => window.setTimeout(put, 0), { once: true });
+  else put();
+  return true;
+}
 
 /** Ctrl+N (or Ctrl+M), <key>. A superset of rhwp-studio's Ctrl+M chord map. */
 export const HANCOM_CTRL_N: Record<string, { cmd: string; label: string }> = {
@@ -27,8 +57,10 @@ export const HANCOM_CTRL_N: Record<string, { cmd: string; label: string }> = {
 const CHORD_TIMEOUT_MS = 2000;
 const MODIFIERS = ['Control', 'Shift', 'Alt', 'Meta', 'Process'];
 
-export function installHwpKeymap(opts: { desktop: boolean }): void {
+export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (key: string) => void) => void }): void {
   let pending = 0;
+  // desktop app: Alt+Space is taken in the main process (before Windows' window menu) and arrives here
+  opts.onShellKey?.((key) => void typeSpecialSpace(key));
   window.addEventListener(
     'keydown',
     (e) => {
@@ -40,6 +72,12 @@ export function installHwpKeymap(opts: { desktop: boolean }): void {
         e.stopImmediatePropagation();
         const hit = HANCOM_CTRL_N[e.code];
         if (hit && !dispatchCommand(hit.cmd)) toast(`${hit.label}: 지금은 실행할 수 없습니다.`);
+        return;
+      }
+      const space = spaceKey(e);
+      if (space && typeSpecialSpace(space, e.isComposing)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         return;
       }
       if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && (e.code === 'KeyN' || e.code === 'KeyM')) {

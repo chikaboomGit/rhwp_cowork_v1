@@ -9,6 +9,10 @@ const isStartPage = location.protocol === 'file:';
 contextBridge.exposeInMainWorld('rhwpCoworkShell', {
   version: process.versions.electron,
   setTitle: (title: string) => void ipcRenderer.invoke('shell:title', String(title)),
+  /** Keys the app takes before Windows does (Alt+Space), delivered to the editor page. */
+  onShellKey: (cb: (key: string) => void) => {
+    if (typeof cb === 'function') ipcRenderer.on('shell:key', (_e, key: unknown) => cb(String(key)));
+  },
   ...(isStartPage
     ? {
         start: {

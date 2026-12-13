@@ -160,6 +160,9 @@
   - Ctrl+G,{C,T,P,W,Q}, Alt+V,T
 - **한글과 다른 점**: `Ctrl+N,T`(표 만들기)는 rhwp에 연결이 없습니다. `table:create`는 단축키가 없습니다.
   - **결정**: 오버레이 키맵(`packages/client/src/hwp-keymap.ts`)이 전용 프로그램(Electron)에서 한글식 `Ctrl+N,{T,A,Z,N,S,M,P}`를 해당 명령 ID로 연결합니다. 브라우저에서는 Ctrl+M,x 대체를 안내합니다.
+- **IME 조합 중 Enter**: rhwp는 조합 중 keydown(229)의 탐색 키를 `_pendingNavAfterIME`·`_imeNavigationGuard`에 보류했다가 `onCompositionEnd` → `processPendingNav`에서 처리하는데, Enter는 "조합 확정 Enter는 줄바꿈을 추가하지 않는다"며 버립니다. 그래서 한글은 Enter를 두 번 눌러야 줄이 바뀝니다.
+  - **결정**: 어댑터가 `InputHandler.prototype.onCompositionEnd`를 감싸 보류된 Enter(수정키 없음, Shift 허용)를 같은 textarea에 keydown으로 다시 보냅니다. 재생 동안만 가드의 `replayed`를 끄고 되돌리므로, IME가 Enter를 한 번 더 넘겨주는 환경에서는 가드가 그 키를 삼켜 두 줄이 생기지 않습니다. E2E가 CDP `Input.imeSetComposition`으로 확인합니다(수정 전 "한ime", 수정 후 줄바꿈).
+- **고정폭 빈칸·묶음 빈칸**: 텍스트 모델에서 각각 U+2007(HWP 코드 31), U+00A0(코드 30)입니다. rhwp에는 단축키가 없습니다. 키맵이 Alt+Space / Ctrl+Alt+Space를 textarea의 `input` 이벤트(삽입 경로 그대로)로 넣고, 전용 프로그램은 Windows 창 메뉴보다 먼저 `before-input-event`에서 키를 받아 preload(`onShellKey`)로 넘깁니다. HWP 저장 시 새로 입력한 U+2007은 문자 그대로 저장되고(HWPX는 `<hp:fwSpace/>`), 다시 열면 같은 문자입니다.
 - **명령 ID 분류**(디스패처 게이트용):
   - A: `format:*` 글자·문단 서식 대부분
   - B: `table:*`, `insert:*`(개체), `edit:paste`/`edit:cut`(여러 문단), `hyperlink:*`, `insert:bookmark`
@@ -172,6 +175,9 @@
 - 대체 규칙: 맑은 고딕→Pretendard, 돋움·굴림→NotoSansKR, 바탕→NotoSerifKR, 궁서→GowunBatang.
 - 함초롬 글꼴을 쓰는 기관이라면 로컬 설치 글꼴을 `window.rhwpStudio.fonts.setProvider`로 공급할 수 있습니다(**확인 필요**).
 - 그 밖의 네트워크 사용: AI 플러그인은 `RHWP_WITHOUT_AI=1`로 제거합니다. 분석·업데이트 확인용 URL은 없습니다.
+- **설치 글꼴은 감지해야 쓰입니다**: studio의 표시 정책(`core/font-substitution.ts` `fontFamilyCandidatesForDisplay`, `substituteCssFontFamily`)은 포함되지 않은 원 face(HY울릉도M 등)를 `local-fonts` 감지 스냅샷(`core/local-fonts.ts`)에 있을 때만 체인에 남깁니다. 감지하지 않으면 엔진의 일반 고딕 사다리로 그려 HY울릉도M이 굵게 보이지 않습니다(엔진의 굵은 대체는 `is_heavy_display_face` 목록의 HY헤드라인M·HY견고딕 등만 해당).
+  - **결정**: 전용 프로그램은 `local-fonts` 권한을 허용하고(`setPermissionRequestHandler`), 어댑터 `detectInstalledFonts()`가 studio 부팅 전에 `detectLocalFonts({force:true})`를 한 번 실행합니다(결과는 studio가 저장하므로 다음 실행부터는 건너뜀, 최대 15초). 브라우저 참여자는 studio의 감지 대화상자나 도구 → 환경 설정 → [로컬 글꼴 감지하기]를 씁니다.
+  - 헤드리스 Chrome에서 `localFonts` 권한을 준 상태로 설치 글꼴(Z003)이 본문에 그려지는 것을 화면 캡처로 확인했습니다. 감지하지 않으면 대체 고딕으로 그려집니다.
 
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 

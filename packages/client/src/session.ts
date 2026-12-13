@@ -46,7 +46,14 @@ export type SessionEvent =
   | { t: 'attribution' }
   | { t: 'freeze'; holderName: string }
   | { t: 'unfreeze' }
-  | { t: 'notice'; level: 'info' | 'warn' | 'error'; text: string };
+  | { t: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
+  /** A large remote edit (e.g. a long paste) is about to be applied / has been applied. */
+  | { t: 'remoteBusy'; phase: 'start' | 'end'; author: string; bytes: number };
+
+/** Remote edits larger than this (message length) are announced before the synchronous apply. */
+const BIG_REMOTE = 200_000;
+
+const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
 interface PendingLock {
   target: LockTarget;
@@ -148,7 +155,39 @@ export class CoworkSession {
       return;
     }
     if (!this.sync && msg.t !== 'bye' && msg.t !== 'notice' && msg.t !== 'pong') return;
+    if (msg.t === 'op' && data.length > BIG_REMOTE && msg.entry.batch.author !== this.you?.id) {
+      void this.handleBig(msg, data.length);
+      return;
+    }
     this.handle(msg);
+  }
+
+  /**
+   * Applying a large remote edit blocks the page for a while (rhwp replays it synchronously):
+   * let the UI show a progress notice first. Later messages wait in the backlog meanwhile.
+   */
+  private async handleBig(msg: Extract<ServerMsg, { t: 'op' }>, bytes: number): Promise<void> {
+    const author = msg.entry.batch.author;
+    this.loading = true;
+    try {
+      this.emit({ t: 'remoteBusy', phase: 'start', author, bytes });
+      await nextFrame();
+      await nextFrame();
+      if (this.sync) this.handle(msg);
+    } finally {
+      this.emit({ t: 'remoteBusy', phase: 'end', author, bytes });
+      this.loading = false;
+      const queued = this.backlog.splice(0);
+      for (const d of queued) {
+        if (this.loading) this.backlog.push(d); // another large edit started: keep the order
+        else this.receive(d);
+      }
+    }
+  }
+
+  /** Bytes queued on the WebSocket (progress of sending a large edit). */
+  bufferedAmount(): number {
+    return this.ws?.bufferedAmount ?? 0;
   }
 
   blob(id: string): Uint8Array | undefined {

@@ -200,6 +200,13 @@ function editorWindow(url: string, title: string): BrowserWindow {
     win.show();
   });
   lockToOrigin(win.webContents, new URL(url).origin);
+  // Hangul's Alt+Space (고정폭 빈칸) / Ctrl+Alt+Space (묶음 빈칸): Windows would open the window menu,
+  // so the key is taken here and handed to the editor page (preload: rhwpCoworkShell.onShellKey).
+  win.webContents.on('before-input-event', (e, input) => {
+    if (input.type !== 'keyDown' || input.code !== 'Space' || !input.alt || input.shift || input.meta) return;
+    e.preventDefault();
+    win.webContents.send('shell:key', input.control ? 'ctrl+alt+space' : 'alt+space');
+  });
   win.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => {
     if (code === -3) return; // aborted (navigation replaced)
     void dialog.showMessageBox(win, {
@@ -505,7 +512,10 @@ if (launch.t === 'firewall') {
     Menu.setApplicationMenu(null); // no accelerators: Ctrl+N/T/W, F5, F7 ... reach the editor
     // rhwp-cowork:// links (per user, no administrator rights needed)
     if (app.isPackaged) app.setAsDefaultProtocolClient(PROTOCOL, process.env.PORTABLE_EXECUTABLE_FILE ?? process.execPath, []);
-    electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'));
+    // 'local-fonts': the editor reads the fonts installed on this PC (HY울릉도M, 휴먼명조 …) and draws them
+    // instead of a regular gothic substitute. Font names stay on this PC.
+    electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, cb) =>
+      cb(permission === 'clipboard-sanitized-write' || permission === 'local-fonts'));
     registerIpc();
     if (launch.t === 'host') void startHosting({ doc: launch.doc });
     else if (launch.t === 'blank') void startBlank().then((ok) => ok || showStart());

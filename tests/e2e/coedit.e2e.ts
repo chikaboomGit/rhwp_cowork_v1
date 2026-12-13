@@ -274,6 +274,72 @@ async function main(): Promise<void> {
     });
     console.log('✔ undo of the range delete reached everyone:', JSON.stringify(text));
 
+    // Korean IME: Enter while a syllable is being composed commits it AND breaks the line (one press, as in Hangul)
+    await h.page.keyboard.down('Control');
+    await h.page.keyboard.press('End');
+    await h.page.keyboard.up('Control');
+    await h.page.keyboard.press('Enter');
+    const ime = await h.page.target().createCDPSession();
+    await ime.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+    await sleep(100);
+    await ime.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: 'Enter', windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229 });
+    await ime.send('Input.insertText', { text: '한' }); // the IME commits: compositionend
+    await ime.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+    await ime.detach();
+    await sleep(200);
+    await h.page.keyboard.type('ime');
+    text = await converge(peers);
+    assert.ok(text.includes('한') && text.includes('ime') && !text.includes('한ime'), `IME Enter breaks the line: ${JSON.stringify(text)}`);
+    console.log('✔ Enter during Korean composition commits and breaks the line in one press');
+
+    // Hangul's space shortcuts: Alt+Space = 고정폭 빈칸 (U+2007), Ctrl+Alt+Space = 묶음 빈칸 (U+00A0)
+    await h.page.keyboard.type('sp');
+    await h.page.keyboard.down('Alt');
+    await h.page.keyboard.press('Space');
+    await h.page.keyboard.up('Alt');
+    await h.page.keyboard.type('x');
+    await h.page.keyboard.down('Control');
+    await h.page.keyboard.down('Alt');
+    await h.page.keyboard.press('Space');
+    await h.page.keyboard.up('Alt');
+    await h.page.keyboard.up('Control');
+    await h.page.keyboard.type('y');
+    text = await converge(peers);
+    assert.ok(text.includes('imesp x y'), `special spaces: ${JSON.stringify(text)}`);
+    console.log('✔ Alt+Space / Ctrl+Alt+Space typed a fixed-width / non-breaking space');
+
+    // a large paste shows the progress dialog and reaches everyone (one batch with many paragraphs)
+    await h.page.keyboard.press('Enter');
+    const PASTE_PARAS = 2000; // > 100k characters of HTML: the size that gets the progress dialog
+    const sawDialog = await h.page.evaluate((n: number) => {
+      let html = '<html><body>';
+      for (let i = 0; i < n; i++) html += `<p>붙여넣기 시험 문단 ${i} — 공동편집 대용량 붙여넣기 진행 표시를 확인하는 긴 문장입니다. 가나다라마바사 아자차카타파하.</p>`;
+      html += '<p>PASTE-END</p></body></html>';
+      const dt = new DataTransfer();
+      dt.setData('text/html', html);
+      dt.setData('text/plain', 'x');
+      let seen = false;
+      new MutationObserver((_m, o) => {
+        if (document.getElementById('rc-busy')) {
+          seen = true;
+          o.disconnect();
+        }
+      }).observe(document.body, { childList: true });
+      (window as Any).__pasteSeen = () => seen;
+      document.querySelector('textarea')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      return html.length;
+    }, PASTE_PARAS);
+    await waitFor(
+      'large paste everywhere',
+      async () => {
+        const ss = await Promise.all(peers.map(state));
+        return ss.every((s) => s.online && !s.pending && s.seq === ss[0]!.seq && s.digest === ss[0]!.digest && s.text.includes('PASTE-END'));
+      },
+      120_000,
+    );
+    assert.ok(await h.page.evaluate(() => (window as Any).__pasteSeen()), 'the paste progress dialog was shown');
+    console.log(`✔ large paste (${PASTE_PARAS} paragraphs, ${Math.round(sawDialog / 1000)} K characters) showed progress and converged`);
+
     // a table through the menu command (structure op, replayed in place)
     await h.page.keyboard.down('Control');
     await h.page.keyboard.press('End');

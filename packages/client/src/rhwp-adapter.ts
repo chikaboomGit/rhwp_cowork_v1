@@ -13,6 +13,7 @@ import { CommandDispatcher } from '@/command/dispatcher';
 import { CanvasView } from '@/view/canvas-view';
 import { AutosaveManager } from '@/recovery/autosave-manager';
 import { LocalFontsModal } from '@/ui/local-fonts-modal';
+import { detectLocalFonts, getLocalFontState, isLocalFontAccessSupported, loadStoredLocalFonts } from '@/core/local-fonts';
 import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
 import { decodeRhwpPath, encodeRhwpPath, fromRhwpPath, toRhwpPath, type ContainerAddr, type ParaAddr } from '../../protocol/src/index.ts';
@@ -60,6 +61,28 @@ function maybeReady(): void {
 let opDepth = 0;
 /** > 0 while loadDocumentBytes() replaces the document on purpose. */
 let ownLoad = 0;
+
+/**
+ * Desktop shell only (it grants the 'local-fonts' permission): read the fonts installed on this PC once, before
+ * the studio boots. Without it the studio never draws an installed face that it does not bundle
+ * (HY울릉도M, HY견명조, 휴먼명조 …) and substitutes a regular gothic/myeongjo, so e.g. HY울릉도M is not bold.
+ * The result is stored by the studio (same as its own "로컬 글꼴 확인"), so later starts skip the scan.
+ */
+export async function detectInstalledFonts(timeoutMs = 15_000): Promise<void> {
+  try {
+    if (!isLocalFontAccessSupported()) return;
+    if (!getLocalFontState().loaded) await loadStoredLocalFonts();
+    if (getLocalFontState().source === 'local-font-access') return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      detectLocalFonts({ force: true }),
+      new Promise((resolve) => (timer = setTimeout(resolve, timeoutMs))),
+    ]).finally(() => clearTimeout(timer));
+    console.info('[cowork] local fonts:', getLocalFontState().count);
+  } catch (err) {
+    console.warn('[cowork] local fonts not available', err);
+  }
+}
 
 export function installStudioHooks(hooks: StudioHooks): void {
   const W = WasmBridge.prototype as Any;
@@ -119,6 +142,30 @@ export function installStudioHooks(hooks: StudioHooks): void {
     partial.dispatcher = d;
     maybeReady();
     return origSetDispatcher.call(this, d);
+  };
+
+  // Enter pressed while a Hangul syllable is being composed: rhwp-studio only commits the
+  // syllable ("조합 확정 Enter는 줄바꿈을 추가하지 않는다"), so Windows users had to press Enter
+  // twice. Like Hancom Office, commit and then break the paragraph. A key the IME forwards
+  // again after compositionend (fcitx) stays suppressed by rhwp's own navigation guard.
+  const origCompositionEnd = I.onCompositionEnd;
+  I.onCompositionEnd = function (this: Any, ...args: unknown[]) {
+    const nav = this._pendingNavAfterIME as { code?: string; key?: string; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean } | null;
+    const enter = nav && (nav.code || nav.key) === 'Enter' && !nav.ctrlKey && !nav.altKey && !nav.metaKey ? nav : null;
+    const r = origCompositionEnd.apply(this, args);
+    if (enter && this === studio?.ih && this.textarea) {
+      const guard = this._imeNavigationGuard as Any;
+      const replayed = guard?.replayed;
+      if (guard) guard.replayed = false; // our Enter must not be taken for the forwarded key
+      try {
+        this.textarea.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', shiftKey: Boolean(enter.shiftKey), bubbles: true, cancelable: true }),
+        );
+      } finally {
+        if (guard) guard.replayed = replayed;
+      }
+    }
+    return r;
   };
 
   const origExec = I.executeOperation;
@@ -491,6 +538,47 @@ export function pageRectToScreen(r: SelectionRect): { left: number; top: number;
     width: r.width * zoom,
     height: r.height * zoom,
   };
+}
+
+export function pageCount(): number {
+  try {
+    return studio ? Number(studio.wasm.pageCount) || 0 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Body position as a comparable number (section-major). */
+const bodyKey = (sec: number, para: number) => sec * 1e7 + para;
+
+/**
+ * Body paragraphs that can appear on the visible pages (one page of margin on each side), as
+ * section-major keys, or null when unknown. Overlays use it to skip rhwp geometry queries for
+ * off-screen paragraphs: getSelectionRects costs milliseconds each on large documents.
+ */
+export function visibleBodyWindow(): { from: number; to: number } | null {
+  if (!studio) return null;
+  try {
+    const vm = studio.canvas.getViewportManager();
+    const size = vm.getViewportSize();
+    const pages: number[] = studio.canvas.getVirtualScroll().getVisiblePages(vm.getScrollY(), size.height, vm.getScrollX?.() ?? 0, size.width);
+    if (!pages.length) return null;
+    const w = studio.wasm;
+    const first = Math.max(0, Math.min(...pages) - 1);
+    const last = Math.max(...pages) + 2; // first paragraph of the page after the margin page
+    const a = w.getPositionOfPage(first);
+    const b = w.getPositionOfPage(last);
+    if (!a?.ok) return null;
+    return { from: bodyKey(a.sec ?? 0, a.para ?? 0), to: b?.ok ? bodyKey(b.sec ?? 0, b.para ?? 0) : Infinity };
+  } catch {
+    return null;
+  }
+}
+
+/** Key of the body paragraph that holds (or anchors) an address; null for headers/footers. */
+export function bodyKeyOf(a: ParaAddr): number | null {
+  if (isHfAddr(a)) return null;
+  return bodyKey(a.sec, a.path.length ? a.path[0]!.para : a.para);
 }
 
 /** Subscribe to events after which overlays must be redrawn. */

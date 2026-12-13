@@ -4,7 +4,7 @@
 
 import type { LockEntry, ParaAddr } from '../../protocol/src/index.ts';
 import type { CoworkSession } from './session.ts';
-import { mainDoc, pageRectToScreen, paraLength, scrollContent, selectionRects } from './rhwp-adapter.ts';
+import { bodyKeyOf, mainDoc, pageRectToScreen, paraLength, scrollContent, selectionRects, visibleBodyWindow } from './rhwp-adapter.ts';
 
 interface Box {
   left: number;
@@ -173,9 +173,14 @@ export class HighlightOverlay {
     const attr = this.session.attribution();
     if (!this.enabled || !attr) return;
     const vp = viewport();
+    // geometry only for paragraphs on (or next to) the visible pages: a large paste attributes
+    // thousands of paragraphs, and measuring each one froze the editor for tens of seconds
+    const win = visibleBodyWindow();
     const frag = document.createDocumentFragment();
     let n = 0;
     for (const { addr, runs } of attr.entries()) {
+      const key = bodyKeyOf(addr);
+      if (win && key !== null && (key < win.from - 1 || key > win.to)) continue;
       for (const run of runs) {
         if (++n > MAX_HIGHLIGHT_RUNS) break;
         const color = this.session.userColor(run.author);
