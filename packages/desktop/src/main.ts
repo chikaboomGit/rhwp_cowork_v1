@@ -4,7 +4,7 @@
 //                shortcuts reach the editor because the app has no menu accelerators)
 //
 //   rhwp-cowork.exe                      start screen
-//   rhwp-cowork.exe 문서.hwp              host mode with that document
+//   rhwp-cowork.exe 문서.hwp              host mode with that document (.hwp/.hwpx/.cowork/.coworkx)
 //   rhwp-cowork.exe rhwp-cowork://join?u=http%3A%2F%2F192.168.0.10%3A7700%2Fj%2F...
 //   rhwp-cowork.exe http://192.168.0.10:7700/j/<token>
 //   rhwp-cowork.exe --firewall           add an inbound firewall rule (run as administrator)
@@ -24,6 +24,7 @@ import {
   shell,
   Tray,
   type IpcMainInvokeEvent,
+  type SaveDialogOptions,
   type WebContents,
 } from 'electron';
 import { DocStore, startHost, type HostSession } from '../../server/src/index.ts';
@@ -78,6 +79,8 @@ function resourcePath(...p: string[]): string {
 
 const editorDir = () => (DEV ? resourcePath('client', 'dist') : resourcePath('editor'));
 const joinDir = () => resourcePath('join-page');
+/** rhwp's own blank document (what rhwp-studio's "new document" uses). */
+const blankTemplate = () => (DEV ? resourcePath('..', 'vendor', 'rhwp', 'saved', 'blank2010.hwp') : resourcePath('templates', 'blank.cowork'));
 const startPage = () => join(app.getAppPath(), 'start', 'start.html');
 const sessionsRoot = () => join(app.getPath('userData'), 'sessions');
 const recentFile = () => join(app.getPath('userData'), 'recent.json');
@@ -113,17 +116,18 @@ function remember(r: Omit<Recent, 'at'>): void {
 
 // ---------------------------------------------------------- argv parsing
 
-type Launch = { t: 'start' } | { t: 'host'; doc: string } | { t: 'join'; url: string } | { t: 'firewall' };
+type Launch = { t: 'start' } | { t: 'host'; doc: string } | { t: 'blank' } | { t: 'join'; url: string } | { t: 'firewall' };
 
 function parseLaunch(argv: string[]): Launch {
   const args = argv.slice(app.isPackaged ? 1 : 2);
   if (args.includes('--firewall')) return { t: 'firewall' };
+  if (args.includes('--new')) return { t: 'blank' };
   for (const a of args) {
     if (a.startsWith('--')) continue;
     const url = joinUrlOf(a);
     if (url) return { t: 'join', url };
     const ext = extname(a).toLowerCase();
-    if ((ext === '.hwp' || ext === '.hwpx') && existsSync(a)) return { t: 'host', doc: a };
+    if (['.hwp', '.hwpx', '.cowork', '.coworkx'].includes(ext) && existsSync(a)) return { t: 'host', doc: a };
   }
   return { t: 'start' };
 }
@@ -226,17 +230,18 @@ function showStart(): void {
 
 // ------------------------------------------------------------ host mode
 
-async function startHosting(opts: { doc?: string; resumeDir?: string }): Promise<void> {
+async function startHosting(opts: { doc?: string; resumeDir?: string; blankSavePath?: string }): Promise<void> {
   if (host) {
     hostWin?.show();
     hostWin?.focus();
-    if (opts.doc) void dialog.showMessageBox({ type: 'info', message: '이미 공동편집을 진행 중입니다. 먼저 세션을 끝내 주세요.' });
+    if (opts.doc || opts.blankSavePath) void dialog.showMessageBox({ type: 'info', message: '이미 공동편집을 진행 중입니다. 먼저 세션을 끝내 주세요.' });
     return;
   }
   try {
     host = await startHost({
       docPath: opts.doc,
       resumeDir: opts.resumeDir,
+      blank: opts.blankSavePath ? { templatePath: blankTemplate(), savePath: opts.blankSavePath } : undefined,
       sessionsRoot: sessionsRoot(),
       outputDir: settings.outputDir,
       editorDir: editorDir(),
@@ -318,6 +323,48 @@ async function endHosting(): Promise<void> {
   showStart();
 }
 
+/**
+ * Where a session started from a blank document is saved. Used on PCs whose documents are
+ * DRM-encrypted (rhwp cannot read them). Existing files are never chosen: nothing is overwritten.
+ * The extension is .cowork, not .hwp: DRM agents encrypt files saved under document extensions.
+ */
+async function chooseBlankSavePath(): Promise<string | null> {
+  const day = new Date();
+  const ymd = `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}`;
+  const dir = settings.outputDir ?? app.getPath('documents');
+  let suggestion = join(dir, `공동편집 문서_${ymd}.cowork`);
+  for (let i = 2; existsSync(suggestion); i++) suggestion = join(dir, `공동편집 문서_${ymd} (${i}).cowork`);
+  for (;;) {
+    const parent = startWin && !startWin.isDestroyed() ? startWin : undefined;
+    const options: SaveDialogOptions = {
+      title: '빈 문서로 시작 — 저장할 위치와 이름',
+      defaultPath: suggestion,
+      buttonLabel: '시작',
+      filters: [{ name: '공동편집 문서', extensions: ['cowork'] }],
+      properties: ['showOverwriteConfirmation'],
+    };
+    const r = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options);
+    if (r.canceled || !r.filePath) return null;
+    const ext = extname(r.filePath).toLowerCase();
+    const path = ext === '.cowork' ? r.filePath : ext === '.hwp' ? `${r.filePath.slice(0, -4)}.cowork` : `${r.filePath}.cowork`;
+    if (!existsSync(path)) return path;
+    await dialog.showMessageBox({
+      type: 'warning',
+      title: 'rhwp 공동편집',
+      message: '이미 있는 파일은 덮어쓰지 않습니다.',
+      detail: `${basename(path)}\n다른 이름을 골라 주세요.`,
+    });
+    suggestion = path;
+  }
+}
+
+async function startBlank(): Promise<boolean> {
+  const path = await chooseBlankSavePath();
+  if (!path) return false;
+  void startHosting({ blankSavePath: path });
+  return true;
+}
+
 // ------------------------------------------------------ participant mode
 
 function joinSession(url: string): void {
@@ -374,12 +421,16 @@ function registerIpc(): void {
     if (!fromStartPage(e)) return false;
     const r = await dialog.showOpenDialog(startWin!, {
       title: '공동편집할 문서 열기',
-      filters: [{ name: '한글 문서', extensions: ['hwp', 'hwpx'] }],
+      filters: [{ name: '한글 문서', extensions: ['hwp', 'hwpx', 'cowork', 'coworkx'] }],
       properties: ['openFile'],
     });
     if (r.canceled || !r.filePaths[0]) return false;
     void startHosting({ doc: r.filePaths[0] });
     return true;
+  });
+  ipcMain.handle('start:blank', (e) => {
+    if (!fromStartPage(e)) return false;
+    return startBlank();
   });
   ipcMain.handle('start:host', (e, doc: unknown) => {
     if (!fromStartPage(e) || typeof doc !== 'string' || !existsSync(doc)) return false;
@@ -419,6 +470,7 @@ if (launch.t === 'firewall') {
     const l = parseLaunch(argv);
     if (l.t === 'join') joinSession(l.url);
     else if (l.t === 'host') void startHosting({ doc: l.doc });
+    else if (l.t === 'blank' && !host) void startBlank();
     else if (hostWin) hostWin.show();
     else showStart();
   });
@@ -430,6 +482,7 @@ if (launch.t === 'firewall') {
     electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'));
     registerIpc();
     if (launch.t === 'host') void startHosting({ doc: launch.doc });
+    else if (launch.t === 'blank') void startBlank().then((ok) => ok || showStart());
     else if (launch.t === 'join') joinSession(launch.url);
     else showStart();
   });

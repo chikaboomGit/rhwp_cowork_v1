@@ -18,8 +18,13 @@
   <section class="card">
     <h2>새 공동편집 시작</h2>
     <p>문서를 열면 이 PC가 호스트가 되고, 참여 링크를 나눠 줄 수 있습니다.</p>
-    <button id="open" class="primary" type="button">문서 열기…</button>
-    <p class="hint">원본 문서는 덮어쓰지 않습니다. 같은 폴더에 <b>_공동편집</b> 파일로 저장됩니다.</p>
+    <div class="actions">
+      <button id="open" class="primary" type="button">문서 열기…</button>
+      <button id="blank" type="button">빈 문서로 시작…</button>
+    </div>
+    <p class="hint">원본 문서는 덮어쓰지 않습니다. 같은 폴더에 <b>_공동편집.cowork</b> 파일로 저장됩니다
+      (보안 프로그램이 암호화하지 않도록 .hwp 확장자를 쓰지 않습니다. 한글에서 열려면 확장자를 .hwp로 바꾸세요).
+      보안(DRM)이 적용된 문서는 열 수 없으니 <b>빈 문서로 시작</b>을 이용하세요.</p>
   </section>
   <section class="card">
     <h2>링크로 참여</h2>

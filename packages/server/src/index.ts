@@ -2,7 +2,7 @@
 // and by the standalone CLI).
 
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import type { DocInfo } from '../../protocol/src/index.ts';
 import { Auth } from './auth.ts';
@@ -19,8 +19,14 @@ export { listLanAddresses, primaryLanAddress } from './lan.ts';
 export interface HostOptions {
   /** New session from this document ... */
   docPath?: string;
-  /** ... or resume the session stored in this directory. */
+  /** ... or resume the session stored in this directory ... */
   resumeDir?: string;
+  /**
+   * ... or start from a blank document (for PCs whose documents are DRM-encrypted and cannot be
+   * opened). The template is rhwp's own blank document; the working copy is written to `savePath`
+   * itself, which must not exist yet (nothing is ever overwritten).
+   */
+  blank?: { templatePath: string; savePath: string };
   /** Root of the session directories (%LOCALAPPDATA%\rhwp-cowork\sessions). */
   sessionsRoot: string;
   /** Where the working copy and confirmed versions go (default: the document's folder). */
@@ -52,14 +58,19 @@ export interface HostSession {
 
 export function docFormatOf(path: string, bytes: Uint8Array): DocInfo['format'] {
   const ext = extname(path).toLowerCase();
-  const format = ext === '.hwpx' ? 'hwpx' : ext === '.hwp' ? 'hwp' : looksLikeDoc(bytes, 'hwpx') ? 'hwpx' : 'hwp';
-  if (!looksLikeDoc(bytes, format)) throw new Error(`${basename(path)}: HWP/HWPX 문서가 아닙니다.`);
+  // .cowork/.coworkx are our own saved copies (see savedExt); they hold plain HWP/HWPX bytes.
+  const named = ext === '.hwpx' || ext === '.coworkx' ? 'hwpx' : ext === '.hwp' || ext === '.cowork' ? 'hwp' : null;
+  const format = named ?? (looksLikeDoc(bytes, 'hwpx') ? 'hwpx' : 'hwp');
+  if (!looksLikeDoc(bytes, format)) {
+    throw new Error(`${basename(path)}: HWP/HWPX 문서가 아니거나 보안(DRM)으로 암호화된 문서라서 열 수 없습니다. 보안 문서는 [빈 문서로 시작]을 이용하세요.`);
+  }
   return format;
 }
 
-export function openSession(opts: Pick<HostOptions, 'docPath' | 'resumeDir' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
+export function openSession(opts: Pick<HostOptions, 'docPath' | 'resumeDir' | 'blank' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
   if (opts.resumeDir) return DocStore.open(opts.resumeDir);
-  if (!opts.docPath) throw new Error('docPath or resumeDir is required');
+  if (opts.blank) return openBlankSession(opts.blank, opts.sessionsRoot);
+  if (!opts.docPath) throw new Error('docPath, resumeDir or blank is required');
   const bytes = new Uint8Array(readFileSync(opts.docPath));
   const now = Date.now();
   const meta: SessionMeta = {
@@ -71,6 +82,23 @@ export function openSession(opts: Pick<HostOptions, 'docPath' | 'resumeDir' | 's
   };
   DocStore.create(opts.sessionsRoot, meta, bytes);
   return DocStore.open(join(opts.sessionsRoot, meta.id));
+}
+
+function openBlankSession(blank: NonNullable<HostOptions['blank']>, sessionsRoot: string): LoadedSession {
+  const save = blank.savePath;
+  if (extname(save).toLowerCase() !== '.cowork') throw new Error(`${basename(save)}: 새 문서는 .cowork 파일로 저장합니다.`);
+  if (existsSync(save)) throw new Error(`${basename(save)}: 이미 있는 파일입니다. 덮어쓰지 않도록 다른 이름을 골라 주세요.`);
+  const bytes = new Uint8Array(readFileSync(blank.templatePath));
+  const now = Date.now();
+  const meta: SessionMeta = {
+    id: `${stamp(now)}-${randomBytes(3).toString('hex')}`,
+    doc: { name: basename(save), format: docFormatOf(blank.templatePath, bytes) },
+    outputDir: dirname(save),
+    workFile: basename(save),
+    createdAt: now,
+  };
+  DocStore.create(sessionsRoot, meta, bytes);
+  return DocStore.open(join(sessionsRoot, meta.id));
 }
 
 export async function startHost(opts: HostOptions): Promise<HostSession> {

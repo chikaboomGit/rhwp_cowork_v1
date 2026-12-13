@@ -18,6 +18,8 @@ const { values } = parseArgs({
   options: {
     headful: { type: 'boolean', default: false },
     doc: { type: 'string', default: join(repo, 'vendor/rhwp/template/blank-malgun.hwp') },
+    // start from rhwp's blank document instead of a file ("빈 문서로 시작")
+    blank: { type: 'boolean', default: false },
   },
 });
 
@@ -157,10 +159,10 @@ async function converge(peers: Peer[]): Promise<string> {
 
 async function main(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
-  const docPath = join(root, '공동문서.hwp');
-  copyFileSync(values.doc!, docPath);
+  const docPath = join(root, values.blank ? '공동문서.cowork' : '공동문서.hwp');
+  if (!values.blank) copyFileSync(values.doc!, docPath);
   const host = await startHost({
-    docPath,
+    ...(values.blank ? { blank: { templatePath: join(repo, 'vendor/rhwp/saved/blank2010.hwp'), savePath: docPath } } : { docPath }),
     sessionsRoot: join(root, 'sessions'),
     editorDir: join(repo, 'packages/client/dist'),
     joinDir: join(repo, 'packages/join-page'),
@@ -303,7 +305,7 @@ async function main(): Promise<void> {
     await h.page.evaluate(() => (window as Any).__rhwpCowork.session.checkpoint('e2e'));
     await waitFor('highlights reset', async () => (await Promise.all(peers.map(state))).every((s) => s.runs.length === 0));
     const confirmedDir = join(root, '확인본');
-    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.hwp')));
+    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.cowork')));
     await focusDoc(kim);
     await kim.page.keyboard.press('ArrowDown'); // paragraph 0 belongs to lee now
     await sleep(300);
@@ -316,6 +318,8 @@ async function main(): Promise<void> {
     // save through the admin API: a working copy next to the document
     const saved = await host.hub.save();
     assert.ok(existsSync(saved.path));
+    if (values.blank) assert.equal(saved.path, docPath, 'a blank session saves under the chosen name');
+    assert.ok(saved.path.endsWith('.cowork'), 'saved copies never use .hwp (DRM agents encrypt by extension)');
     console.log('✔ saved', saved.path);
 
     if (coworkLog.size) console.log('cowork log:\n  ' + [...coworkLog].join('\n  '));

@@ -37,7 +37,8 @@ const port: EditorPort = {
     await studioReady;
     setCaptureSuspended(true);
     try {
-      await loadDocumentBytes(bytes, doc.name);
+      // The shared name may end in .cowork/.coworkx (host-side copies); rhwp expects the real format's extension.
+      await loadDocumentBytes(bytes, doc.name.replace(/\.(hwpx?|coworkx?)$/i, '') + '.' + doc.format);
     } finally {
       setCaptureSuspended(false);
     }

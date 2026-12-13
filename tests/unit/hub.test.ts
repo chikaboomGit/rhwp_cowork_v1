@@ -176,7 +176,7 @@ test('save asks the host for a snapshot, writes the working copy and compacts', 
     s.answerSnapshot(kim, HWP(7));
     const r = await saving;
     assert.equal(r.seq, 2);
-    assert.ok(r.path.endsWith('보고서_공동편집.hwp'));
+    assert.ok(r.path.endsWith('보고서_공동편집.cowork'), 'never .hwp: DRM agents encrypt by extension');
     assert.deepEqual(new Uint8Array(readFileSync(r.path)), HWP(7));
     assert.equal(readdirSync(join(s.out, '보고서_공동편집_백업')).length, 1);
     assert.equal(s.hub.baseSeq, 2);
@@ -267,7 +267,7 @@ test('checkpoint freezes everyone, writes the confirmed copy and resets highligh
 
     const files = readdirSync(join(s.out, '확인본'));
     assert.equal(files.length, 1);
-    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.hwp$/);
+    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.cowork$/);
     const reset = kim.c.last('op')!.entry;
     assert.equal(reset.seq, 2);
     assert.deepEqual(reset.batch.steps[0]!.effects, [{ t: 'reset' }]);

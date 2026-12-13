@@ -21,6 +21,8 @@ export interface SessionMeta {
   doc: DocInfo;
   sourcePath?: string;
   outputDir: string;
+  /** Working copy file name when it is not `<stem>_공동편집.<ext>` (sessions started from a blank document). */
+  workFile?: string;
   createdAt: number;
   /** Set when the host ended the session normally (nothing to recover). */
   endedAt?: number;
@@ -53,6 +55,14 @@ export function stamp(ts: number, withSeconds = true): string {
 export function safeStem(name: string): string {
   const stem = basename(name, extname(name)).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
   return stem || '문서';
+}
+
+/**
+ * Extension of every file the host writes. Never .hwp/.hwpx: DRM agents encrypt files by extension on save,
+ * and rhwp cannot open encrypted documents. Users rename to .hwp/.hwpx to open the result in Hancom Office.
+ */
+export function savedExt(format: DocInfo['format']): 'cowork' | 'coworkx' {
+  return format === 'hwpx' ? 'coworkx' : 'cowork';
 }
 
 export class DocStore {
@@ -159,14 +169,14 @@ export class DocStore {
   }
 
   private ext(): string {
-    return this.meta.doc.format;
+    return savedExt(this.meta.doc.format);
   }
 
   /** Write the working copy and a rotating backup. Returns the working copy path. */
   saveWorkingCopy(bytes: Uint8Array, ts: number): string {
     const stem = safeStem(this.meta.doc.name);
     mkdirSync(this.meta.outputDir, { recursive: true });
-    const work = join(this.meta.outputDir, `${stem}_공동편집.${this.ext()}`);
+    const work = join(this.meta.outputDir, this.meta.workFile ? basename(this.meta.workFile) : `${stem}_공동편집.${this.ext()}`);
     atomicWrite(work, bytes);
     const backupDir = join(this.meta.outputDir, `${stem}_공동편집_백업`);
     mkdirSync(backupDir, { recursive: true });

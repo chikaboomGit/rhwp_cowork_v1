@@ -11,7 +11,9 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
 - Target runtime: Windows 10 LTSC 2019/2021 (offline, standard user, no Edge/WebView2 on 2019). No external CDN or network access at runtime.
 - Never write session authorship/highlights into the HWP file; they live in the authorship layer only.
-- The original document is never overwritten by default (`<name>_공동편집.hwp`, confirmed versions under `확인본/`).
+- The original document is never overwritten by default (`<name>_공동편집.cowork`, confirmed versions under `확인본/`).
+- Files the host writes never use `.hwp`/`.hwpx` (DRM agents encrypt by extension and rhwp cannot read encrypted files):
+  `.cowork` for HWP, `.coworkx` for HWPX (`savedExt` in `packages/server/src/store.ts`); both are accepted as inputs.
 
 ## Layout
 - `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.
@@ -24,7 +26,7 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   (`scripts/build-desktop.mjs`) and packaged as a portable exe: on Linux `scripts/build-exe.sh` (Docker `electronuserland/builder:wine`),
   on Windows `scripts/build-exe.ps1` (native, no Docker; Korean guide `docs/윈도우-빌드.md`).
 - `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.
-- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful]` (needs the client build;
+- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful] [--blank]` (needs the client build;
   Chrome from `$CHROME` or `.tools/browsers/chrome-headless-shell`; puppeteer-core from rhwp-studio's node_modules). Run it after
   any change to capture, catalog, gates, remote apply or the adapter; failures leave screenshots and print each client's state.
 - `docs/사용설명서.md` — Korean end-user manual; keep it in sync with UI texts and behaviour.
@@ -45,5 +47,5 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   Type-check: `npm run typecheck:client` (needs `vendor/rhwp/pkg`).
 - New HwpDocument methods after an rhwp upgrade: classify them in `packages/client/src/op-catalog.ts` (unknown mutations fall back to
   class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
-- Dev host: `npm run host -- <doc.hwp>` (serves `packages/client/dist`, prints host and invite URLs).
+- Dev host: `npm run host -- <doc.hwp>` or `npm run host -- --new <new.cowork>` (blank document; serves `packages/client/dist`, prints host and invite URLs).
 - A local Node 24 may live in the git-ignored `.tools/node/bin` (survives reboots, unlike temp dirs).

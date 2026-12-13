@@ -1,7 +1,8 @@
 // Standalone host for development and tests (the product runs inside Electron).
 //
-//   node packages/server/src/cli.ts <문서.hwp|hwpx> [--port 7700] [--editor dir] [--join dir]
+//   node packages/server/src/cli.ts <문서.hwp|hwpx|cowork|coworkx> [--port 7700] [--editor dir] [--join dir]
 //        [--sessions dir] [--out dir] [--resume sessionDir] [--name 호스트]
+//   node packages/server/src/cli.ts --new <새 문서.cowork>     start from rhwp's blank document
 
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -19,19 +20,21 @@ const { values, positionals } = parseArgs({
     sessions: { type: 'string', default: join(homedir(), '.rhwp-cowork', 'sessions') },
     out: { type: 'string' },
     resume: { type: 'string' },
+    new: { type: 'string' },
     name: { type: 'string', default: '호스트' },
     app: { type: 'string' },
   },
 });
 
-if (!positionals[0] && !values.resume) {
-  console.error('usage: node packages/server/src/cli.ts <document.hwp|hwpx> [--port 7700] [--resume sessionDir]');
+if (!positionals[0] && !values.resume && !values.new) {
+  console.error('usage: node packages/server/src/cli.ts <document.hwp|hwpx> | --new <new.cowork> | --resume <sessionDir> [--port 7700]');
   process.exit(2);
 }
 
 const host = await startHost({
   docPath: positionals[0] ? resolve(positionals[0]) : undefined,
   resumeDir: values.resume ? resolve(values.resume) : undefined,
+  blank: values.new ? { templatePath: join(repo, 'vendor/rhwp/saved/blank2010.hwp'), savePath: resolve(values.new) } : undefined,
   sessionsRoot: resolve(values.sessions),
   outputDir: values.out ? resolve(values.out) : undefined,
   editorDir: resolve(values.editor),
