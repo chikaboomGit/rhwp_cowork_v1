@@ -1,9 +1,6 @@
-// Intermediate files written by the host (working copy, backups, confirmed copies).
-//
-// They are JSON with the document base64-encoded inside, never raw HWP/HWPX bytes:
-// DRM agents encrypt files that look like documents (by extension and by content)
-// when they are written, and rhwp cannot open encrypted files. The final document
-// is written as .hwp/.hwpx only when the host asks for it (DocStore.saveFinal).
+// Intermediate files written by versions up to 0.4 (working copy, backups, confirmed copies): JSON with
+// the document base64-encoded inside. This version no longer writes them (it saves Hangul files and
+// reads DRM-encrypted ones through the Hangul import) but still opens them, so that work can go on.
 
 import type { DocInfo } from '../../protocol/src/index.ts';
 import { looksLikeDoc } from './hub.ts';
@@ -24,22 +21,6 @@ export interface SavedFile {
   checkpoint?: { n: number; byName: string; memo?: string };
   /** The HWP/HWPX file, base64. */
   document: string;
-}
-
-const NOTE = 'rhwp 공동편집 중간 저장 파일입니다. rhwp-cowork.exe의 [문서 열기…]로 열어 이어서 편집하고, [한글 파일로 저장]으로 .hwp/.hwpx 파일을 만드세요.';
-
-export function encodeSaved(kind: SavedKind, doc: DocInfo, seq: number, ts: number, bytes: Uint8Array, checkpoint?: SavedFile['checkpoint']): string {
-  const f: SavedFile = {
-    rhwpCowork: 1,
-    kind,
-    doc: { name: doc.name, format: doc.format },
-    seq,
-    savedAt: new Date(ts).toISOString(),
-    note: NOTE,
-    ...(checkpoint ? { checkpoint } : {}),
-    document: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
-  };
-  return JSON.stringify(f, null, 1);
 }
 
 /** Parses an intermediate file; throws a user-facing message when it is not one. */

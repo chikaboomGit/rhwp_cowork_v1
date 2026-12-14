@@ -18,8 +18,6 @@ const { values } = parseArgs({
   options: {
     headful: { type: 'boolean', default: false },
     doc: { type: 'string', default: join(repo, 'vendor/rhwp/template/blank-malgun.hwp') },
-    // start from rhwp's blank document instead of a file ("빈 문서로 시작")
-    blank: { type: 'boolean', default: false },
   },
 });
 
@@ -159,10 +157,10 @@ async function converge(peers: Peer[]): Promise<string> {
 
 async function main(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
-  const docPath = join(root, values.blank ? '공동문서.json' : '공동문서.hwp');
-  if (!values.blank) copyFileSync(values.doc!, docPath);
+  const docPath = join(root, '공동문서.hwp');
+  copyFileSync(values.doc!, docPath);
   const host = await startHost({
-    ...(values.blank ? { blank: { template: new Uint8Array(readFileSync(join(repo, 'vendor/rhwp/saved/blank2010.hwp'))), savePath: docPath } } : { docPath }),
+    docPath,
     sessionsRoot: join(root, 'sessions'),
     editorDir: join(repo, 'packages/client/dist'),
     joinDir: join(repo, 'packages/join-page'),
@@ -371,7 +369,7 @@ async function main(): Promise<void> {
     await h.page.evaluate(() => (window as Any).__rhwpCowork.session.checkpoint('e2e'));
     await waitFor('highlights reset', async () => (await Promise.all(peers.map(state))).every((s) => s.runs.length === 0));
     const confirmedDir = join(root, '확인본');
-    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.json')));
+    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.hwp')));
     await focusDoc(kim);
     await kim.page.keyboard.press('ArrowDown'); // paragraph 0 belongs to lee now
     await sleep(300);
@@ -381,50 +379,40 @@ async function main(): Promise<void> {
     assert.ok(after.length > 0 && after.every((e) => e.runs.every((r) => r.author === sKim.you)), 'only edits after the checkpoint are highlighted');
     console.log('✔ checkpoint saved a confirmed copy and reset the highlights');
 
-    // save through the admin API: a working copy next to the document
+    // save through the admin API: a Hangul file next to the document; the original is left alone
+    const originalBytes = readFileSync(docPath);
     const saved = await host.hub.save();
-    assert.ok(existsSync(saved.path));
-    if (values.blank) assert.equal(saved.path, docPath, 'a blank session saves under the chosen name');
-    assert.ok(saved.path.endsWith('.json'), 'intermediate saves are JSON (DRM agents encrypt documents on write)');
-    assert.ok(readFileSync(saved.path, 'utf8').startsWith('{'));
+    assert.equal(saved.path, join(root, '공동문서_공동편집.hwp'));
+    assert.ok(readFileSync(saved.path).subarray(0, 4).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0])), 'a plain HWP file');
+    assert.ok(readFileSync(docPath).equals(originalBytes), 'the original is not written');
+    assert.ok(!readdirSync(root).some((f) => f.endsWith('.json')), 'no JSON intermediate files');
     console.log('✔ saved', saved.path);
 
-    // "한글 파일로 저장": the final .hwp is the same document
-    const fin = await host.hub.saveFinal();
-    assert.ok(fin.path.endsWith('.hwp') && existsSync(fin.path));
-    console.log('✔ final Hangul file', fin.path);
-
-    // both files open again with the same content: the JSON working copy (continued in place) and the final .hwp
+    // the saved file opens again with the same content, and is saved to itself
     const content = (await state(h)).digest.split('\n').slice(1).join('\n');
-    for (const reopen of [saved.path, fin.path]) {
-      const again = await startHost({
-        docPath: reopen,
-        sessionsRoot: join(root, 'sessions2'),
-        outputDir: join(root, 'reopened'),
-        editorDir: join(repo, 'packages/client/dist'),
-        joinDir: join(repo, 'packages/join-page'),
-        port: 0,
-        bind: '127.0.0.1',
-        hostName: '호스트',
-        lanAddress: '127.0.0.1',
-      });
+    const again = await startHost({
+      docPath: saved.path,
+      sessionsRoot: join(root, 'sessions2'),
+      editorDir: join(repo, 'packages/client/dist'),
+      joinDir: join(repo, 'packages/join-page'),
+      port: 0,
+      bind: '127.0.0.1',
+      hostName: '호스트',
+      lanAddress: '127.0.0.1',
+    });
+    try {
+      const p = await open(browser, again.hostUrl.replace(/^http:\/\/[^/]+/, `http://127.0.0.1:${again.port}`), '다시 연 호스트');
       try {
-        const p = await open(browser, again.hostUrl.replace(/^http:\/\/[^/]+/, `http://127.0.0.1:${again.port}`), '다시 연 호스트');
-        try {
-          await ready(p);
-          assert.equal((await state(p)).digest.split('\n').slice(1).join('\n'), content, `${reopen} reopens with the same content`);
-        } finally {
-          await p.page.close();
-        }
-        if (reopen === saved.path) {
-          const m = again.hub.store.meta;
-          assert.equal(join(m.outputDir, m.workFile ?? ''), saved.path, 'an opened working copy is continued in place');
-        }
+        await ready(p);
+        assert.equal((await state(p)).digest.split('\n').slice(1).join('\n'), content, 'the saved file reopens with the same content');
       } finally {
-        await again.close();
+        await p.page.close();
       }
+      assert.equal(again.hub.store.saveWork(readFileSync(saved.path)), saved.path, 'a reopened saved file is saved in place');
+    } finally {
+      await again.close();
     }
-    console.log('✔ the JSON working copy and the final .hwp reopen with the same content');
+    console.log('✔ the saved .hwp reopens with the same content');
 
     if (coworkLog.size) console.log('cowork log:\n  ' + [...coworkLog].join('\n  '));
     const errors = peers.flatMap((p) => p.errors).filter((e) => !/favicon|DevTools/.test(e));

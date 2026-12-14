@@ -28,7 +28,6 @@ contextBridge.exposeInMainWorld('rhwpCoworkShell', {
         start: {
           state: () => ipcRenderer.invoke('start:state'),
           open: () => ipcRenderer.invoke('start:open'),
-          blank: () => ipcRenderer.invoke('start:blank'),
           host: (doc: string) => ipcRenderer.invoke('start:host', doc),
           resume: (id: string) => ipcRenderer.invoke('start:resume', id),
           join: (link: string) => ipcRenderer.invoke('start:join', link),

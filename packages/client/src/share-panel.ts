@@ -11,6 +11,8 @@ interface AdminState {
   lan: { current: string; all: Array<{ address: string; name: string; virtual?: boolean }>; port: number };
   users: Array<UserInfo & { ip: string }>;
   saved: { path: string; seq: number; ts: number } | null;
+  /** Edits not yet saved to the Hangul file. */
+  dirty: boolean;
 }
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> & { cls?: string } = {}, ...kids: Array<Node | string>): HTMLElementTagNameMap[K] {
@@ -209,26 +211,24 @@ export class SharePanel {
       sec.append(h('label', { cls: 'rc-row' }, '주소 ', sel));
     }
 
-    const save = h('button', { type: 'button', textContent: '저장' });
+    const ext = this.session.doc?.format ?? 'hwp';
+    const save = h('button', { type: 'button', textContent: '저장', title: `원본 옆의 _공동편집.${ext} 파일로 저장합니다 (원본은 바꾸지 않음)` });
     save.addEventListener('click', () =>
       void this.act('save', {}, (r) => {
         if (r.ok) window.dispatchEvent(new CustomEvent('cowork-toast', { detail: `저장했습니다: ${String(r.path)}` }));
       }),
     );
-    const ext = this.session.doc?.format ?? 'hwp';
-    const final = h('button', { type: 'button', textContent: '한글 파일로 저장', title: `최종본을 .${ext} 파일로 저장합니다 (보안 프로그램이 암호화할 수 있음)` });
-    final.addEventListener('click', () =>
-      void this.act('final', {}, (r) => {
-        if (r.ok) window.dispatchEvent(new CustomEvent('cowork-toast', { detail: `한글 파일로 저장했습니다: ${String(r.path)}` }));
-      }),
-    );
     const end = h('button', { type: 'button', textContent: '세션 종료' });
     end.addEventListener('click', () => {
-      if (!confirm('문서를 저장하고 공동편집을 끝낼까요? 모든 참여자의 연결이 끊어집니다.')) return;
-      const withFinal = confirm(`최종본을 한글 파일(.${ext})로도 저장할까요?\n[확인] 한글 파일로도 저장  [취소] 중간 저장 파일(.json)만`);
-      void this.act('end', { final: withFinal });
+      if (!confirm('공동편집을 끝낼까요? 모든 참여자의 연결이 끊어집니다.')) return;
+      let save = true;
+      if (s.dirty && !confirm(`저장하지 않은 편집이 있습니다. 한글 파일(_공동편집.${ext})로 저장할까요?\n[확인] 저장하고 종료  [취소] 저장하지 않고 종료`)) {
+        if (!confirm('저장하지 않고 끝냅니다. 저장하지 않은 편집은 모두 사라지고 복구할 수 없습니다. 계속할까요?')) return;
+        save = false;
+      }
+      void this.act('end', { save });
     });
-    sec.append(h('div', { cls: 'rc-row' }, save, final, end));
+    sec.append(h('div', { cls: 'rc-row' }, save, end));
     if (s.saved) sec.append(h('p', { cls: 'rc-muted' }, `마지막 저장: ${time(s.saved.ts)} — ${s.saved.path}`));
     return sec;
   }

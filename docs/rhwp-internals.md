@@ -164,7 +164,7 @@
     - 버튼을 누르거나 선택지를 고르지 않습니다(`BM_CLICK`·입력 흉내 없음, 시험이 확인). 짧은 문구("보안 정책")는 이 앱의 오류 문구와 겹치므로 쓰지 않고, 이 앱의 문구에는 전체 문구를 넣지 않습니다(시험이 확인).
     - 감시는 `Add-Type` 직후 켜고 뒷정리(`Close`/`Quit`) 뒤에 끕니다. 진행 기록 `popup closed=<n>`으로 몇 번 닫았는지 남깁니다.
     - 설정 `dismissDrmPopup: false`로 끕니다. 다른 창이나 더 짧은 문구로 넓히려면 사용자 확인이 필요합니다(CLAUDE.md).
-  - 받은 바이트는 `startHost({docPath, docBytes})` → `openSession`으로 넘깁니다. 형식은 바이트로 정하므로 `.hwpx` 원본도 `hwp`가 됩니다. 작업본은 원본 옆 `<이름>_공동편집.json`입니다. 세션 폴더의 base도 base64라 원문 HWP가 디스크에 남지 않습니다.
+  - 받은 바이트는 `startHost({docPath, docBytes})` → `openSession`으로 넘깁니다. 형식은 바이트로 정하므로 `.hwpx` 원본도 `hwp`가 됩니다. [저장]하면 원본 옆 `<이름>_공동편집.hwp`에 씁니다(보안 프로그램이 암호화할 수 있고, 다시 열 때는 같은 가져오기를 거침). 세션 폴더의 base는 base64라 원문 HWP가 디스크에 남지 않습니다.
 - **쓰지 않는 것**: COM `Open()`/`DispatchEx`/`RegisterModule`, `Save`/`SaveAs`, 클립보드, 임시 문서 파일, 보안 창 자동 클릭(위의 DRM 오류 팝업 닫기만 예외). 단위 시험의 가짜 한글은 모르는 호출을 받으면 실패하므로, 이런 호출이 생기면 시험이 잡습니다.
 - **API 선택**: 교훈 문서는 `InitScan`을 권합니다. `GetTextFile`은 Fasoo(`fclient.exe`) 알림을 띄우기 때문입니다. 하지만 `InitScan`은 글자만 주므로 서식·표가 있는 문서를 공동편집할 수 없습니다. 그래서 `GetTextFile("HWP")`을 씁니다. 알림을 피하려고 API를 바꾸지 않습니다. 허용 여부는 보안 담당과 확인합니다.
 - **실기 확인 필요**
@@ -198,7 +198,7 @@
   - **결정**: 오버레이 키맵(`packages/client/src/hwp-keymap.ts`)이 전용 프로그램(Electron)에서 한글식 `Ctrl+N,{T,A,Z,N,S,M,P}`를 해당 명령 ID로 연결합니다. 브라우저에서는 Ctrl+M,x 대체를 안내합니다.
 - **IME 조합 중 Enter**: rhwp는 조합 중 keydown(229)의 탐색 키를 `_pendingNavAfterIME`·`_imeNavigationGuard`에 보류했다가 `onCompositionEnd` → `processPendingNav`에서 처리하는데, Enter는 "조합 확정 Enter는 줄바꿈을 추가하지 않는다"며 버립니다. 그래서 한글은 Enter를 두 번 눌러야 줄이 바뀝니다.
   - **결정**: 어댑터가 `InputHandler.prototype.onCompositionEnd`를 감싸 보류된 Enter(수정키 없음, Shift 허용)를 같은 textarea에 keydown으로 다시 보냅니다. 재생 동안만 가드의 `replayed`를 끄고 되돌리므로, IME가 Enter를 한 번 더 넘겨주는 환경에서는 가드가 그 키를 삼켜 두 줄이 생기지 않습니다. E2E가 CDP `Input.imeSetComposition`으로 확인합니다(수정 전 "한ime", 수정 후 줄바꿈).
-- **고정폭 빈칸·묶음 빈칸**: 텍스트 모델에서 각각 U+2007(HWP 코드 31), U+00A0(코드 30)입니다. rhwp에는 단축키가 없습니다. 키맵이 Alt+Space / Ctrl+Alt+Space를 textarea의 `input` 이벤트(삽입 경로 그대로)로 넣고, 전용 프로그램은 Windows 창 메뉴보다 먼저 `before-input-event`에서 키를 받아 preload(`onShellKey`)로 넘깁니다. HWP 저장 시 새로 입력한 U+2007은 문자 그대로 저장되고(HWPX는 `<hp:fwSpace/>`), 다시 열면 같은 문자입니다.
+- **고정폭 빈칸·묶음 빈칸**: 텍스트 모델에서 각각 U+2007(HWP 코드 31), U+00A0(코드 30)입니다. rhwp에는 단축키가 없습니다. 키맵이 Alt+Space / Ctrl+Alt+Space를 textarea의 `input` 이벤트(삽입 경로 그대로)로 넣고, 전용 프로그램은 main 프로세스가 키를 받아 preload(`onShellKey`)로 넘깁니다. `before-input-event`에서 막아도 Chromium이 뒤따르는 `WM_SYSCHAR`(Space)에서 창 메뉴를 직접 엽니다(`InputMethodWinBase::OnChar` → `gfx::ShowSystemMenu`). 그래서 편집 창에 포커스가 있는 동안만 `globalShortcut`(RegisterHotKey)으로 Alt+Space를 등록해 `WM_SYSCHAR`가 생기기 전에 받습니다(포커스를 잃으면 해제, 등록 실패 시 `before-input-event`만 씀). Ctrl+Alt+Space는 창 메뉴 증상이 보고되지 않아 `before-input-event`만 씁니다. HWP 저장 시 새로 입력한 U+2007은 문자 그대로 저장되고(HWPX는 `<hp:fwSpace/>`), 다시 열면 같은 문자입니다.
 - **명령 ID 분류**(디스패처 게이트용):
   - A: `format:*` 글자·문단 서식 대부분
   - B: `table:*`, `insert:*`(개체), `edit:paste`/`edit:cut`(여러 문단), `hyperlink:*`, `insert:bookmark`

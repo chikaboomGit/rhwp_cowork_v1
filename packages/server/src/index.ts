@@ -2,7 +2,7 @@
 // and by the standalone CLI).
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import type { DocInfo } from '../../protocol/src/index.ts';
 import { Auth } from './auth.ts';
@@ -27,16 +27,9 @@ export interface HostOptions {
   docBytes?: Uint8Array;
   /** ... or resume the session stored in this directory ... */
   resumeDir?: string;
-  /**
-   * ... or start from a blank document (for PCs whose documents are DRM-encrypted and cannot be
-   * opened). `template` is rhwp's own blank document (kept in memory: no HWP file is written on the
-   * host until the final save); the working copy (JSON) is written to `savePath` itself, which must not
-   * exist yet (nothing is ever overwritten).
-   */
-  blank?: { template: Uint8Array; savePath: string };
   /** Root of the session directories (%LOCALAPPDATA%\rhwp-cowork\sessions). */
   sessionsRoot: string;
-  /** Where the working copy and confirmed versions go (default: the document's folder). */
+  /** Where the saved document and confirmed versions go (default: the document's folder). */
   outputDir?: string;
   editorDir: string;
   joinDir: string;
@@ -69,7 +62,7 @@ export function docFormatOf(path: string, bytes: Uint8Array): DocInfo['format'] 
   const named = ext === '.hwpx' || ext === '.coworkx' ? 'hwpx' : ext === '.hwp' || ext === '.cowork' ? 'hwp' : null;
   const format = named ?? (looksLikeDoc(bytes, 'hwpx') ? 'hwpx' : 'hwp');
   if (!looksLikeDoc(bytes, format)) {
-    throw new Error(`${basename(path)}: HWP/HWPX 문서가 아니거나 보안(DRM)으로 암호화된 문서라서 열 수 없습니다. 보안 문서는 [빈 문서로 시작]을 이용하세요.`);
+    throw new Error(`${basename(path)}: HWP/HWPX 문서가 아니거나 보안(DRM)으로 암호화된 문서라서 열 수 없습니다. 보안 문서는 전용 프로그램(Windows)에서 한글 프로그램으로 열어 가져오세요.`);
   }
   return format;
 }
@@ -85,10 +78,9 @@ export function bytesFormatOf(name: string, bytes: Uint8Array): DocInfo['format'
   throw new Error(`${basename(name)}: 한글에서 가져온 내용이 HWP/HWPX 문서가 아닙니다.`);
 }
 
-export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 'resumeDir' | 'blank' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
+export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 'resumeDir' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
   if (opts.resumeDir) return DocStore.open(opts.resumeDir);
-  if (opts.blank) return openBlankSession(opts.blank, opts.sessionsRoot);
-  if (!opts.docPath) throw new Error('docPath, resumeDir or blank is required');
+  if (!opts.docPath) throw new Error('docPath or resumeDir is required');
   const path = opts.docPath;
   const now = Date.now();
   let meta: SessionMeta;
@@ -103,8 +95,8 @@ export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 're
       createdAt: now,
     };
   } else if (extname(path).toLowerCase() === `.${SAVED_EXT}`) {
-    // our own intermediate file: the shared document keeps its original name; an opened working copy
-    // is continued in place (backups and confirmed copies start a working copy next to them)
+    // an intermediate file of an older version: the shared document keeps its original name
+    // and is saved next to that file (DocStore.saveWork)
     const saved = decodeSaved(readFileSync(path, 'utf8'), basename(path));
     bytes = saved.bytes;
     meta = {
@@ -112,7 +104,6 @@ export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 're
       doc: { name: saved.file.doc.name, format: saved.file.doc.format },
       sourcePath: path,
       outputDir: dirname(path),
-      ...(saved.file.kind === 'work' ? { workFile: basename(path) } : {}),
       createdAt: now,
     };
   } else {
@@ -127,22 +118,6 @@ export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 're
   }
   DocStore.create(opts.sessionsRoot, meta, bytes);
   return DocStore.open(join(opts.sessionsRoot, meta.id));
-}
-
-function openBlankSession(blank: NonNullable<HostOptions['blank']>, sessionsRoot: string): LoadedSession {
-  const save = blank.savePath;
-  if (extname(save).toLowerCase() !== `.${SAVED_EXT}`) throw new Error(`${basename(save)}: 새 문서는 .${SAVED_EXT} 파일로 저장합니다.`);
-  if (existsSync(save)) throw new Error(`${basename(save)}: 이미 있는 파일입니다. 덮어쓰지 않도록 다른 이름을 골라 주세요.`);
-  const now = Date.now();
-  const meta: SessionMeta = {
-    id: newId(now),
-    doc: { name: basename(save), format: docFormatOf('blank.hwp', blank.template) },
-    outputDir: dirname(save),
-    workFile: basename(save),
-    createdAt: now,
-  };
-  DocStore.create(sessionsRoot, meta, blank.template);
-  return DocStore.open(join(sessionsRoot, meta.id));
 }
 
 export async function startHost(opts: HostOptions): Promise<HostSession> {
@@ -163,7 +138,6 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
   });
   hub.on((e) => {
     if (e.t === 'saved') opts.log?.(`saved ${e.path} (seq ${e.seq})`);
-    else if (e.t === 'finalSaved') opts.log?.(`final ${e.path} (seq ${e.seq})`);
     else if (e.t === 'checkpoint') opts.log?.(`checkpoint v${e.info.n} ${e.path ?? ''}`);
     else if (e.t === 'error') opts.log?.(`error: ${e.text}`);
   });

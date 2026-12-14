@@ -15,7 +15,6 @@ import {
 } from '../../packages/protocol/src/index.ts';
 import { Auth, type Participant } from '../../packages/server/src/auth.ts';
 import { CoworkHub, type HubConn, type HubOptions } from '../../packages/server/src/hub.ts';
-import { decodeSaved } from '../../packages/server/src/saved-file.ts';
 import { DocStore } from '../../packages/server/src/store.ts';
 import { capInsert, capSplit, FakeDoc } from './helpers/fake-doc.ts';
 
@@ -161,7 +160,7 @@ test('lock requests are mapped from the client sequence to the current state', (
   }
 });
 
-test('save asks the host for a snapshot, writes the working copy and compacts', async () => {
+test('save asks the host for a snapshot, writes the Hangul file next to the original and compacts', async () => {
   const s = setup();
   try {
     const kim = s.join('김민수');
@@ -177,23 +176,16 @@ test('save asks the host for a snapshot, writes the working copy and compacts', 
     s.answerSnapshot(kim, HWP(7));
     const r = await saving;
     assert.equal(r.seq, 2);
-    assert.ok(r.path.endsWith('보고서_공동편집.json'), 'intermediate saves are JSON: DRM agents encrypt documents on write');
-    const text = readFileSync(r.path, 'utf8');
-    assert.ok(text.startsWith('{'), 'no HWP signature at the start of the file');
-    const saved = decodeSaved(text, 'x.json');
-    assert.deepEqual(saved.bytes, HWP(7));
-    assert.deepEqual([saved.file.kind, saved.file.seq, saved.file.doc.name], ['work', 2, '보고서.hwp']);
-    assert.equal(readdirSync(join(s.out, '보고서_공동편집_백업')).length, 1);
+    assert.equal(r.path, join(s.out, '보고서_공동편집.hwp'));
+    assert.deepEqual(new Uint8Array(readFileSync(r.path)), HWP(7));
+    assert.deepEqual(readdirSync(s.out), ['보고서_공동편집.hwp'], 'no JSON copies or backups');
+    assert.equal(s.hub.dirty, false);
     assert.equal(s.hub.baseSeq, 2);
     assert.ok(existsSync(join(s.sessions, 's1', 'base.b64')) && !existsSync(join(s.sessions, 's1', 'base.bin')), 'no raw HWP in the session folder');
-
-    // the final Hangul file is written only on request, never over an existing file
-    const fin = await s.hub.saveFinal();
-    assert.match(fin.path, /보고서_최종_\d{8}-\d{4}\.hwp$/);
-    assert.deepEqual(new Uint8Array(readFileSync(fin.path)), HWP(7));
-    const fin2 = await s.hub.saveFinal();
-    assert.notEqual(fin2.path, fin.path);
-    assert.match(fin2.path, /보고서_최종_\d{8}-\d{4}( \(2\))?\.hwp$/);
+    // nothing new: saving again writes the same file without asking for a snapshot
+    const requests = s.host.c.all('snapshotRequest').length + kim.c.all('snapshotRequest').length;
+    assert.equal((await s.hub.save()).path, r.path);
+    assert.equal(s.host.c.all('snapshotRequest').length + kim.c.all('snapshotRequest').length, requests);
 
     const reopened = DocStore.open(join(s.sessions, 's1'));
     assert.equal(reopened.baseSeq, 2);
@@ -281,10 +273,8 @@ test('checkpoint freezes everyone, writes the confirmed copy and resets highligh
 
     const files = readdirSync(join(s.out, '확인본'));
     assert.equal(files.length, 1);
-    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.json$/);
-    const confirmed = decodeSaved(readFileSync(join(s.out, '확인본', files[0]!), 'utf8'), files[0]!);
-    assert.deepEqual(confirmed.file.checkpoint, { n: 1, byName: confirmed.file.checkpoint!.byName, memo: '1차 검토' });
-    assert.deepEqual(confirmed.bytes, HWP(3));
+    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.hwp$/);
+    assert.deepEqual(new Uint8Array(readFileSync(join(s.out, '확인본', files[0]!))), HWP(3));
     const reset = kim.c.last('op')!.entry;
     assert.equal(reset.seq, 2);
     assert.deepEqual(reset.batch.steps[0]!.effects, [{ t: 'reset' }]);
@@ -405,6 +395,65 @@ test('kick, replaced connections and crash recovery', () => {
     assert.ok(existsSync(join(s.sessions, 's1', 'log.jsonl')));
   } finally {
     s.cleanup();
+  }
+});
+
+test('autosave goes to the session folder only; ending saves or discards the unsaved edits', async () => {
+  const s = setup({ compactEveryOps: 1 });
+  try {
+    const kim = s.join('김민수');
+    const doc = FakeDoc.create(['hello']);
+    assert.equal(s.hub.dirty, false, 'a new session holds the opened document');
+    s.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'ab')]);
+    assert.equal(s.hub.dirty, true);
+    s.answerSnapshot(s.host, HWP(4), 1); // autosave (compaction)
+    await tick();
+    assert.equal(s.hub.baseSeq, 1);
+    assert.equal(existsSync(s.out), false, 'autosave writes nothing next to the document');
+    assert.equal(s.hub.dirty, true, 'autosave is not a save');
+
+    // a resumed session counts as unsaved
+    const resumed = new CoworkHub(s.auth, DocStore.open(join(s.sessions, 's1')));
+    assert.equal(resumed.dirty, true);
+    resumed.dispose();
+
+    // ending with save writes the Hangul file from the base (no new edits since the autosave)
+    const end = await s.hub.end();
+    assert.equal(end.path, join(s.out, '보고서_공동편집.hwp'));
+    assert.deepEqual(new Uint8Array(readFileSync(end.path!)), HWP(4));
+    assert.ok(existsSync(join(s.sessions, 's1', 'ended.json')));
+    assert.deepEqual(kim.c.last('bye'), { t: 'bye', reason: 'session-ended' });
+  } finally {
+    s.cleanup();
+  }
+
+  const d = setup();
+  try {
+    const kim = d.join('김민수');
+    const doc = FakeDoc.create(['hello']);
+    d.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    d.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'ab')]);
+    // "저장하지 않고 종료": no file, no snapshot, and the session record is gone (nothing to recover)
+    const end = await d.hub.end({ save: false });
+    assert.deepEqual(end, {});
+    assert.equal(d.host.c.all('snapshotRequest').length, 0);
+    assert.equal(existsSync(d.out), false);
+    assert.equal(existsSync(join(d.sessions, 's1')), false);
+    assert.deepEqual(DocStore.list(d.sessions), []);
+    assert.deepEqual(await d.hub.end(), {}, 'ending again does nothing');
+    assert.equal(existsSync(join(d.sessions, 's1')), false);
+  } finally {
+    d.cleanup();
+  }
+
+  const c = setup();
+  try {
+    // nothing edited: ending with save writes nothing (the original is the document)
+    assert.deepEqual(await c.hub.end(), {});
+    assert.equal(existsSync(c.out), false);
+  } finally {
+    c.cleanup();
   }
 });
 

@@ -15,36 +15,38 @@
   </div>
 </header>
 <main>
-  <section class="card">
-    <h2>새 공동편집 시작</h2>
-    <p>문서를 열면 이 PC가 호스트가 되고, 참여 링크를 나눠 줄 수 있습니다.</p>
-    <div class="actions">
-      <button id="open" class="primary" type="button">문서 열기…</button>
-      <button id="blank" type="button">빈 문서로 시작…</button>
-    </div>
-    <p class="hint">원본 문서는 덮어쓰지 않습니다. 편집 중에는 같은 폴더의 <b>_공동편집.json</b> 파일(중간 저장)에 저장되고,
-      한글 파일(.hwp/.hwpx)은 공유 패널의 <b>[한글 파일로 저장]</b>이나 세션을 끝낼 때 만듭니다.
-      보안(DRM)이 적용된 문서는 이 PC의 <b>한글 프로그램으로 열어 가져옵니다</b>(한글이 없으면 <b>빈 문서로 시작</b>을 이용하세요).
-      중간 저장 파일(.json)은 [문서 열기…]로 다시 열 수 있습니다.</p>
-  </section>
-  <section class="card">
-    <h2>링크로 참여</h2>
-    <p>호스트가 보낸 링크를 붙여 넣으세요.</p>
-    <form id="join">
-      <input id="link" type="text" placeholder="http://192.168.0.10:7700/j/..." autocomplete="off" spellcheck="false">
-      <button type="submit">참여</button>
-    </form>
-    <p id="join-error" class="error" hidden>올바른 참여 링크가 아닙니다.</p>
-  </section>
-  <section class="card" id="recover-card" hidden>
-    <h2>이전 세션 복구</h2>
-    <p>정상적으로 끝나지 않은 공동편집입니다. 마지막 편집까지 이어서 열 수 있습니다.</p>
-    <ul id="recover"></ul>
-  </section>
-  <section class="card" id="recent-card" hidden>
-    <h2>최근 사용</h2>
-    <ul id="recent"></ul>
-  </section>
+  <div class="left">
+    <section class="card">
+      <h2>새 공동편집 시작</h2>
+      <p>문서를 열면 이 PC가 호스트가 되고, 참여 링크를 나눠 줄 수 있습니다.</p>
+      <div class="actions">
+        <button id="open" class="primary" type="button">문서 열기…</button>
+      </div>
+      <p class="hint">원본 문서는 덮어쓰지 않습니다. 저장하면 같은 폴더의 <b>_공동편집.hwp</b> 파일에 씁니다.
+        보안(DRM)이 적용된 문서는 이 PC의 <b>한글 프로그램으로 열어 가져옵니다</b>.</p>
+    </section>
+    <section class="card">
+      <h2>링크로 참여</h2>
+      <p>호스트가 보낸 링크를 붙여 넣으세요.</p>
+      <form id="join">
+        <input id="link" type="text" placeholder="http://192.168.0.10:7700/j/..." autocomplete="off" spellcheck="false">
+        <button type="submit">참여</button>
+      </form>
+      <p id="join-error" class="error" hidden>올바른 참여 링크가 아닙니다.</p>
+    </section>
+  </div>
+  <aside class="side">
+    <section id="recover-card" hidden>
+      <h2>이전 세션 복구</h2>
+      <p class="hint">정상적으로 끝나지 않은 공동편집입니다. 마지막 편집까지 이어서 열 수 있습니다.</p>
+      <ul id="recover" class="list"></ul>
+    </section>
+    <section>
+      <h2>최근 사용</h2>
+      <ul id="recent" class="list"></ul>
+      <p id="recent-empty" class="hint">최근에 연 문서나 참여한 링크가 여기에 표시됩니다.</p>
+    </section>
+  </aside>
 </main>
 <footer id="version"></footer>
 <div id="busy" class="busy" hidden><div class="busy-box"><div class="spinner"></div><p id="busy-text"></p></div></div>

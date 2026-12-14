@@ -4,7 +4,7 @@
 //                shortcuts reach the editor because the app has no menu accelerators)
 //
 //   rhwp-cowork.exe                      start screen
-//   rhwp-cowork.exe 문서.hwp              host mode with that document (.hwp/.hwpx, or a saved .json)
+//   rhwp-cowork.exe 문서.hwp              host mode with that document (.hwp/.hwpx, or a .json saved by 0.4 and earlier)
 //   rhwp-cowork.exe rhwp-cowork://join?u=http%3A%2F%2F192.168.0.10%3A7700%2Fj%2F...
 //   rhwp-cowork.exe http://192.168.0.10:7700/j/<token>
 //   rhwp-cowork.exe --firewall           add an inbound firewall rule (run as administrator)
@@ -19,6 +19,7 @@ import {
   BrowserWindow,
   clipboard,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -26,16 +27,12 @@ import {
   shell,
   Tray,
   type IpcMainInvokeEvent,
-  type SaveDialogOptions,
   type WebContents,
 } from 'electron';
 import { DocStore, startHost, type HostSession } from '../../server/src/index.ts';
 import { joinUrlOf, PROTOCOL } from './links.ts';
 import { fontFile, fontNames, listFonts } from './fonts.ts';
 import { headKind, hexHead, importViaHangul, KNOWN_DRM_POPUP, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
-// rhwp's own blank document (what rhwp-studio's "new document" uses), bundled into main.cjs:
-// no .hwp file is unpacked to disk, where a DRM agent could encrypt it.
-import BLANK_TEMPLATE from '../../../vendor/rhwp/saved/blank2010.hwp';
 
 const DEV = !app.isPackaged;
 
@@ -49,17 +46,15 @@ interface Settings {
   /** Turn off GPU acceleration (VDI / old graphics drivers). */
   disableGpu: boolean;
   devTools: boolean;
-  /** Where the working copy goes; default: next to the document. */
+  /** Where the saved document goes; default: next to the original. */
   outputDir?: string;
-  /** Default of "also save as a Hangul file (.hwp/.hwpx)" when the session ends. */
-  finalOnEnd: boolean;
   /** Offer to take DRM-encrypted documents from the Hangul program (Windows, hangul-import.ts). */
   hangulImport: boolean;
   /** Close the Fasoo popup confirmed to be a DRM bug (KNOWN_DRM_POPUP) during the Hangul import. */
   dismissDrmPopup: boolean;
 }
 
-const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false, finalOnEnd: true, hangulImport: true, dismissDrmPopup: true };
+const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false, hangulImport: true, dismissDrmPopup: true };
 
 /** Folder of the portable exe (settings file lives next to it), else the user data folder. */
 function settingsPath(): string {
@@ -75,7 +70,6 @@ function loadSettings(): Settings {
     s.port = num(s.port, DEFAULTS.port, 1024, 65535);
     s.inviteMinutes = num(s.inviteMinutes, DEFAULTS.inviteMinutes, 30, 1440);
     s.maxParticipants = num(s.maxParticipants, DEFAULTS.maxParticipants, 1, 200);
-    s.finalOnEnd = s.finalOnEnd !== false;
     s.hangulImport = s.hangulImport !== false;
     s.dismissDrmPopup = s.dismissDrmPopup !== false;
     return s;
@@ -133,7 +127,6 @@ function remember(r: Omit<Recent, 'at'>): void {
 type Launch =
   | { t: 'start' }
   | { t: 'host'; doc: string }
-  | { t: 'blank' }
   | { t: 'join'; url: string }
   | { t: 'firewall' }
   | { t: 'hangul-check'; doc: string | null };
@@ -146,7 +139,6 @@ function parseLaunch(argv: string[]): Launch {
     const doc = args[check + 1];
     return { t: 'hangul-check', doc: doc && !doc.startsWith('--') ? doc : null };
   }
-  if (args.includes('--new')) return { t: 'blank' };
   for (const a of args) {
     if (a.startsWith('--')) continue;
     const url = joinUrlOf(a);
@@ -165,8 +157,6 @@ let hostWin: BrowserWindow | null = null;
 let host: HostSession | null = null;
 let tray: Tray | null = null;
 let quitting = false;
-/** "Also save as a Hangul file" when the session ends (the close dialog's checkbox; the tray and quitting use it too). */
-let finalOnEnd = settings.finalOnEnd;
 let closeAsked = false;
 
 function baseWebPreferences() {
@@ -228,6 +218,12 @@ function editorWindow(url: string, title: string): BrowserWindow {
     e.preventDefault();
     win.webContents.send('shell:key', input.control ? 'ctrl+alt+space' : 'alt+space');
   });
+  // That is not enough for Alt+Space: Chromium itself opens the window menu for the WM_SYSCHAR that follows
+  // (InputMethodWinBase::OnChar), whatever before-input-event did. While an editor window has the focus the
+  // key is registered as a shortcut (RegisterHotKey), so Windows hands it over before it becomes a WM_SYSCHAR.
+  win.on('focus', () => holdAltSpace(win));
+  win.on('blur', () => releaseAltSpace(win));
+  win.on('closed', () => releaseAltSpace(win));
   win.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => {
     if (code === -3) return; // aborted (navigation replaced)
     void dialog.showMessageBox(win, {
@@ -241,6 +237,24 @@ function editorWindow(url: string, title: string): BrowserWindow {
   return win;
 }
 
+let altSpaceOwner: BrowserWindow | null = null;
+
+function holdAltSpace(win: BrowserWindow): void {
+  if (process.platform !== 'win32' || altSpaceOwner === win) return;
+  if (altSpaceOwner) releaseAltSpace(altSpaceOwner);
+  // false when another program holds Alt+Space: before-input-event above still handles the key
+  const ok = globalShortcut.register('Alt+Space', () => {
+    if (!win.isDestroyed() && win.isFocused()) win.webContents.send('shell:key', 'alt+space');
+  });
+  if (ok) altSpaceOwner = win;
+}
+
+function releaseAltSpace(win: BrowserWindow): void {
+  if (altSpaceOwner !== win) return;
+  globalShortcut.unregister('Alt+Space');
+  altSpaceOwner = null;
+}
+
 function showStart(): void {
   if (startWin) {
     startWin.show();
@@ -248,7 +262,7 @@ function showStart(): void {
     return;
   }
   startWin = new BrowserWindow({
-    width: 720,
+    width: 900,
     height: 560,
     resizable: false,
     title: 'rhwp 공동편집',
@@ -265,11 +279,11 @@ function showStart(): void {
 
 // ------------------------------------------------------------ host mode
 
-async function startHosting(opts: { doc?: string; resumeDir?: string; blankSavePath?: string }): Promise<void> {
+async function startHosting(opts: { doc?: string; resumeDir?: string }): Promise<void> {
   if (host) {
     hostWin?.show();
     hostWin?.focus();
-    if (opts.doc || opts.blankSavePath) void dialog.showMessageBox({ type: 'info', message: '이미 공동편집을 진행 중입니다. 먼저 세션을 끝내 주세요.' });
+    if (opts.doc) void dialog.showMessageBox({ type: 'info', message: '이미 공동편집을 진행 중입니다. 먼저 세션을 끝내 주세요.' });
     return;
   }
   if (importing) {
@@ -296,7 +310,6 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
       docPath: opts.doc,
       docBytes,
       resumeDir: opts.resumeDir,
-      blank: opts.blankSavePath ? { template: BLANK_TEMPLATE, savePath: opts.blankSavePath } : undefined,
       sessionsRoot: sessionsRoot(),
       outputDir: settings.outputDir,
       editorDir: editorDir(),
@@ -322,23 +335,27 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
     e.preventDefault();
     if (closeAsked) return;
     closeAsked = true;
+    const dirty = host.hub.dirty;
     void dialog
       .showMessageBox(hostWin!, {
         type: 'question',
         title: 'rhwp 공동편집',
-        message: '공동편집 창을 닫습니다.',
-        detail: '세션을 끝내면 문서를 저장하고 모든 참여자의 연결이 끊어집니다.\n트레이로 보내면 다른 사람들은 계속 편집할 수 있습니다.',
-        buttons: ['세션 종료(저장)', '트레이로 계속 실행', '취소'],
+        message: dirty ? '저장하지 않은 편집이 있습니다. 공동편집 창을 닫습니다.' : '공동편집 창을 닫습니다.',
+        detail: [
+          '세션을 끝내면 모든 참여자의 연결이 끊어집니다.',
+          `· 저장하고 종료: 원본 옆의 _공동편집.${host.hub.doc.format} 파일에 저장합니다(원본은 바꾸지 않음).`,
+          '· 저장하지 않고 종료: 저장하지 않은 편집을 버립니다. 복구할 수 없습니다.',
+          '· 트레이로 계속 실행: 창만 닫고 다른 사람들은 계속 편집할 수 있습니다.',
+        ].join('\n'),
+        buttons: ['저장하고 종료', '저장하지 않고 종료', '트레이로 계속 실행', '취소'],
         defaultId: 0,
-        cancelId: 2,
-        checkboxLabel: `최종본을 한글 파일(.${host.hub.doc.format})로도 저장`,
-        checkboxChecked: finalOnEnd,
+        cancelId: 3,
       })
-      .then(({ response, checkboxChecked }) => {
+      .then(({ response }) => {
         closeAsked = false;
-        finalOnEnd = checkboxChecked;
-        if (response === 0) void endHosting();
-        else if (response === 1) toTray();
+        if (response === 0) void endHosting(true);
+        else if (response === 1) void endHosting(false);
+        else if (response === 2) toTray();
       });
   });
 }
@@ -389,7 +406,7 @@ async function takeFromHangul(doc: string): Promise<Uint8Array | null | undefine
       '',
       '· 한글 창이 열렸다가 가져온 뒤 닫힙니다. 한글에 이미 열려 있던 문서는 그대로 둡니다.',
       '· 가져오는 동안 뜨는 보안 프로그램의 "사용할 수 없는 기능" 알림 창(보안 프로그램 오류로 확인됨)은 자동으로 닫습니다. 그 밖의 확인 창·암호 입력 창이 뜨면 직접 확인해 주세요.',
-      '· 원본 파일은 바뀌지 않습니다. 공동편집 내용은 같은 폴더의 _공동편집.json 파일에 저장됩니다.',
+      '· 원본 파일은 바뀌지 않습니다. 저장하면 같은 폴더의 _공동편집.hwp 파일에 씁니다.',
     ].join('\n'),
     buttons: ['한글로 열어 가져오기', '취소'],
     defaultId: 0,
@@ -409,7 +426,7 @@ async function takeFromHangul(doc: string): Promise<Uint8Array | null | undefine
     type: 'error',
     title: 'rhwp 공동편집',
     message: '한글에서 문서를 가져오지 못했습니다.',
-    detail: `${r.error ?? ''}\n\n진행 기록:\n${stepReport(r.out).join('\n') || '(없음)'}\n\n보안 문서를 열 수 없으면 [빈 문서로 시작]을 이용하세요.`,
+    detail: `${r.error ?? ''}\n\n진행 기록:\n${stepReport(r.out).join('\n') || '(없음)'}`,
   });
   return null;
 }
@@ -462,18 +479,19 @@ function toTray(): void {
         { label: '편집 창 열기', click: () => hostWin?.show() },
         { label: '초대 링크 복사', click: () => host && clipboard.writeText(host.inviteUrl()) },
         { type: 'separator' },
-        { label: '세션 종료(저장)', click: () => void endHosting() },
+        { label: '세션 종료(저장)', click: () => void endHosting(true) },
       ]),
     );
   }
 }
 
-async function endHosting(): Promise<void> {
+/** `save: false` discards the edits that were not saved (the session record is deleted too). */
+async function endHosting(save: boolean): Promise<void> {
   const h = host;
   if (!h) return;
-  let result: { path?: string; finalPath?: string; error?: string } = {};
+  let result: { path?: string; error?: string } = {};
   try {
-    result = await h.hub.end({ final: finalOnEnd });
+    result = await h.hub.end({ save });
   } catch (err) {
     result = { error: (err as Error).message };
   }
@@ -488,59 +506,16 @@ async function endHosting(): Promise<void> {
     title: 'rhwp 공동편집',
     message: result.error ? '세션을 끝냈지만 저장에 실패했습니다.' : '공동편집을 끝냈습니다.',
     detail: [
-      result.path ? `저장(중간 저장 파일): ${result.path}` : '',
-      result.finalPath ? `한글 파일: ${result.finalPath}` : '',
+      result.path ? `저장한 한글 파일: ${result.path}` : '',
+      save ? '' : '저장하지 않고 끝냈습니다.',
       result.error ? `${result.error}\n\n이전 세션 복구로 다시 열 수 있습니다.` : '',
     ]
       .filter(Boolean)
       .join('\n'),
   });
   win?.destroy();
-  const shown = result.finalPath ?? result.path;
-  if (shown) shell.showItemInFolder(shown);
+  if (result.path) shell.showItemInFolder(result.path);
   showStart();
-}
-
-/**
- * Where a session started from a blank document is saved. Used on PCs whose documents are
- * DRM-encrypted (rhwp cannot read them). Existing files are never chosen: nothing is overwritten.
- * The file is JSON (the document base64 inside), not .hwp: DRM agents encrypt documents when they are written.
- */
-async function chooseBlankSavePath(): Promise<string | null> {
-  const day = new Date();
-  const ymd = `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}`;
-  const dir = settings.outputDir ?? app.getPath('documents');
-  let suggestion = join(dir, `공동편집 문서_${ymd}.json`);
-  for (let i = 2; existsSync(suggestion); i++) suggestion = join(dir, `공동편집 문서_${ymd} (${i}).json`);
-  for (;;) {
-    const parent = startWin && !startWin.isDestroyed() ? startWin : undefined;
-    const options: SaveDialogOptions = {
-      title: '빈 문서로 시작 — 저장할 위치와 이름',
-      defaultPath: suggestion,
-      buttonLabel: '시작',
-      filters: [{ name: '공동편집 저장 파일', extensions: ['json'] }],
-      properties: ['showOverwriteConfirmation'],
-    };
-    const r = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options);
-    if (r.canceled || !r.filePath) return null;
-    const ext = extname(r.filePath).toLowerCase();
-    const path = ext === '.json' ? r.filePath : ext === '.hwp' ? `${r.filePath.slice(0, -4)}.json` : `${r.filePath}.json`;
-    if (!existsSync(path)) return path;
-    await dialog.showMessageBox({
-      type: 'warning',
-      title: 'rhwp 공동편집',
-      message: '이미 있는 파일은 덮어쓰지 않습니다.',
-      detail: `${basename(path)}\n다른 이름을 골라 주세요.`,
-    });
-    suggestion = path;
-  }
-}
-
-async function startBlank(): Promise<boolean> {
-  const path = await chooseBlankSavePath();
-  if (!path) return false;
-  void startHosting({ blankSavePath: path });
-  return true;
 }
 
 // ------------------------------------------------------ participant mode
@@ -601,18 +576,14 @@ function registerIpc(): void {
     const r = await dialog.showOpenDialog(startWin!, {
       title: '공동편집할 문서 열기',
       filters: [
-        { name: '한글 문서, 공동편집 저장 파일', extensions: ['hwp', 'hwpx', 'json'] },
-        { name: '공동편집 저장 파일(이전 버전)', extensions: ['cowork', 'coworkx'] },
+        { name: '한글 문서', extensions: ['hwp', 'hwpx'] },
+        { name: '공동편집 저장 파일(0.4.x 이하 버전)', extensions: ['json', 'cowork', 'coworkx'] },
       ],
       properties: ['openFile'],
     });
     if (r.canceled || !r.filePaths[0]) return false;
     void startHosting({ doc: r.filePaths[0] });
     return true;
-  });
-  ipcMain.handle('start:blank', (e) => {
-    if (!fromStartPage(e)) return false;
-    return startBlank();
   });
   ipcMain.handle('start:host', (e, doc: unknown) => {
     if (!fromStartPage(e) || typeof doc !== 'string' || !existsSync(doc)) return false;
@@ -662,7 +633,6 @@ if (launch.t === 'firewall') {
     const l = parseLaunch(argv);
     if (l.t === 'join') joinSession(l.url);
     else if (l.t === 'host') void startHosting({ doc: l.doc });
-    else if (l.t === 'blank' && !host) void startBlank();
     else if (hostWin) hostWin.show();
     else showStart();
   });
@@ -675,7 +645,6 @@ if (launch.t === 'firewall') {
     electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'));
     registerIpc();
     if (launch.t === 'host') void startHosting({ doc: launch.doc });
-    else if (launch.t === 'blank') void startBlank().then((ok) => ok || showStart());
     else if (launch.t === 'join') joinSession(launch.url);
     else showStart();
   });
@@ -693,7 +662,7 @@ if (launch.t === 'firewall') {
       const h = host;
       host = null;
       void h.hub
-        .end({ final: finalOnEnd })
+        .end({ save: true })
         .catch(() => undefined)
         .then(() => h.close())
         .finally(() => app.exit(0));

@@ -2,9 +2,7 @@
 //
 //   node packages/server/src/cli.ts <문서.hwp|hwpx|json> [--port 7700] [--editor dir] [--join dir]
 //        [--sessions dir] [--out dir] [--resume sessionDir] [--name 호스트]
-//   node packages/server/src/cli.ts --new <새 문서.json>     start from rhwp's blank document
 
-import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -21,21 +19,19 @@ const { values, positionals } = parseArgs({
     sessions: { type: 'string', default: join(homedir(), '.rhwp-cowork', 'sessions') },
     out: { type: 'string' },
     resume: { type: 'string' },
-    new: { type: 'string' },
     name: { type: 'string', default: '호스트' },
     app: { type: 'string' },
   },
 });
 
-if (!positionals[0] && !values.resume && !values.new) {
-  console.error('usage: node packages/server/src/cli.ts <document.hwp|hwpx|json> | --new <new.json> | --resume <sessionDir> [--port 7700]');
+if (!positionals[0] && !values.resume) {
+  console.error('usage: node packages/server/src/cli.ts <document.hwp|hwpx|json> | --resume <sessionDir> [--port 7700]');
   process.exit(2);
 }
 
 const host = await startHost({
   docPath: positionals[0] ? resolve(positionals[0]) : undefined,
   resumeDir: values.resume ? resolve(values.resume) : undefined,
-  blank: values.new ? { template: new Uint8Array(readFileSync(join(repo, 'vendor/rhwp/saved/blank2010.hwp'))), savePath: resolve(values.new) } : undefined,
   sessionsRoot: resolve(values.sessions),
   outputDir: values.out ? resolve(values.out) : undefined,
   editorDir: resolve(values.editor),

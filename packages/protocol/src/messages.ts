@@ -48,8 +48,6 @@ export type ClientMsg =
   | { t: 'resync' }
   | { t: 'checkpoint'; memo?: string }
   | { t: 'save' }
-  /** Admins: also write the final .hwp/.hwpx file on the host. */
-  | { t: 'saveFinal' }
   /** The client cannot answer a snapshotRequest (export failed). */
   | { t: 'snapshotError'; reqId: string; error: string }
   | { t: 'ping' };

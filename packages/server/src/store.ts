@@ -8,25 +8,21 @@
 //   <sessionDir>/checkpoints.json  admin confirmations
 //   <sessionDir>/blobs/<id>        binary call arguments (images ...)
 //
-// Output files (never the original document). Intermediate files are JSON (saved-file.ts), never .hwp/.hwpx,
-// so that DRM agents do not encrypt them; the final .hwp/.hwpx is written only on request:
-//   <outputDir>/<stem>_공동편집.json                     working copy, rewritten on every save
-//   <outputDir>/<stem>_공동편집_백업/<stem>_<stamp>.json  rotating backups
-//   <outputDir>/확인본/<stem>_확인v<n>_<stamp>.json        confirmed versions
-//   <outputDir>/<stem>_최종_<stamp>.<hwp|hwpx>             final document ("한글 파일로 저장")
+// Output files (never the original document), written only when the host asks for them. They are
+// Hangul files: a DRM agent may encrypt them; this program reads them again through the Hangul import.
+//   <outputDir>/<stem>_공동편집.<hwp|hwpx>                 saved document ("저장"), rewritten on every save
+//   <outputDir>/확인본/<stem>_확인v<n>_<stamp>.<hwp|hwpx>   confirmed versions
+// Autosaves only go to the session directory (recovery).
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import type { AttributionJSON, CheckpointInfo, DocInfo, SequencedBatch } from '../../protocol/src/index.ts';
-import { encodeSaved, SAVED_EXT, type SavedFile } from './saved-file.ts';
 
 export interface SessionMeta {
   id: string;
   doc: DocInfo;
   sourcePath?: string;
   outputDir: string;
-  /** Working copy file name when it is not `<stem>_공동편집.json` (blank start, or continuing an opened working copy). */
-  workFile?: string;
   createdAt: number;
   /** Set when the host ended the session normally (nothing to recover). */
   endedAt?: number;
@@ -48,6 +44,8 @@ function atomicWrite(path: string, data: string | Uint8Array): void {
   renameSync(tmp, path);
 }
 
+const WORK_SUFFIX = '_공동편집';
+
 export function stamp(ts: number, withSeconds = true): string {
   const d = new Date(ts);
   const p = (n: number) => String(n).padStart(2, '0');
@@ -64,25 +62,23 @@ export function safeStem(name: string): string {
 export class DocStore {
   readonly dir: string;
   readonly meta: SessionMeta;
-  private backupsToKeep: number;
 
-  private constructor(dir: string, meta: SessionMeta, backupsToKeep: number) {
+  private constructor(dir: string, meta: SessionMeta) {
     this.dir = dir;
     this.meta = meta;
-    this.backupsToKeep = backupsToKeep;
   }
 
-  static create(sessionsRoot: string, meta: SessionMeta, baseBytes: Uint8Array, backupsToKeep = 20): DocStore {
+  static create(sessionsRoot: string, meta: SessionMeta, baseBytes: Uint8Array): DocStore {
     const dir = join(sessionsRoot, meta.id);
     mkdirSync(join(dir, 'blobs'), { recursive: true });
-    const s = new DocStore(dir, meta, backupsToKeep);
+    const s = new DocStore(dir, meta);
     atomicWrite(join(dir, 'meta.json'), JSON.stringify(meta, null, 2));
     s.writeBase(0, baseBytes, [], []);
     s.writeCheckpoints([]);
     return s;
   }
 
-  static open(dir: string, backupsToKeep = 20): LoadedSession {
+  static open(dir: string): LoadedSession {
     const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')) as SessionMeta;
     const base = JSON.parse(readFileSync(join(dir, 'base.json'), 'utf8')) as { seq: number; attribution: AttributionJSON };
     const b64 = join(dir, 'base.b64');
@@ -105,7 +101,7 @@ export class DocStore {
     const cpPath = join(dir, 'checkpoints.json');
     const checkpoints = existsSync(cpPath) ? (JSON.parse(readFileSync(cpPath, 'utf8')) as CheckpointInfo[]) : [];
     return {
-      store: new DocStore(dir, meta, backupsToKeep),
+      store: new DocStore(dir, meta),
       meta,
       baseSeq: base.seq,
       baseBytes,
@@ -140,6 +136,11 @@ export class DocStore {
     atomicWrite(join(this.dir, 'ended.json'), JSON.stringify({ at }));
   }
 
+  /** The host ended without saving: the session record (the document and its edits) is deleted. */
+  remove(): void {
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+
   appendLog(entry: SequencedBatch): void {
     appendFileSync(join(this.dir, 'log.jsonl'), `${JSON.stringify(entry)}\n`);
   }
@@ -168,45 +169,25 @@ export class DocStore {
     return existsSync(p) ? new Uint8Array(readFileSync(p)) : undefined;
   }
 
-  /** Write the working copy and a rotating backup (JSON, see saved-file.ts). Returns the working copy path. */
-  saveWorkingCopy(bytes: Uint8Array, ts: number, seq = 0): string {
+  /**
+   * "저장": the document as `<stem>_공동편집.<hwp|hwpx>` next to the original (which is never written).
+   * A document opened from such a file (taken back through the Hangul import) is saved to that file again.
+   */
+  saveWork(bytes: Uint8Array): string {
     const stem = safeStem(this.meta.doc.name);
     mkdirSync(this.meta.outputDir, { recursive: true });
-    const work = join(this.meta.outputDir, this.meta.workFile ? basename(this.meta.workFile) : `${stem}_공동편집.${SAVED_EXT}`);
-    atomicWrite(work, encodeSaved('work', this.meta.doc, seq, ts, bytes));
-    const backupDir = join(this.meta.outputDir, `${stem}_공동편집_백업`);
-    mkdirSync(backupDir, { recursive: true });
-    atomicWrite(join(backupDir, `${stem}_${stamp(ts)}.${SAVED_EXT}`), encodeSaved('backup', this.meta.doc, seq, ts, bytes));
-    const backups = readdirSync(backupDir)
-      .filter((f) => f.startsWith(`${stem}_`) && f.endsWith(`.${SAVED_EXT}`))
-      .sort();
-    for (const old of backups.slice(0, Math.max(0, backups.length - this.backupsToKeep))) {
-      rmSync(join(backupDir, old), { force: true });
-    }
+    const work = join(this.meta.outputDir, `${stem.endsWith(WORK_SUFFIX) ? stem : stem + WORK_SUFFIX}.${this.meta.doc.format}`);
+    atomicWrite(work, bytes);
     return work;
   }
 
-  /** Write a confirmed version (JSON). Returns its path. */
-  saveConfirmed(bytes: Uint8Array, n: number, ts: number, seq = 0, checkpoint?: SavedFile['checkpoint']): string {
+  /** Write a confirmed version (a Hangul file under 확인본). Returns its path. */
+  saveConfirmed(bytes: Uint8Array, n: number, ts: number): string {
     const stem = safeStem(this.meta.doc.name);
     const dir = join(this.meta.outputDir, '확인본');
     mkdirSync(dir, { recursive: true });
-    const path = join(dir, `${stem}_확인v${n}_${stamp(ts, false)}.${SAVED_EXT}`);
-    atomicWrite(path, encodeSaved('confirmed', this.meta.doc, seq, ts, bytes, checkpoint ?? { n, byName: '' }));
-    return path;
-  }
-
-  /**
-   * The final document as .hwp/.hwpx, written only when the host asks for it (a DRM agent may encrypt it,
-   * which is expected for a finished document). Never overwrites a file: a number is added instead.
-   */
-  saveFinal(bytes: Uint8Array, ts: number): string {
-    const stem = safeStem(this.meta.doc.name);
-    mkdirSync(this.meta.outputDir, { recursive: true });
-    const base = `${stem}_최종_${stamp(ts, false)}`;
-    let path = join(this.meta.outputDir, `${base}.${this.meta.doc.format}`);
-    for (let i = 2; existsSync(path); i++) path = join(this.meta.outputDir, `${base} (${i}).${this.meta.doc.format}`);
-    writeFileSync(path, bytes, { flag: 'wx' });
+    const path = join(dir, `${stem}_확인v${n}_${stamp(ts, false)}.${this.meta.doc.format}`);
+    atomicWrite(path, bytes);
     return path;
   }
 }

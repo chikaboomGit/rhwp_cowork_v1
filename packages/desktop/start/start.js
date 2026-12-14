@@ -21,10 +21,6 @@
     api.open();
   });
 
-  document.getElementById('blank').addEventListener('click', function () {
-    api.blank();
-  });
-
   document.getElementById('join').addEventListener('submit', function (ev) {
     ev.preventDefault();
     var link = document.getElementById('link').value;
@@ -32,6 +28,19 @@
       document.getElementById('join-error').hidden = ok;
     });
   });
+
+  /** A list entry: one button with the name and a smaller second line. */
+  function item(name, sub, title, onClick) {
+    var li = el('li');
+    var b = el('button');
+    b.type = 'button';
+    if (title) b.title = title;
+    b.appendChild(el('span', name, 'name'));
+    b.appendChild(el('span', sub, 'sub'));
+    b.addEventListener('click', onClick);
+    li.appendChild(b);
+    return li;
+  }
 
   function busy(text) {
     var box = document.getElementById('busy');
@@ -47,30 +56,17 @@
 
     var rec = document.getElementById('recover');
     s.recover.forEach(function (r) {
-      var li = el('li');
-      var b = el('button', r.name);
-      b.type = 'button';
-      b.addEventListener('click', function () { api.resume(r.id); });
-      li.appendChild(b);
-      li.appendChild(el('span', time(r.createdAt) + ' 시작', 'muted'));
-      rec.appendChild(li);
+      rec.appendChild(item(r.name, time(r.createdAt) + ' 시작', '', function () { api.resume(r.id); }));
     });
     document.getElementById('recover-card').hidden = s.recover.length === 0;
 
     var recent = document.getElementById('recent');
     s.recent.forEach(function (r) {
-      var li = el('li');
-      var b = el('button', (r.kind === 'doc' ? '문서: ' : '참여: ') + r.label);
-      b.type = 'button';
-      b.title = r.target;
-      b.addEventListener('click', function () {
+      recent.appendChild(item(r.label, (r.kind === 'doc' ? '문서 · ' : '참여 · ') + time(r.at), r.target, function () {
         if (r.kind === 'doc') api.host(r.target);
         else api.join(r.target);
-      });
-      li.appendChild(b);
-      li.appendChild(el('span', time(r.at), 'muted'));
-      recent.appendChild(li);
+      }));
     });
-    document.getElementById('recent-card').hidden = s.recent.length === 0;
+    document.getElementById('recent-empty').hidden = s.recent.length > 0;
   });
 })();

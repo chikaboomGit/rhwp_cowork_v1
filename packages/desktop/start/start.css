@@ -1,11 +1,13 @@
 * { box-sizing: border-box; }
-body { margin: 0; font: 14px/1.5 'Malgun Gothic', system-ui, sans-serif; color: #111827; background: #f3f4f6; }
-header { display: flex; gap: 14px; align-items: center; padding: 18px 24px; background: #fff; border-bottom: 1px solid #e5e7eb; }
+html, body { height: 100%; }
+body { margin: 0; display: flex; flex-direction: column; overflow: hidden; font: 14px/1.5 'Malgun Gothic', system-ui, sans-serif; color: #111827; background: #f3f4f6; }
+header { flex: none; display: flex; gap: 14px; align-items: center; padding: 18px 24px; background: #fff; border-bottom: 1px solid #e5e7eb; }
 header h1 { margin: 0; font-size: 20px; }
 header p { margin: 2px 0 0; color: #6b7280; }
-main { padding: 16px 24px; display: grid; gap: 12px; }
+main { flex: 1; min-height: 0; padding: 16px 24px 8px; display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; }
+.left { display: grid; gap: 12px; align-content: start; }
 .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 14px 16px; }
-.card h2 { margin: 0 0 4px; font-size: 15px; }
+h2 { margin: 0 0 4px; font-size: 15px; }
 .card p { margin: 4px 0 8px; color: #374151; }
 .hint, .muted { color: #6b7280; font-size: 12px; }
 .error { color: #b91c1c; font-size: 12px; }
@@ -15,10 +17,17 @@ button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 form { display: flex; gap: 8px; }
 input { flex: 1; font: 13px monospace; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 5px; }
-ul { list-style: none; margin: 0; padding: 0; }
-li { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
-li button { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
-footer { padding: 0 24px 12px; color: #9ca3af; font-size: 11px; }
+/* right panel: the lists scroll inside it, the window itself never scrolls */
+.side { min-height: 0; overflow-y: auto; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 14px 12px; }
+#recover-card { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid #f3f4f6; }
+.side h2 { padding: 0 4px; }
+.side .hint { margin: 2px 4px 6px; }
+.list { list-style: none; margin: 0; padding: 0; }
+.list button { display: block; width: 100%; padding: 6px 8px; border: 0; border-radius: 5px; text-align: left; background: transparent; }
+.list button:hover { background: #eff6ff; }
+.list .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list .sub { display: block; color: #6b7280; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+footer { flex: none; padding: 0 24px 10px; color: #9ca3af; font-size: 11px; }
 .busy { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(243, 244, 246, 0.85); }
 .busy[hidden] { display: none; }
 .busy-box { display: flex; gap: 14px; align-items: center; max-width: 520px; padding: 18px 22px; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08); }

@@ -69,7 +69,6 @@ export const DEFAULT_HUB_OPTIONS: HubOptions = {
 export type HubEvent =
   | { t: 'users' }
   | { t: 'saved'; path: string; seq: number }
-  | { t: 'finalSaved'; path: string; seq: number }
   | { t: 'checkpoint'; info: CheckpointInfo; path?: string }
   | { t: 'error'; text: string };
 
@@ -117,6 +116,8 @@ export class CoworkHub {
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private digests = new Map<number, Map<string, string>>();
   private lastSaved: { path: string; seq: number; ts: number } | null = null;
+  /** Sequence the document was last saved at (or opened at, for a new session); -1: not saved yet. */
+  private savedSeq: number;
   private ended = false;
   private listeners: Array<(e: HubEvent) => void> = [];
   /** Instance-local handle (`author:kind:id`) -> sequence of the batch that produced it. */
@@ -139,6 +140,8 @@ export class CoworkHub {
     this.baseBytes = session.baseBytes;
     this.checkpoints = session.checkpoints;
     for (const e of session.log) this.trackHandles(e);
+    // a new session holds the opened document; a resumed one has edits that were never saved
+    this.savedSeq = session.baseSeq === 0 && session.log.length === 0 ? 0 : -1;
     this.idleTimer = setInterval(() => this.expireIdleLocks(), Math.min(5_000, this.opts.idleLockMs));
     this.idleTimer.unref?.();
   }
@@ -184,6 +187,11 @@ export class CoworkHub {
 
   checkpointList(): CheckpointInfo[] {
     return this.checkpoints.map((c) => ({ ...c }));
+  }
+
+  /** Edits that are not in a saved Hangul file yet. */
+  get dirty(): boolean {
+    return this.savedSeq !== this.seqr.seq;
   }
 
   savedInfo(): { path: string; seq: number; ts: number } | null {
@@ -381,13 +389,6 @@ export class CoworkHub {
         this.save().then(
           (r) => this.notice(userId, 'info', `저장했습니다: ${r.path}`),
           (e: Error) => this.notice(userId, 'error', `저장하지 못했습니다: ${e.message}`),
-        );
-        return;
-      case 'saveFinal':
-        if (!this.isAdmin(userId)) return this.notice(userId, 'warn', '관리자만 저장할 수 있습니다.');
-        this.saveFinal().then(
-          (r) => this.notice(userId, 'info', `한글 파일로 저장했습니다: ${r.path}`),
-          (e: Error) => this.notice(userId, 'error', `한글 파일로 저장하지 못했습니다: ${e.message}`),
         );
         return;
       case 'snapshotError':
@@ -674,20 +675,12 @@ export class CoworkHub {
     for (const w of job.waiters) w.resolve({ bytes: copy, seq: seq as number });
   }
 
-  /** A snapshot becomes the new base; the working copy is written (with a rotating backup). */
+  /** A snapshot becomes the new base in the session directory (autosave for recovery; no file next to the document). */
   private adoptBase(bytes: Uint8Array, seq: number): void {
     if (seq < this.seqr.baseSeq) return;
     this.seqr.compact(seq, this.opts.retainEntries);
     this.baseBytes = bytes;
     this.store.writeBase(seq, bytes, this.seqr.baseAttribution.toJSON(), this.seqr.since(seq));
-    try {
-      const ts = this.now();
-      const path = this.store.saveWorkingCopy(bytes, ts, seq);
-      this.lastSaved = { path, seq, ts };
-      this.emit({ t: 'saved', path, seq });
-    } catch (err) {
-      this.emit({ t: 'error', text: `저장 실패: ${(err as Error).message}` });
-    }
   }
 
   private scheduleCompaction(): void {
@@ -707,28 +700,23 @@ export class CoworkHub {
     this.requestSnapshot().catch((e: Error) => this.emit({ t: 'error', text: `자동 저장 실패: ${e.message}` }));
   }
 
-  /** Export the current document and write the working copy. */
+  /** "저장": export the current document and write it as a Hangul file next to the original (DocStore.saveWork). */
   async save(): Promise<{ path: string; seq: number }> {
-    if (this.seqr.seq === this.seqr.baseSeq && this.lastSaved?.seq === this.seqr.seq) return this.lastSaved;
+    if (this.lastSaved && !this.dirty) return { path: this.lastSaved.path, seq: this.lastSaved.seq };
     const target = this.seqr.seq;
-    let r = await this.requestSnapshot();
-    // A compaction snapshot that was already in flight may be older: ask again.
-    if (r.seq < target) r = await this.requestSnapshot();
-    if (!this.lastSaved) throw new Error('저장 파일을 쓰지 못했습니다.');
-    return { path: this.lastSaved.path, seq: r.seq };
-  }
-
-  /**
-   * "한글 파일로 저장": save (the working copy stays JSON), then write the same snapshot as the
-   * final .hwp/.hwpx file. That file may be encrypted by a DRM agent; this program never reads it again.
-   */
-  async saveFinal(): Promise<{ path: string; seq: number }> {
-    const r = await this.save();
-    // after save() the base is the snapshot it wrote (adoptBase), unless a newer one replaced it meanwhile
-    if (this.seqr.baseSeq < r.seq) throw new Error('저장한 문서를 찾을 수 없습니다.');
-    const seq = this.seqr.baseSeq;
-    const path = this.store.saveFinal(this.baseBytes, this.now());
-    this.emit({ t: 'finalSaved', path, seq });
+    let bytes = this.baseBytes;
+    let seq = this.seqr.baseSeq;
+    if (seq !== target) {
+      let r = await this.requestSnapshot();
+      // A compaction snapshot that was already in flight may be older: ask again.
+      if (r.seq < target) r = await this.requestSnapshot();
+      ({ bytes, seq } = r);
+    }
+    const ts = this.now();
+    const path = this.store.saveWork(bytes);
+    this.lastSaved = { path, seq, ts };
+    this.savedSeq = seq;
+    this.emit({ t: 'saved', path, seq });
     return { path, seq };
   }
 
@@ -767,7 +755,7 @@ export class CoworkHub {
       const ts = this.now();
       let path: string | undefined;
       try {
-        path = this.store.saveConfirmed(r.bytes, n, ts, r.seq, { n, byName, ...(f.memo ? { memo: f.memo } : {}) });
+        path = this.store.saveConfirmed(r.bytes, n, ts);
       } catch (err) {
         this.notice(by, 'error', `확인본 파일을 쓰지 못했습니다: ${(err as Error).message}`);
       }
@@ -866,29 +854,28 @@ export class CoworkHub {
     this.emit({ t: 'users' });
   }
 
-  /** Save (when possible) and close every connection. `final`: also write the .hwp/.hwpx file. */
-  async end(opts: { final?: boolean } = {}): Promise<{ path?: string; finalPath?: string; error?: string }> {
-    let out: { path?: string; finalPath?: string; error?: string } = {};
-    if (this.seqr.seq !== this.seqr.baseSeq || !this.lastSaved) {
+  /**
+   * Close every connection. `save` (default): first save the edits that are not in a Hangul file yet.
+   * `save: false`: discard them; the session record is deleted (nothing to recover).
+   */
+  async end(opts: { save?: boolean } = {}): Promise<{ path?: string; error?: string }> {
+    if (this.ended) return {}; // e.g. ended from the share panel, then the host window is closed
+    const save = opts.save !== false;
+    let out: { path?: string; error?: string } = {};
+    if (save && this.dirty) {
       try {
         out = { path: (await this.save()).path };
       } catch (err) {
         out = { error: (err as Error).message };
       }
-    } else {
+    } else if (save && this.lastSaved) {
       out = { path: this.lastSaved.path };
-    }
-    if (opts.final && !out.error) {
-      try {
-        out.finalPath = (await this.saveFinal()).path;
-      } catch (err) {
-        out.error = `한글 파일로 저장하지 못했습니다: ${(err as Error).message}`;
-      }
     }
     this.ended = true;
     if (!out.error) this.store.markEnded(this.now());
     for (const id of [...this.conns.keys()]) this.disconnect(id, 'session-ended');
     this.dispose();
+    if (!save) this.store.remove();
     return out;
   }
 
