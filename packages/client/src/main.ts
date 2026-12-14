@@ -11,6 +11,7 @@ import { HighlightOverlay, LockOverlay } from './overlays.ts';
 import { RemoteApplier } from './remote-apply.ts';
 import {
   digestSource,
+  dispatchCommand,
   exportDocumentBytes,
   installStudioHooks,
   detectInstalledFonts,
@@ -99,6 +100,12 @@ installStudioHooks({
       } else {
         toast("문서는 호스트 PC에 저장됩니다. 내 PC에 사본이 필요하면 '다른 이름으로 저장'을 쓰세요.");
       }
+      return false;
+    }
+    if (id === 'file:save-as') {
+      // rhwp keeps the editor's format (HWP for .hwp originals, the blank template and Hangul imports);
+      // saved files are HWPX here. "HWP 형식으로 저장..." in the file menu still writes .hwp.
+      dispatchCommand('file:save-as-hwpx');
       return false;
     }
     return gates.beforeCommand(id, rerun);

@@ -381,6 +381,30 @@ async function main(): Promise<void> {
     assert.ok(after.length > 0 && after.every((e) => e.runs.every((r) => r.author === sKim.you)), 'only edits after the checkpoint are highlighted');
     console.log('✔ checkpoint saved a confirmed copy and reset the highlights');
 
+    // "다른 이름으로 저장" (Ctrl+Shift+S) offers HWPX even though the editor holds an HWP document
+    await kim.page.evaluate(() => {
+      const w = window as Any;
+      w.__pickerTypes = null;
+      w.showSaveFilePicker = async (o: Any) => {
+        w.__pickerTypes = o.types;
+        throw new DOMException('cancelled by the test', 'AbortError');
+      };
+    });
+    await focusDoc(kim);
+    await kim.page.keyboard.down('Control');
+    await kim.page.keyboard.down('Shift');
+    await kim.page.keyboard.press('KeyS');
+    await kim.page.keyboard.up('Shift');
+    await kim.page.keyboard.up('Control');
+    await waitFor('save-as dialog', async () => kim.page.evaluate(() => Boolean(document.querySelector('.modal-overlay input[type="text"]'))));
+    await kim.page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('.modal-overlay .dialog-footer .dialog-btn-primary')!.click();
+    });
+    const pickerTypes = await waitFor('save picker', async () => kim.page.evaluate(() => (window as Any).__pickerTypes));
+    const exts = JSON.stringify(pickerTypes);
+    assert.ok(exts.includes('.hwpx') && !exts.includes('".hwp"'), `save-as asks for .hwpx only: ${exts}`);
+    console.log('✔ save-as offers .hwpx');
+
     // save through the admin API: an HWPX file next to the document (the original is HWP and left alone),
     // or the file chosen for a blank start
     const originalBytes = values.blank ? null : readFileSync(docPath);
