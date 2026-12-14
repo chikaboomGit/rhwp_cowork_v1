@@ -65,6 +65,23 @@ $actual = (& git -C $dest rev-parse HEAD).Trim()
 if ($actual -ne $commit) {
     throw "vendor/rhwp is at $actual, expected $commit"
 }
+# Minimal rhwp-cowork patches (patches\*.patch, see CLAUDE.md), applied once.
+$patchDir = Join-Path $root 'patches'
+if (Test-Path -LiteralPath $patchDir) {
+    foreach ($patch in (Get-ChildItem -LiteralPath $patchDir -Filter '*.patch' | Sort-Object Name)) {
+        # Windows PowerShell 5.1 turns native stderr into a terminating error under 'Stop'.
+        $ErrorActionPreference = 'Continue'
+        & git -C $dest apply --reverse --check $patch.FullName 2>$null
+        $applied = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = 'Stop'
+        if ($applied) {
+            Write-Host "patch already applied: $($patch.Name)"
+        } else {
+            Invoke-Git @('-C', $dest, 'apply', $patch.FullName)
+            Write-Host "patch applied: $($patch.Name)"
+        }
+    }
+}
 $mode = 'build'
 if ($Studio) { $mode = 'studio' }
 Write-Host "vendor/rhwp at $tag ($commit), mode $mode"

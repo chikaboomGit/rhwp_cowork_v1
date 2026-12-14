@@ -1,0 +1,35 @@
+diff --git a/src/model/paragraph.rs b/src/model/paragraph.rs
+index d12d66ac..d1a75e18 100644
+--- a/src/model/paragraph.rs
++++ b/src/model/paragraph.rs
+@@ -884,6 +884,11 @@ impl Paragraph {
+         if text.contains('\n') {
+             mask |= 1u32 << 0x000A;
+         }
++        // rhwp-cowork patch: keep the code-31 signal through split / merge / control removal
++        // (the serializer still writes literal U+2007 literally, per character).
++        if text.contains('\u{2007}') {
++            mask |= 1u32 << 0x001F;
++        }
+         mask
+     }
+ 
+@@ -2106,12 +2111,12 @@ impl Paragraph {
+                 *position += new_chars.len();
+             }
+         }
+-        self.literal_figure_spaces.extend(
+-            new_chars
+-                .iter()
+-                .enumerate()
+-                .filter_map(|(i, ch)| (*ch == '\u{2007}').then_some(char_offset + i)),
+-        );
++        // rhwp-cowork patch (patches/0001-typed-figure-space-is-fixed-width-blank.patch): inserted U+2007 is
++        // Hangul's fixed-width blank (HWP code 31, 0.25em), the character the editor's Alt+Space types,
++        // not a literal Unicode figure space. Bit 31 makes the HWP serializer write it as code 31.
++        if new_chars.contains(&'\u{2007}') {
++            self.control_mask |= 1u32 << 0x001F;
++        }
+         self.literal_figure_spaces.sort_unstable();
+         let mut nb_spaces = self.materialized_nb_space_controls();
+         for index in &mut nb_spaces {

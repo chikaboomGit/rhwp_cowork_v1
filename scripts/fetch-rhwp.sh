@@ -47,5 +47,15 @@ if [ "$actual" != "$commit" ]; then
   echo "error: vendor/rhwp is at $actual, expected $commit" >&2
   exit 1
 fi
+# Minimal rhwp-cowork patches (patches/*.patch, see CLAUDE.md), applied once.
+for patch in "$root"/patches/*.patch; do
+  [ -e "$patch" ] || continue
+  if git apply --reverse --check "$patch" 2>/dev/null; then
+    echo "patch already applied: $(basename "$patch")"
+  else
+    git apply "$patch"
+    echo "patch applied: $(basename "$patch")"
+  fi
+done
 echo "vendor/rhwp at $tag ($commit), mode $mode"
 du -sh "$dest" 2>/dev/null || true

@@ -6,6 +6,10 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
 ## Rules
 - NEVER modify upstream rhwp under `vendor/rhwp/`. It is a pinned, git-ignored checkout (`vendor/rhwp.lock`, `scripts/fetch-rhwp.sh`).
   If runtime wrapping cannot reach something, add a minimal patch under `patches/` applied at build time, document it, and ask the user first.
+  `scripts/fetch-rhwp.sh` / `.ps1` apply `patches/*.patch` (skipped when already applied). Current patches:
+  `0001-typed-figure-space-is-fixed-width-blank.patch` (typed U+2007 = Hangul fixed-width blank, HWP code 31, 0.25em;
+  upstream marks it literal; contradicts upstream test `issue_7881 ... literal_space_origin_survives_scalar_edits_split_and_merge`).
+  After an rhwp upgrade, re-check each patch still applies and is still needed.
 - All access to rhwp-studio internals goes through `packages/client/src/rhwp-adapter.ts` (single place to re-check on rhwp upgrades).
 - `packages/protocol` is pure TypeScript shared by server and client: no DOM, no Node APIs, no rhwp imports.
   Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
