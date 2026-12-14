@@ -29,6 +29,7 @@ import {
 } from 'electron';
 import { DocStore, startHost, type HostSession } from '../../server/src/index.ts';
 import { joinUrlOf, PROTOCOL } from './links.ts';
+import { fontFile, fontNames, listFonts } from './fonts.ts';
 // rhwp's own blank document (what rhwp-studio's "new document" uses), bundled into main.cjs:
 // no .hwp file is unpacked to disk, where a DRM agent could encrypt it.
 import BLANK_TEMPLATE from '../../../vendor/rhwp/saved/blank2010.hwp';
@@ -488,6 +489,11 @@ function registerIpc(): void {
     const win = fromEditor(e);
     if (win && typeof title === 'string') win.setTitle(title.slice(0, 200));
   });
+  // installed fonts for the editor (fonts.ts): the list, and the faces of that list by number
+  const fontId = (id: unknown) => (typeof id === 'number' && Number.isInteger(id) && id >= 0 ? id : -1);
+  ipcMain.handle('fonts:list', (e) => (fromEditor(e) && !fromStartPage(e) ? listFonts() : []));
+  ipcMain.handle('fonts:names', (e, id: unknown) => (fromEditor(e) && !fromStartPage(e) ? fontNames(fontId(id)) : null));
+  ipcMain.handle('fonts:file', (e, id: unknown) => (fromEditor(e) && !fromStartPage(e) ? fontFile(fontId(id)) : null));
 }
 
 // ------------------------------------------------------------------ boot
@@ -512,10 +518,8 @@ if (launch.t === 'firewall') {
     Menu.setApplicationMenu(null); // no accelerators: Ctrl+N/T/W, F5, F7 ... reach the editor
     // rhwp-cowork:// links (per user, no administrator rights needed)
     if (app.isPackaged) app.setAsDefaultProtocolClient(PROTOCOL, process.env.PORTABLE_EXECUTABLE_FILE ?? process.execPath, []);
-    // 'local-fonts': the editor reads the fonts installed on this PC (HY울릉도M, 휴먼명조 …) and draws them
-    // instead of a regular gothic substitute. Font names stay on this PC.
-    electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, cb) =>
-      cb(permission === 'clipboard-sanitized-write' || permission === 'local-fonts'));
+    // Installed fonts reach the editor through the preload (fonts.ts), not Chromium's 'local-fonts' permission.
+    electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'));
     registerIpc();
     if (launch.t === 'host') void startHosting({ doc: launch.doc });
     else if (launch.t === 'blank') void startBlank().then((ok) => ok || showStart());

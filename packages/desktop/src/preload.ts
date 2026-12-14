@@ -14,6 +14,16 @@ contextBridge.exposeInMainWorld('rhwpCoworkShell', {
     if (typeof cb === 'function') ipcRenderer.on('shell:key', (_e, key: unknown) => cb(String(key)));
   },
   ...(isStartPage
+    ? {}
+    : {
+        /** Installed fonts, listed by the app (the page cannot use queryLocalFonts over http://<LAN address>). */
+        fonts: {
+          list: () => ipcRenderer.invoke('fonts:list'),
+          names: (id: number) => ipcRenderer.invoke('fonts:names', Number(id)),
+          file: (id: number) => ipcRenderer.invoke('fonts:file', Number(id)),
+        },
+      }),
+  ...(isStartPage
     ? {
         start: {
           state: () => ipcRenderer.invoke('start:state'),

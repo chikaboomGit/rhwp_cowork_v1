@@ -14,6 +14,7 @@ import {
   exportDocumentBytes,
   installStudioHooks,
   detectInstalledFonts,
+  type ShellFonts,
   loadDocumentBytes,
   onCaretMove,
   onRelayout,
@@ -27,7 +28,7 @@ import { SharePanel } from './share-panel.ts';
 declare global {
   interface Window {
     /** Exposed by the desktop app's preload script. */
-    rhwpCoworkShell?: { version: string; setTitle?(title: string): void; onShellKey?(cb: (key: string) => void): void };
+    rhwpCoworkShell?: { version: string; setTitle?(title: string): void; onShellKey?(cb: (key: string) => void): void; fonts?: ShellFonts };
   }
 }
 
@@ -161,7 +162,7 @@ async function boot(): Promise<void> {
     desktop: Boolean(window.rhwpCoworkShell),
     onShellKey: window.rhwpCoworkShell?.onShellKey?.bind(window.rhwpCoworkShell),
   });
-  if (window.rhwpCoworkShell) await detectInstalledFonts();
+  if (window.rhwpCoworkShell) await detectInstalledFonts(window.rhwpCoworkShell.fonts);
   await import('@/main'); // rhwp-studio boots here (unmodified)
   await studioReady;
 

@@ -176,8 +176,15 @@
 - 함초롬 글꼴을 쓰는 기관이라면 로컬 설치 글꼴을 `window.rhwpStudio.fonts.setProvider`로 공급할 수 있습니다(**확인 필요**).
 - 그 밖의 네트워크 사용: AI 플러그인은 `RHWP_WITHOUT_AI=1`로 제거합니다. 분석·업데이트 확인용 URL은 없습니다.
 - **설치 글꼴은 감지해야 쓰입니다**: studio의 표시 정책(`core/font-substitution.ts` `fontFamilyCandidatesForDisplay`, `substituteCssFontFamily`)은 포함되지 않은 원 face(HY울릉도M 등)를 `local-fonts` 감지 스냅샷(`core/local-fonts.ts`)에 있을 때만 체인에 남깁니다. 감지하지 않으면 엔진의 일반 고딕 사다리로 그려 HY울릉도M이 굵게 보이지 않습니다(엔진의 굵은 대체는 `is_heavy_display_face` 목록의 HY헤드라인M·HY견고딕 등만 해당).
-  - **결정**: 전용 프로그램은 `local-fonts` 권한을 허용하고(`setPermissionRequestHandler`), 어댑터 `detectInstalledFonts()`가 studio 부팅 전에 `detectLocalFonts({force:true})`를 한 번 실행합니다(결과는 studio가 저장하므로 다음 실행부터는 건너뜀, 최대 15초). 브라우저 참여자는 studio의 감지 대화상자나 도구 → 환경 설정 → [로컬 글꼴 감지하기]를 씁니다.
-  - 헤드리스 Chrome에서 `localFonts` 권한을 준 상태로 설치 글꼴(Z003)이 본문에 그려지는 것을 화면 캡처로 확인했습니다. 감지하지 않으면 대체 고딕으로 그려집니다.
+  - **Chromium 제약**: `queryLocalFonts`는 보안 컨텍스트에서만 존재합니다. 참여자는 `http://<호스트 LAN 주소>`로 편집기를 열므로 브라우저든 전용 프로그램이든 API가 없습니다(실제 Electron 45로 확인: `isSecureContext=false`, `queryLocalFonts` 미정의). 호스트(`127.0.0.1`)에는 있지만, 창이 보이지 않으면 `kNotVisible`로 거부됩니다(`content/browser/font_access/font_access_manager.cc`). 전용 프로그램은 창을 숨긴 채 불러온 뒤 띄웁니다. `--unsafely-treat-insecure-origin-as-secure`는 실행 중에 추가하면 적용되지 않습니다.
+    - studio의 대체 경로(`font-presence-probe`)는 `FontFace(local(이름))`로 **문서 후보 글꼴만** 확인합니다. 브라우저 참여자는 이 범위로 제한됩니다.
+  - **결정(0.3.2)**: 전용 프로그램 본체가 글꼴 파일을 직접 읽습니다(`packages/desktop/src/fonts.ts`).
+    - 대상: Windows 글꼴 폴더, 사용자 글꼴 폴더, 레지스트리 `...\CurrentVersion\Fonts`에 등록된 경로. `.ttf`/`.otf`/`.ttc`의 name 표를 읽습니다.
+    - preload가 `rhwpCoworkShell.fonts`(목록, 번호별 이름 표 글꼴, 번호별 전체 파일)를 노출하고, 어댑터 `installShellFontAccess()`가 이것으로 `window.queryLocalFonts`를 만듭니다.
+    - 열거 호출의 `blob()`은 head·name·OS/2 표만 담은 작은 글꼴을 돌려줍니다. studio는 열거할 때 모든 face의 이름 표(한글 이름 포함)를 읽습니다. `postscriptNames` 지정 호출은 그리기·측정용으로 전체 파일을 돌려줍니다.
+    - `detectInstalledFonts()`는 studio 부팅 전에 `detectLocalFonts({force:true})`를 실행합니다. 15초를 넘기면 편집기를 먼저 띄우고, 끝난 뒤 `local-fonts-changed`를 보내 다시 그립니다. 결과는 studio가 출처(origin)별로 저장하므로 다음 실행부터는 건너뜁니다.
+  - **검증**: 실제 Electron 45.7.0(Linux, `--ozone-platform=headless`)을 참여자(`http://192.168.x.x`)와 호스트(`127.0.0.1`)로 띄웠습니다. 두 경우 모두 설치 글꼴이 감지되었고(2711개) 본문에 그 글꼴로 그려졌습니다. 이름이 한글인 시험 글꼴(`시험울릉도M`/`SihumWulM`)도 같았습니다. 이전 방식은 참여자에서 감지 자체가 되지 않았습니다. 단위 테스트 `tests/unit/fonts.test.ts`.
+  - 화면 없는 Electron에서는 창 크기가 0이라 첫 쪽을 그리지 못합니다. 자동화할 때는 CDP로 뷰포트를 지정합니다.
 
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 

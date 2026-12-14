@@ -62,25 +62,66 @@ let opDepth = 0;
 /** > 0 while loadDocumentBytes() replaces the document on purpose. */
 let ownLoad = 0;
 
+/** Installed fonts listed by the desktop app (packages/desktop/src/fonts.ts, exposed by its preload). */
+export interface ShellFonts {
+  list(): Promise<Array<{ id: number; family: string; fullName: string; postscriptName: string; style: string }>>;
+  names(id: number): Promise<Uint8Array | null>;
+  file(id: number): Promise<Uint8Array | null>;
+}
+
 /**
- * Desktop shell only (it grants the 'local-fonts' permission): read the fonts installed on this PC once, before
- * the studio boots. Without it the studio never draws an installed face that it does not bundle
- * (HY울릉도M, HY견명조, 휴먼명조 …) and substitutes a regular gothic/myeongjo, so e.g. HY울릉도M is not bold.
- * The result is stored by the studio (same as its own "로컬 글꼴 확인"), so later starts skip the scan.
+ * Desktop app: a queryLocalFonts() built on the app's font list. Chromium offers the real one only in
+ * secure contexts (participants load the editor from http://<host LAN address>) and only while the
+ * window is visible, so the studio could not see installed faces it does not bundle (HY울릉도M, 휴먼명조 …).
+ * Enumeration hands out small fonts with just the name tables (the studio reads every face's names);
+ * a query by PostScript name hands out the whole file, as the studio uses it to draw and measure.
  */
-export async function detectInstalledFonts(timeoutMs = 15_000): Promise<void> {
-  try {
-    if (!isLocalFontAccessSupported()) return;
+function installShellFontAccess(api: ShellFonts): void {
+  const query = async (opts?: { postscriptNames?: string[] }) => {
+    const list = await api.list();
+    const want = opts?.postscriptNames?.length ? new Set(opts.postscriptNames) : null;
+    return list
+      .filter((f) => !want || want.has(f.postscriptName))
+      .map((f) => ({
+        family: f.family,
+        fullName: f.fullName,
+        postscriptName: f.postscriptName,
+        style: f.style,
+        blob: async () => {
+          const bytes = want ? await api.file(f.id) : await api.names(f.id);
+          return new Blob(bytes ? [bytes as BlobPart] : []);
+        },
+      }));
+  };
+  Object.defineProperty(window, 'queryLocalFonts', { value: query, configurable: true, writable: true });
+}
+
+/**
+ * Desktop app only: read the installed fonts once, before the studio boots (the studio stores the result,
+ * as with its own "로컬 글꼴 감지", so later starts skip the scan). Without it the studio draws faces it
+ * does not bundle with a regular gothic/myeongjo substitute, e.g. HY울릉도M is not bold. If the scan
+ * outlasts `timeoutMs` the editor starts anyway and redraws the document when the scan is done.
+ */
+export async function detectInstalledFonts(fonts: ShellFonts | undefined, timeoutMs = 15_000): Promise<void> {
+  if (fonts) installShellFontAccess(fonts);
+  const run = (async () => {
+    if (!isLocalFontAccessSupported()) return false;
     if (!getLocalFontState().loaded) await loadStoredLocalFonts();
-    if (getLocalFontState().source === 'local-font-access') return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      detectLocalFonts({ force: true }),
-      new Promise((resolve) => (timer = setTimeout(resolve, timeoutMs))),
-    ]).finally(() => clearTimeout(timer));
+    if (getLocalFontState().source === 'local-font-access') return false;
+    await detectLocalFonts({ force: true });
     console.info('[cowork] local fonts:', getLocalFontState().count);
-  } catch (err) {
+    return true;
+  })().catch((err) => {
     console.warn('[cowork] local fonts not available', err);
+    return false;
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = await Promise.race([run.then(() => false), new Promise<boolean>((r) => (timer = setTimeout(() => r(true), timeoutMs)))]);
+  clearTimeout(timer);
+  if (late) {
+    void run.then(async (detected) => {
+      if (detected) (await studioReady).bus.emit('local-fonts-changed', { source: 'cowork' });
+    });
   }
 }
 
