@@ -9,9 +9,11 @@
 //   <sessionDir>/blobs/<id>        binary call arguments (images ...)
 //
 // Output files (never the original document), written only when the host asks for them. They are
-// Hangul files: a DRM agent may encrypt them; this program reads them again through the Hangul import.
-//   <outputDir>/<stem>_공동편집.<hwp|hwpx>                 saved document ("저장"), rewritten on every save
-//   <outputDir>/확인본/<stem>_확인v<n>_<stamp>.<hwp|hwpx>   confirmed versions
+// Hangul files, always HWPX (SAVE_FORMAT) whatever the original's format: a DRM agent may encrypt them;
+// this program reads them again through the Hangul import.
+//   <outputDir>/<stem>_공동편집.hwpx                 saved document ("저장"), rewritten on every save
+//                                                   (a blank start: the file chosen at the start, `workFile`)
+//   <outputDir>/확인본/<stem>_확인v<n>_<stamp>.hwpx   confirmed versions
 // Autosaves only go to the session directory (recovery).
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,6 +25,8 @@ export interface SessionMeta {
   doc: DocInfo;
   sourcePath?: string;
   outputDir: string;
+  /** Saved document's file name when it is not `<stem>_공동편집.hwpx` (a blank start: the chosen file). */
+  workFile?: string;
   createdAt: number;
   /** Set when the host ended the session normally (nothing to recover). */
   endedAt?: number;
@@ -45,6 +49,9 @@ function atomicWrite(path: string, data: string | Uint8Array): void {
 }
 
 const WORK_SUFFIX = '_공동편집';
+
+/** Format of the files written next to the document (the session base keeps the original's format). */
+export const SAVE_FORMAT: DocInfo['format'] = 'hwpx';
 
 export function stamp(ts: number, withSeconds = true): string {
   const d = new Date(ts);
@@ -170,23 +177,24 @@ export class DocStore {
   }
 
   /**
-   * "저장": the document as `<stem>_공동편집.<hwp|hwpx>` next to the original (which is never written).
-   * A document opened from such a file (taken back through the Hangul import) is saved to that file again.
+   * "저장": the document (HWPX bytes) as `<stem>_공동편집.hwpx` next to the original (which is never written),
+   * or as the file chosen for a blank start. A document opened from such a file (taken back through the
+   * Hangul import) is saved to that file again.
    */
   saveWork(bytes: Uint8Array): string {
     const stem = safeStem(this.meta.doc.name);
     mkdirSync(this.meta.outputDir, { recursive: true });
-    const work = join(this.meta.outputDir, `${stem.endsWith(WORK_SUFFIX) ? stem : stem + WORK_SUFFIX}.${this.meta.doc.format}`);
+    const work = join(this.meta.outputDir, this.meta.workFile ?? `${stem.endsWith(WORK_SUFFIX) ? stem : stem + WORK_SUFFIX}.${SAVE_FORMAT}`);
     atomicWrite(work, bytes);
     return work;
   }
 
-  /** Write a confirmed version (a Hangul file under 확인본). Returns its path. */
+  /** Write a confirmed version (HWPX bytes, under 확인본). Returns its path. */
   saveConfirmed(bytes: Uint8Array, n: number, ts: number): string {
     const stem = safeStem(this.meta.doc.name);
     const dir = join(this.meta.outputDir, '확인본');
     mkdirSync(dir, { recursive: true });
-    const path = join(dir, `${stem}_확인v${n}_${stamp(ts, false)}.${this.meta.doc.format}`);
+    const path = join(dir, `${stem}_확인v${n}_${stamp(ts, false)}.${SAVE_FORMAT}`);
     atomicWrite(path, bytes);
     return path;
   }

@@ -26,7 +26,7 @@ import {
   type UserInfo,
 } from '../../protocol/src/index.ts';
 import { Auth, newSecret, type Participant } from './auth.ts';
-import type { DocStore, LoadedSession } from './store.ts';
+import { SAVE_FORMAT, type DocStore, type LoadedSession } from './store.ts';
 
 export interface HubConn {
   sendText(text: string): void;
@@ -75,6 +75,8 @@ export type HubEvent =
 type SnapshotPurpose = 'compact' | 'save' | 'checkpoint' | 'end';
 
 interface SnapshotJob {
+  /** The session base's format (compaction), or SAVE_FORMAT for files written next to the document. */
+  format: DocInfo['format'];
   reqId: string;
   provider: string;
   tried: Set<string>;
@@ -609,14 +611,25 @@ export class CoworkHub {
 
   // ------------------------------------------------------------- snapshots
 
-  /** Ask a connected editor to export the document at its (fully acknowledged) state. */
-  requestSnapshot(): Promise<{ bytes: Uint8Array; seq: number }> {
+  /**
+   * Ask a connected editor to export the document at its (fully acknowledged) state. Only a snapshot in
+   * the base's format becomes the new base.
+   */
+  requestSnapshot(format: DocInfo['format'] = this.doc.format): Promise<{ bytes: Uint8Array; seq: number }> {
     return new Promise((resolve, reject) => {
-      if (this.snap) {
-        this.snap.waiters.push({ resolve, reject });
+      const job = this.snap;
+      if (job && job.format === format) {
+        job.waiters.push({ resolve, reject });
+        return;
+      }
+      if (job) {
+        // one export at a time: ask in the other format once this one is done
+        const again = () => this.requestSnapshot(format).then(resolve, reject);
+        job.waiters.push({ resolve: again, reject: again });
         return;
       }
       this.snap = {
+        format,
         reqId: newSecret(9),
         provider: '',
         tried: new Set(),
@@ -651,7 +664,7 @@ export class CoworkHub {
     job.provider = next;
     job.reqId = newSecret(9);
     job.timer = setTimeout(() => this.nextProvider(), this.opts.snapshotTimeoutMs);
-    this.send(next, { t: 'snapshotRequest', reqId: job.reqId, format: this.doc.format });
+    this.send(next, { t: 'snapshotRequest', reqId: job.reqId, format: job.format });
   }
 
   private onSnapshot(userId: string, reqId: string, seq: number | undefined, bytes: Uint8Array): void {
@@ -662,7 +675,7 @@ export class CoworkHub {
       (seq as number) >= this.seqr.baseSeq &&
       (seq as number) <= this.seqr.seq &&
       bytes.length <= this.opts.maxDocBytes &&
-      looksLikeDoc(bytes, this.doc.format);
+      looksLikeDoc(bytes, job.format);
     if (!valid) {
       this.emit({ t: 'error', text: `invalid snapshot from ${userId} (seq ${seq}, ${bytes.length} bytes)` });
       this.nextProvider();
@@ -671,7 +684,7 @@ export class CoworkHub {
     clearTimeout(job.timer);
     this.snap = null;
     const copy = new Uint8Array(bytes); // detach from the socket buffer
-    this.adoptBase(copy, seq as number);
+    if (job.format === this.doc.format) this.adoptBase(copy, seq as number);
     for (const w of job.waiters) w.resolve({ bytes: copy, seq: seq as number });
   }
 
@@ -700,16 +713,16 @@ export class CoworkHub {
     this.requestSnapshot().catch((e: Error) => this.emit({ t: 'error', text: `자동 저장 실패: ${e.message}` }));
   }
 
-  /** "저장": export the current document and write it as a Hangul file next to the original (DocStore.saveWork). */
+  /** "저장": export the current document as HWPX and write it next to the original (DocStore.saveWork). */
   async save(): Promise<{ path: string; seq: number }> {
     if (this.lastSaved && !this.dirty) return { path: this.lastSaved.path, seq: this.lastSaved.seq };
     const target = this.seqr.seq;
     let bytes = this.baseBytes;
     let seq = this.seqr.baseSeq;
-    if (seq !== target) {
-      let r = await this.requestSnapshot();
+    if (seq !== target || this.doc.format !== SAVE_FORMAT) {
+      let r = await this.requestSnapshot(SAVE_FORMAT);
       // A compaction snapshot that was already in flight may be older: ask again.
-      if (r.seq < target) r = await this.requestSnapshot();
+      if (r.seq < target) r = await this.requestSnapshot(SAVE_FORMAT);
       ({ bytes, seq } = r);
     }
     const ts = this.now();
@@ -748,8 +761,8 @@ export class CoworkHub {
     const by = f.holder;
     const byName = this.auth.get(by)?.name ?? '';
     try {
-      let r = await this.requestSnapshot();
-      if (r.seq !== this.seqr.seq) r = await this.requestSnapshot();
+      let r = await this.requestSnapshot(SAVE_FORMAT);
+      if (r.seq !== this.seqr.seq) r = await this.requestSnapshot(SAVE_FORMAT);
       if (r.seq !== this.seqr.seq) throw new Error('문서가 확인 도중 바뀌었습니다.');
       const n = (this.checkpoints[this.checkpoints.length - 1]?.n ?? 0) + 1;
       const ts = this.now();

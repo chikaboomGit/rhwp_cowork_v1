@@ -211,8 +211,7 @@ export class SharePanel {
       sec.append(h('label', { cls: 'rc-row' }, '주소 ', sel));
     }
 
-    const ext = this.session.doc?.format ?? 'hwp';
-    const save = h('button', { type: 'button', textContent: '저장', title: `원본 옆의 _공동편집.${ext} 파일로 저장합니다 (원본은 바꾸지 않음)` });
+    const save = h('button', { type: 'button', textContent: '저장', title: '한글 파일(.hwpx)로 저장합니다 (원본 옆의 _공동편집.hwpx, 원본은 바꾸지 않음)' });
     save.addEventListener('click', () =>
       void this.act('save', {}, (r) => {
         if (r.ok) window.dispatchEvent(new CustomEvent('cowork-toast', { detail: `저장했습니다: ${String(r.path)}` }));
@@ -222,7 +221,7 @@ export class SharePanel {
     end.addEventListener('click', () => {
       if (!confirm('공동편집을 끝낼까요? 모든 참여자의 연결이 끊어집니다.')) return;
       let save = true;
-      if (s.dirty && !confirm(`저장하지 않은 편집이 있습니다. 한글 파일(_공동편집.${ext})로 저장할까요?\n[확인] 저장하고 종료  [취소] 저장하지 않고 종료`)) {
+      if (s.dirty && !confirm(`저장하지 않은 편집이 있습니다. 한글 파일(.hwpx)로 저장할까요?\n[확인] 저장하고 종료  [취소] 저장하지 않고 종료`)) {
         if (!confirm('저장하지 않고 끝냅니다. 저장하지 않은 편집은 모두 사라지고 복구할 수 없습니다. 계속할까요?')) return;
         save = false;
       }

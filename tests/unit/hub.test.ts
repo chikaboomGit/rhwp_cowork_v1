@@ -19,6 +19,7 @@ import { DocStore } from '../../packages/server/src/store.ts';
 import { capInsert, capSplit, FakeDoc } from './helpers/fake-doc.ts';
 
 const HWP = (n = 1) => new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, n, n, n]);
+const ZIP = (n = 1) => new Uint8Array([0x50, 0x4b, 0x03, 0x04, n, n, n]);
 const tick = () => new Promise((r) => setImmediate(r));
 
 class FakeConn implements HubConn {
@@ -48,11 +49,11 @@ interface Peer {
   c: FakeConn;
 }
 
-function setup(hubOpts: Partial<HubOptions> = {}) {
+function setup(hubOpts: Partial<HubOptions> = {}, format: 'hwp' | 'hwpx' = 'hwp') {
   const root = mkdtempSync(join(tmpdir(), 'cowork-hub-'));
   const out = join(root, 'out');
   const sessions = join(root, 'sessions');
-  DocStore.create(sessions, { id: 's1', doc: { name: '보고서.hwp', format: 'hwp' }, outputDir: out, createdAt: 1 }, HWP());
+  DocStore.create(sessions, { id: 's1', doc: { name: `보고서.${format}`, format }, outputDir: out, createdAt: 1 }, format === 'hwp' ? HWP() : ZIP());
   const session = DocStore.open(join(sessions, 's1'));
   const auth = new Auth({ tokenTtlMs: 60_000, maxParticipants: 10, joinAttemptsPerMinute: 10 });
   const opts = { freezeTimeoutMs: 300, snapshotTimeoutMs: 300, compactAfterMs: 1e9, ...hubOpts };
@@ -160,7 +161,7 @@ test('lock requests are mapped from the client sequence to the current state', (
   }
 });
 
-test('save asks the host for a snapshot, writes the Hangul file next to the original and compacts', async () => {
+test('save asks the host for an HWPX snapshot and writes <name>_공동편집.hwpx next to the original', async () => {
   const s = setup();
   try {
     const kim = s.join('김민수');
@@ -172,20 +173,33 @@ test('save asks the host for a snapshot, writes the Hangul file next to the orig
     const saving = s.hub.save();
     // the host fails, the next editor answers
     const req = s.host.c.last('snapshotRequest')!;
+    assert.equal(req.format, 'hwpx', 'saved files are HWPX whatever the original format');
     s.send(s.host, { t: 'snapshotError', reqId: req.reqId, error: 'export failed' });
-    s.answerSnapshot(kim, HWP(7));
-    const r = await saving;
+    s.answerSnapshot(kim, HWP(7)); // not HWPX: refused, nobody left to ask
+    await assert.rejects(saving, /편집기가 연결되어 있지 않습니다/);
+    assert.equal(existsSync(s.out), false);
+
+    const saving2 = s.hub.save();
+    s.answerSnapshot(s.host, ZIP(7));
+    const r = await saving2;
     assert.equal(r.seq, 2);
-    assert.equal(r.path, join(s.out, '보고서_공동편집.hwp'));
-    assert.deepEqual(new Uint8Array(readFileSync(r.path)), HWP(7));
-    assert.deepEqual(readdirSync(s.out), ['보고서_공동편집.hwp'], 'no JSON copies or backups');
+    assert.equal(r.path, join(s.out, '보고서_공동편집.hwpx'));
+    assert.deepEqual(new Uint8Array(readFileSync(r.path)), ZIP(7));
+    assert.deepEqual(readdirSync(s.out), ['보고서_공동편집.hwpx'], 'no JSON copies or backups');
     assert.equal(s.hub.dirty, false);
-    assert.equal(s.hub.baseSeq, 2);
-    assert.ok(existsSync(join(s.sessions, 's1', 'base.b64')) && !existsSync(join(s.sessions, 's1', 'base.bin')), 'no raw HWP in the session folder');
+    assert.equal(s.hub.baseSeq, 0, 'the HWPX snapshot does not replace the HWP base');
     // nothing new: saving again writes the same file without asking for a snapshot
     const requests = s.host.c.all('snapshotRequest').length + kim.c.all('snapshotRequest').length;
     assert.equal((await s.hub.save()).path, r.path);
     assert.equal(s.host.c.all('snapshotRequest').length + kim.c.all('snapshotRequest').length, requests);
+
+    // compaction keeps the base in the original format
+    const compacting = s.hub.requestSnapshot();
+    assert.equal(s.host.c.last('snapshotRequest')!.format, 'hwp');
+    s.answerSnapshot(s.host, HWP(7));
+    await compacting;
+    assert.equal(s.hub.baseSeq, 2);
+    assert.ok(existsSync(join(s.sessions, 's1', 'base.b64')) && !existsSync(join(s.sessions, 's1', 'base.bin')), 'no raw HWP in the session folder');
 
     const reopened = DocStore.open(join(s.sessions, 's1'));
     assert.equal(reopened.baseSeq, 2);
@@ -202,7 +216,7 @@ test('save asks the host for a snapshot, writes the Hangul file next to the orig
     s.op(kim, 2, [capInsert(doc, bodyAddr(0, 0), 0, 'z')]);
     const again = s.hub.save();
     s.answerSnapshot(s.host, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
-    s.answerSnapshot(kim, HWP(8));
+    s.answerSnapshot(kim, ZIP(8));
     assert.equal((await again).seq, 3);
   } finally {
     s.cleanup();
@@ -217,9 +231,9 @@ test('a handle produced before the base forces a new base before newcomers are w
     const capture: Step = { call: { m: 'captureDeleteRange', a: [0, 0, 0, 0, 1], outHandle: h }, addrs: [], bind: [], effects: [] };
     const restore: Step = { call: { m: 'restoreDeleteFragment', a: [h], inHandles: [0] }, addrs: [], bind: [], effects: [] };
     s.op(s.host, 0, [capture]);
-    const saving = s.hub.save();
+    const compacting = s.hub.requestSnapshot();
     s.answerSnapshot(s.host, HWP(2), 1);
-    await saving;
+    await compacting;
     assert.equal(s.hub.baseSeq, 1);
 
     // the restore refers to a handle that only instances which saw seq 1 being applied have
@@ -267,14 +281,15 @@ test('checkpoint freezes everyone, writes the confirmed copy and resets highligh
     s.send(kim, { t: 'frozen' });
     s.send(s.host, { t: 'frozen' });
     await tick();
-    s.answerSnapshot(s.host, HWP(3), 1);
+    assert.equal(s.host.c.last('snapshotRequest')!.format, 'hwpx');
+    s.answerSnapshot(s.host, ZIP(3), 1);
     await tick();
     await tick();
 
     const files = readdirSync(join(s.out, '확인본'));
     assert.equal(files.length, 1);
-    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.hwp$/);
-    assert.deepEqual(new Uint8Array(readFileSync(join(s.out, '확인본', files[0]!))), HWP(3));
+    assert.match(files[0]!, /^보고서_확인v1_\d{8}-\d{4}\.hwpx$/);
+    assert.deepEqual(new Uint8Array(readFileSync(join(s.out, '확인본', files[0]!))), ZIP(3));
     const reset = kim.c.last('op')!.entry;
     assert.equal(reset.seq, 2);
     assert.deepEqual(reset.batch.steps[0]!.effects, [{ t: 'reset' }]);
@@ -418,10 +433,12 @@ test('autosave goes to the session folder only; ending saves or discards the uns
     assert.equal(resumed.dirty, true);
     resumed.dispose();
 
-    // ending with save writes the Hangul file from the base (no new edits since the autosave)
-    const end = await s.hub.end();
-    assert.equal(end.path, join(s.out, '보고서_공동편집.hwp'));
-    assert.deepEqual(new Uint8Array(readFileSync(end.path!)), HWP(4));
+    // ending with save exports HWPX (the base is HWP) and writes the Hangul file
+    const ending = s.hub.end();
+    s.answerSnapshot(s.host, ZIP(4), 1);
+    const end = await ending;
+    assert.equal(end.path, join(s.out, '보고서_공동편집.hwpx'));
+    assert.deepEqual(new Uint8Array(readFileSync(end.path!)), ZIP(4));
     assert.ok(existsSync(join(s.sessions, 's1', 'ended.json')));
     assert.deepEqual(kim.c.last('bye'), { t: 'bye', reason: 'session-ended' });
   } finally {
@@ -474,11 +491,48 @@ test('a checkpoint asked for during a document lock runs when the lock ends', as
     s.send(kim, { t: 'frozen' });
     s.send(s.host, { t: 'frozen' });
     await tick();
-    s.answerSnapshot(s.host, HWP(3), 0);
+    s.answerSnapshot(s.host, ZIP(3), 0);
     await tick();
     await tick();
     assert.equal(kim.c.last('checkpoints')!.list[0]!.memo, '대기');
   } finally {
     s.cleanup();
+  }
+});
+
+test('one export at a time: a save during a compaction asks again for HWPX; an HWPX base is reused', async () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const doc = FakeDoc.create(['hello']);
+    s.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'ab')]);
+    const compacting = s.hub.requestSnapshot();
+    const saving = s.hub.save();
+    assert.equal(s.host.c.all('snapshotRequest').length, 1, 'the save waits for the compaction');
+    s.answerSnapshot(s.host, HWP(5), 1);
+    await compacting;
+    await tick();
+    assert.equal(s.host.c.last('snapshotRequest')!.format, 'hwpx');
+    s.answerSnapshot(s.host, ZIP(5), 1);
+    assert.deepEqual(new Uint8Array(readFileSync((await saving).path)), ZIP(5));
+    assert.equal(s.hub.baseSeq, 1);
+  } finally {
+    s.cleanup();
+  }
+
+  const x = setup({}, 'hwpx');
+  try {
+    const kim = x.join('김민수');
+    const doc = FakeDoc.create(['hello']);
+    x.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    x.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'ab')]);
+    // an HWPX original: the saved snapshot also becomes the base
+    const saving = x.hub.save();
+    x.answerSnapshot(x.host, ZIP(6), 1);
+    assert.equal((await saving).path, join(x.out, '보고서_공동편집.hwpx'));
+    assert.equal(x.hub.baseSeq, 1);
+  } finally {
+    x.cleanup();
   }
 });

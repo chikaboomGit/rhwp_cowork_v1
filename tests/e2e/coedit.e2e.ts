@@ -18,6 +18,8 @@ const { values } = parseArgs({
   options: {
     headful: { type: 'boolean', default: false },
     doc: { type: 'string', default: join(repo, 'vendor/rhwp/template/blank-malgun.hwp') },
+    // start from rhwp's blank document instead of a file ("빈 문서로 시작")
+    blank: { type: 'boolean', default: false },
   },
 });
 
@@ -157,10 +159,10 @@ async function converge(peers: Peer[]): Promise<string> {
 
 async function main(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
-  const docPath = join(root, '공동문서.hwp');
-  copyFileSync(values.doc!, docPath);
+  const docPath = join(root, values.blank ? '공동문서.hwpx' : '공동문서.hwp');
+  if (!values.blank) copyFileSync(values.doc!, docPath);
   const host = await startHost({
-    docPath,
+    ...(values.blank ? { blank: { template: new Uint8Array(readFileSync(join(repo, 'vendor/rhwp/saved/blank2010.hwp'))), savePath: docPath } } : { docPath }),
     sessionsRoot: join(root, 'sessions'),
     editorDir: join(repo, 'packages/client/dist'),
     joinDir: join(repo, 'packages/join-page'),
@@ -369,7 +371,7 @@ async function main(): Promise<void> {
     await h.page.evaluate(() => (window as Any).__rhwpCowork.session.checkpoint('e2e'));
     await waitFor('highlights reset', async () => (await Promise.all(peers.map(state))).every((s) => s.runs.length === 0));
     const confirmedDir = join(root, '확인본');
-    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.hwp')));
+    await waitFor('confirmed copy', async () => existsSync(confirmedDir) && readdirSync(confirmedDir).some((f) => f.endsWith('.hwpx')));
     await focusDoc(kim);
     await kim.page.keyboard.press('ArrowDown'); // paragraph 0 belongs to lee now
     await sleep(300);
@@ -379,12 +381,13 @@ async function main(): Promise<void> {
     assert.ok(after.length > 0 && after.every((e) => e.runs.every((r) => r.author === sKim.you)), 'only edits after the checkpoint are highlighted');
     console.log('✔ checkpoint saved a confirmed copy and reset the highlights');
 
-    // save through the admin API: a Hangul file next to the document; the original is left alone
-    const originalBytes = readFileSync(docPath);
+    // save through the admin API: an HWPX file next to the document (the original is HWP and left alone),
+    // or the file chosen for a blank start
+    const originalBytes = values.blank ? null : readFileSync(docPath);
     const saved = await host.hub.save();
-    assert.equal(saved.path, join(root, '공동문서_공동편집.hwp'));
-    assert.ok(readFileSync(saved.path).subarray(0, 4).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0])), 'a plain HWP file');
-    assert.ok(readFileSync(docPath).equals(originalBytes), 'the original is not written');
+    assert.equal(saved.path, values.blank ? docPath : join(root, '공동문서_공동편집.hwpx'));
+    assert.ok(readFileSync(saved.path).subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])), 'a plain HWPX file');
+    if (originalBytes) assert.ok(readFileSync(docPath).equals(originalBytes), 'the original is not written');
     assert.ok(!readdirSync(root).some((f) => f.endsWith('.json')), 'no JSON intermediate files');
     console.log('✔ saved', saved.path);
 
@@ -408,11 +411,13 @@ async function main(): Promise<void> {
       } finally {
         await p.page.close();
       }
-      assert.equal(again.hub.store.saveWork(readFileSync(saved.path)), saved.path, 'a reopened saved file is saved in place');
+      // a blank start's file opened later is an original like any other: saved next to it
+      const expected = values.blank ? join(root, '공동문서_공동편집.hwpx') : saved.path;
+      assert.equal(again.hub.store.saveWork(readFileSync(saved.path)), expected, 'a reopened saved file is saved in place');
     } finally {
       await again.close();
     }
-    console.log('✔ the saved .hwp reopens with the same content');
+    console.log('✔ the saved .hwpx reopens with the same content');
 
     if (coworkLog.size) console.log('cowork log:\n  ' + [...coworkLog].join('\n  '));
     const errors = peers.flatMap((p) => p.errors).filter((e) => !/favicon|DevTools/.test(e));

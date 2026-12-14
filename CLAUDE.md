@@ -15,7 +15,11 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
 - Target runtime: Windows 10 LTSC 2019/2021 (offline, standard user, no Edge/WebView2 on 2019). No external CDN or network access at runtime.
 - Never write session authorship/highlights into the HWP file; they live in the authorship layer only.
-- The original document is never overwritten by default (`<name>_공동편집.<hwp|hwpx>`, confirmed versions under `확인본/`).
+- The original document is never overwritten by default (`<name>_공동편집.hwpx`, confirmed versions under `확인본/`).
+  Saved files are always HWPX (`SAVE_FORMAT`, user decision 2026-12-14): "저장" and confirmed versions ask an editor for an
+  HWPX snapshot, while the session base (compaction, newcomers) stays in the original's format.
+  "빈 문서로 시작" (`--new`, `startHost({ blank })`) starts from `vendor/rhwp/saved/blank2010.hwp` and saves to the `.hwpx`
+  chosen at the start (`SessionMeta.workFile`).
 - Files next to the document are written only on request and are Hangul files: "저장" (`DocStore.saveWork`, share panel,
   host Ctrl+S, "저장하고 종료") and confirmed copies. DRM agents may encrypt them; they are opened again through the Hangul
   import. No JSON intermediate files are written any more (0.4.x ones still open, `saved-file.ts`). Autosave goes only to the

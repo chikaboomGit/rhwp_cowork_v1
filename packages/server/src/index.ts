@@ -2,14 +2,14 @@
 // and by the standalone CLI).
 
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import type { DocInfo } from '../../protocol/src/index.ts';
 import { Auth } from './auth.ts';
 import { CoworkHttp } from './http.ts';
 import { CoworkHub, looksLikeDoc, type HubOptions } from './hub.ts';
 import { decodeSaved, SAVED_EXT } from './saved-file.ts';
-import { DocStore, stamp, type LoadedSession, type SessionMeta } from './store.ts';
+import { DocStore, SAVE_FORMAT, stamp, type LoadedSession, type SessionMeta } from './store.ts';
 
 export { Auth } from './auth.ts';
 export { CoworkHttp } from './http.ts';
@@ -27,6 +27,12 @@ export interface HostOptions {
   docBytes?: Uint8Array;
   /** ... or resume the session stored in this directory ... */
   resumeDir?: string;
+  /**
+   * ... or start from a blank document (when a document cannot be opened or taken from Hangul).
+   * `template` is rhwp's own blank document (kept in memory); "저장" writes `savePath` itself (HWPX),
+   * which must not exist yet (nothing is ever overwritten).
+   */
+  blank?: { template: Uint8Array; savePath: string };
   /** Root of the session directories (%LOCALAPPDATA%\rhwp-cowork\sessions). */
   sessionsRoot: string;
   /** Where the saved document and confirmed versions go (default: the document's folder). */
@@ -78,8 +84,9 @@ export function bytesFormatOf(name: string, bytes: Uint8Array): DocInfo['format'
   throw new Error(`${basename(name)}: 한글에서 가져온 내용이 HWP/HWPX 문서가 아닙니다.`);
 }
 
-export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 'resumeDir' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
+export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 'resumeDir' | 'blank' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
   if (opts.resumeDir) return DocStore.open(opts.resumeDir);
+  if (opts.blank) return openBlankSession(opts.blank, opts.sessionsRoot);
   if (!opts.docPath) throw new Error('docPath or resumeDir is required');
   const path = opts.docPath;
   const now = Date.now();
@@ -118,6 +125,22 @@ export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 're
   }
   DocStore.create(opts.sessionsRoot, meta, bytes);
   return DocStore.open(join(opts.sessionsRoot, meta.id));
+}
+
+function openBlankSession(blank: NonNullable<HostOptions['blank']>, sessionsRoot: string): LoadedSession {
+  const save = blank.savePath;
+  if (extname(save).toLowerCase() !== `.${SAVE_FORMAT}`) throw new Error(`${basename(save)}: 새 문서는 .${SAVE_FORMAT} 파일로 저장합니다.`);
+  if (existsSync(save)) throw new Error(`${basename(save)}: 이미 있는 파일입니다. 덮어쓰지 않도록 다른 이름을 골라 주세요.`);
+  const now = Date.now();
+  const meta: SessionMeta = {
+    id: newId(now),
+    doc: { name: basename(save), format: docFormatOf('blank.hwp', blank.template) },
+    outputDir: dirname(save),
+    workFile: basename(save),
+    createdAt: now,
+  };
+  DocStore.create(sessionsRoot, meta, blank.template);
+  return DocStore.open(join(sessionsRoot, meta.id));
 }
 
 export async function startHost(opts: HostOptions): Promise<HostSession> {

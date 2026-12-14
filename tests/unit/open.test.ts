@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,7 +15,7 @@ function oldSaved(kind: 'work' | 'backup' | 'confirmed', doc: { name: string; fo
   return JSON.stringify({ rhwpCowork: 1, kind, doc, seq: 9, savedAt: '2026-12-01T00:00:00.000Z', note: '', document: Buffer.from(bytes).toString('base64') });
 }
 
-test('a document is saved next to the original as <name>_공동편집.<format>; the original is left alone', () => {
+test('a document is saved next to the original as <name>_공동편집.hwpx; the original is left alone', () => {
   const root = mkdtempSync(join(tmpdir(), 'cowork-open-'));
   try {
     const sessionsRoot = join(root, 'sessions');
@@ -31,6 +31,15 @@ test('a document is saved next to the original as <name>_공동편집.<format>; 
     // the saved file opened again is saved to itself (no _공동편집_공동편집)
     const again = openSession({ docPath: saved, sessionsRoot });
     assert.equal(again.store.saveWork(ZIP), saved);
+
+    // an HWP original is saved as HWPX too (also a file saved as .hwp by 0.5.x)
+    for (const name of ['회의록.hwp', '회의록_공동편집.hwp']) {
+      writeFileSync(join(root, name), HWP);
+      const h = openSession({ docPath: join(root, name), sessionsRoot });
+      assert.deepEqual(h.meta.doc, { name, format: 'hwp' }, 'the session base keeps the original format');
+      assert.equal(h.store.saveWork(ZIP), join(root, '회의록_공동편집.hwpx'));
+      assert.match(h.store.saveConfirmed(ZIP, 1, Date.now()), /확인본[\\/]회의록(_공동편집)?_확인v1_\d{8}-\d{4}\.hwpx$/);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -71,7 +80,7 @@ test('a DRM document taken from Hangul starts a session from those bytes (HWP ev
     assert.deepEqual(s.baseBytes, HWP);
     assert.equal(s.meta.sourcePath, encrypted);
     // saved next to the original, which is left alone
-    assert.equal(s.store.saveWork(HWP), join(root, '보안문서_공동편집.hwp'));
+    assert.equal(s.store.saveWork(ZIP), join(root, '보안문서_공동편집.hwpx'));
     assert.deepEqual([...readFileSync(encrypted)].slice(0, 2), [0x9b, 0x20]);
     assert.throws(() => openSession({ docPath: encrypted, docBytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]), sessionsRoot }), /HWP\/HWPX 문서가 아닙니다/);
   } finally {
@@ -81,4 +90,33 @@ test('a DRM document taken from Hangul starts a session from those bytes (HWP ev
 
 test('documents that cannot be read point to the Hangul import (DRM)', () => {
   assert.throws(() => docFormatOf('보안문서.hwp', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])), /DRM.*한글 프로그램으로 열어 가져오세요/);
+});
+
+test('a blank start begins from the template and saves to the chosen .hwpx file itself', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-blank-'));
+  try {
+    const sessionsRoot = join(root, 'sessions');
+    const blank = (savePath: string) => openSession({ blank: { template: HWP, savePath }, sessionsRoot });
+
+    // never overwrite: an existing file is refused
+    const taken = join(root, '회의록.hwpx');
+    writeFileSync(taken, ZIP);
+    assert.throws(() => blank(taken), /이미 있는 파일/);
+    rmSync(taken);
+    for (const name of ['새 문서.hwp', '새 문서.json']) assert.throws(() => blank(join(root, name)), /\.hwpx 파일로 저장/);
+
+    const savePath = join(root, '회의록.hwpx');
+    const s = blank(savePath);
+    assert.deepEqual(s.meta.doc, { name: '회의록.hwpx', format: 'hwp' }, 'the base is the HWP template');
+    assert.deepEqual(s.baseBytes, HWP);
+    assert.equal(existsSync(savePath), false, 'nothing is written before the first save');
+    assert.equal(s.store.saveWork(ZIP), savePath, 'no _공동편집 suffix: the chosen file itself');
+    assert.match(s.store.saveConfirmed(ZIP, 1, Date.now()), /확인본[\\/]회의록_확인v1_\d{8}-\d{4}\.hwpx$/);
+
+    // resuming keeps the file (it now exists, which is fine for our own session)
+    const again = openSession({ resumeDir: s.store.dir, sessionsRoot });
+    assert.equal(again.store.saveWork(ZIP), savePath);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

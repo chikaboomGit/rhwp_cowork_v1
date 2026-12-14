@@ -21,6 +21,10 @@
     api.open();
   });
 
+  document.getElementById('blank').addEventListener('click', function () {
+    api.blank();
+  });
+
   document.getElementById('join').addEventListener('submit', function (ev) {
     ev.preventDefault();
     var link = document.getElementById('link').value;
