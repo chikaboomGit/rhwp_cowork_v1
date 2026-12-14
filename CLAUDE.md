@@ -2,6 +2,7 @@
 
 LAN real-time co-editing utility for HWP/HWPX on top of upstream rhwp (Rust + WASM editor).
 The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in `docs/rhwp-internals.md`.
+Unfinished work agreed in conversation (pending releases, plans waiting for input) is in `docs/남은-일.md`: start there.
 
 ## Rules
 - NEVER modify upstream rhwp under `vendor/rhwp/`. It is a pinned, git-ignored checkout (`vendor/rhwp.lock`, `scripts/fetch-rhwp.sh`).
