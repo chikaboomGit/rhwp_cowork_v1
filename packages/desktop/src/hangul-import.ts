@@ -15,7 +15,9 @@
 //   - Hangul never saves (no Save/SaveAs), no clipboard, no temporary document files
 //   - objects from the ROT are dynamic IDispatch: every argument is passed explicitly (Close(False) ...)
 //   - a tab is activated only when it is not the active one, and the previous tab is activated again
-//   - only a document this run opened, and only while it is unmodified, is closed (Close(False));
+//   - only a document this run opened, and only while it is unmodified, is closed (Close(False)); "unmodified"
+//     is read just before GetTextFile, since Hangul marks the document modified on GetTextFile itself (measured
+//     on Windows 2026-12-14: modifiedBefore=false, modified=true right after the export)
 //     Hangul is quit only when this run started it and nothing else is open in it
 //   - the report (steps) has numbers and flags only, never document text or names
 //
@@ -84,7 +86,7 @@ export const HANGUL_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
-$ctx = @{ t0 = [Environment]::TickCount; match = $null; prevActive = $null; switched = $false; opened = $false; newInstance = $false; done = $false; call = ''; matchedBy = ''; popup = $false }
+$ctx = @{ t0 = [Environment]::TickCount; match = $null; prevActive = $null; switched = $false; opened = $false; newInstance = $false; done = $false; call = ''; matchedBy = ''; popup = $false; poll = 1000; modBefore = $null }
 
 function Out-Line([string]$kind, $obj) {
   $json = ConvertTo-Json -InputObject $obj -Compress -Depth 3
@@ -317,6 +319,7 @@ function Main {
   if ($env:RHWP_HANGUL_TIMEOUT) { $timeout = [int]$env:RHWP_HANGUL_TIMEOUT }
   $poll = 1000
   if ($env:RHWP_HANGUL_POLL_MS) { $poll = [int]$env:RHWP_HANGUL_POLL_MS }
+  $ctx.poll = $poll
   $mode = [string]$ExecutionContext.SessionState.LanguageMode
   Step 'start' ([ordered]@{ language = $mode; ps = [string]$PSVersionTable.PSVersion; bits = [IntPtr]::Size * 8 })
   if (-not $path) { Fail 'no-path' 'no document path' $null }
@@ -376,6 +379,7 @@ function Main {
     Step 'activated' $null
   }
 
+  try { $ctx.modBefore = [bool](Com $m.Doc 'Modified' 'get' $null) } catch { }
   $data = $null
   try { $data = [string](Com $m.Hwp 'GetTextFile' 'call' @('HWP', '')) } catch { Fail 'export' 'GetTextFile failed' $_ }
   $clean = ''
@@ -389,18 +393,50 @@ function Main {
   $ctx.done = $true
 }
 
+# The opened document, looked up again by its key: $null when it is gone, 'unknown' when Hangul could not be asked
+function Find-Opened([string]$key) {
+  $l = Get-HwpDocs
+  foreach ($x in $l.docs) { if ($x.Key -eq $key) { return $x } }
+  if ($l.error) { $ctx.closeError = $l.error; return 'unknown' }
+  return $null
+}
+# Close(False) the document this run opened while it is unmodified, then check that it is really gone
+# Unmodified: Hangul sets Modified on GetTextFile itself, so a document that was unmodified right before the
+# export (modifiedBefore = false) still counts as unmodified (exportMarked = true in the report).
+# (a Close can be refused or swallowed while Hangul shows a popup): up to 3 tries.
+function Close-Opened($m, $r) {
+  $wait = [Math]::Min([int]$ctx.poll, 250)
+  for ($i = 1; $i -le 3; $i++) {
+    $d = Find-Opened $m.Key
+    if ($null -eq $d) { $r.closed = $true; return }
+    if ($d -is [string]) { return }
+    try { $r.modified = [bool](Com $d.Doc 'Modified' 'get' $null) } catch { $r.modified = $null; $r.closeError = Describe $_; return }
+    if ($r.modified) {
+      if ($ctx.modBefore -ne $false) { return }
+      $r.exportMarked = $true
+    }
+    $r.attempts = $i
+    try { [void](Com $d.Doc 'Close' 'call' @($false)) } catch { $r.closeError = Describe $_ }
+    for ($k = 0; $k -lt 20; $k++) {
+      Start-Sleep -Milliseconds $wait
+      $d = Find-Opened $m.Key
+      if ($null -eq $d) { $r.closed = $true; return }
+      if ($d -is [string]) { return }
+    }
+  }
+}
+
 function Cleanup {
   $m = $ctx.match
   if (-not $m) { return }
-  $closed = $false
   $quit = $false
+  $r = [ordered]@{ closed = $false; attempts = 0; modifiedBefore = $ctx.modBefore; modified = $null; exportMarked = $false; closeError = '' }
+  $ctx.closeError = ''
   if ($ctx.opened) {
-    $modified = $true
-    try { $modified = [bool](Com $m.Doc 'Modified' 'get' $null) } catch { }
-    if (-not $modified) {
-      try { [void](Com $m.Doc 'Close' 'call' @($false)); $closed = $true } catch { }
-    }
+    Close-Opened $m $r
+    if (-not $r.closeError) { $r.closeError = $ctx.closeError }
   }
+  $closed = $r.closed
   if ($ctx.switched -and $ctx.prevActive -and -not ($ctx.opened -and -not $closed)) {
     try { [void](Com $ctx.prevActive 'SetActive_XHwpDocument' 'call' @()) } catch { }
   }
@@ -416,7 +452,7 @@ function Cleanup {
       if ($idle) { [void](Com $m.Hwp 'Quit' 'call' @()); $quit = $true }
     } catch { }
   }
-  Step 'cleanup' ([ordered]@{ opened = $ctx.opened; closed = $closed; restored = $ctx.switched; quit = $quit })
+  Step 'cleanup' ([ordered]@{ opened = $ctx.opened; closed = $closed; stillOpen = ($ctx.opened -and -not $closed); attempts = $r.attempts; modifiedBefore = $r.modifiedBefore; modified = $r.modified; exportMarked = $r.exportMarked; closeError = $r.closeError; restored = $ctx.switched; quit = $quit })
 }
 
 try {
@@ -539,6 +575,15 @@ export function describeHangulError(out: HangulOutput, stderr = ''): string {
     default:
       return `한글에서 문서를 가져오지 못했습니다${why}.`;
   }
+}
+
+/** Why the document this run opened is still open in Hangul (Korean), or null when it was closed or was open before. */
+export function leftOpenReason(out: HangulOutput): string | null {
+  const c = out.steps.find((s) => s.step === 'cleanup');
+  if (!c || c.opened !== true || c.closed === true) return null;
+  if (c.modified === true && c.modifiedBefore !== false) return '한글에서 문서가 수정된 상태입니다';
+  if (c.closeError) return `한글이 닫기 요청을 받지 않았습니다(${String(c.closeError)})`;
+  return '닫기를 요청했지만 문서가 그대로 열려 있습니다';
 }
 
 /** The steps as short report lines (numbers and flags only). */

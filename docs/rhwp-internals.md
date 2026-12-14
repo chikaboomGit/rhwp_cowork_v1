@@ -151,6 +151,8 @@
   - Windows PowerShell 5.1을 실행합니다. Python은 필요 없습니다. 스크립트는 ASCII이고 환경 변수 `RHWP_HANGUL_SCRIPT`로 넘기며, `-EncodedCommand`에는 그것을 실행하는 한 줄(`BOOTSTRAP`: 변수를 지운 뒤 `Invoke-Expression`)만 넣습니다. 문서 경로·팝업 문구도 환경 변수로 넘깁니다.
   - 순서: C#(`Add-Type`)으로 ROT의 `!HwpObject.*`를 찾습니다 → `XHwpDocuments`의 `FullName`을 경로와 비교합니다 → 없으면 `Process.Start(path)`로 열고 1초마다 최대 120초 기다립니다 → 활성 탭이 아니면 `SetActive_XHwpDocument()`를 부릅니다 → `GetTextFile("HWP", "")`로 HWP 바이너리를 base64로 받습니다 → 뒷정리합니다.
   - 뒷정리: 원래 탭을 다시 활성화하고, 이번에 열었고 수정되지 않은 문서만 `Close(False)`로 닫습니다. 이번에 띄운 한글은 빈 상태일 때만 `Quit()`합니다.
+    - 한글은 `GetTextFile` 자체로 문서를 "수정됨"으로 표시합니다(Windows 실측 2026-12-14: `modifiedBefore=false`, 내보낸 직후 `modified=true`, 그래서 닫지 못했음). 그래서 "수정되지 않음"은 `GetTextFile` 직전에 읽은 값으로 판단합니다(사용자 결정). 그때 수정되지 않았으면 내보낸 뒤 수정됨이어도 닫고, 진행 기록에 `exportMarked=true`를 남깁니다. 직전에 이미 수정됨이었거나 읽지 못했으면 닫지 않습니다.
+    - 닫기는 문서를 키(ROT 이름·DocumentID·경로)로 다시 찾아 `Close(False)` 후 사라졌는지 확인하며 세 번까지 시도합니다. 진행 기록 `cleanup`: `attempts`, `modifiedBefore`, `modified`, `exportMarked`, `closeError`, `stillOpen`. 못 닫으면 앱이 이유를 안내합니다(`leftOpenReason`).
   - 모든 COM 호출은 C#의 `RhwpRot.Invoke`(`Type.InvokeMember`, IDispatch 지연 바인딩)로 하고, 인자를 빠짐없이 넘깁니다.
     - 메서드는 pywin32처럼 `DISPATCH_METHOD|DISPATCH_PROPERTYGET`으로 부릅니다. `Item(i)`는 속성일 수 있기 때문입니다.
     - 속성 읽기가 실패하면 같은 플래그로 한 번 더 부릅니다.

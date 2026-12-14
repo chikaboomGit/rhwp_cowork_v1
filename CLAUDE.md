@@ -22,7 +22,8 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   session directory, which never holds raw HWP/HWPX (base64). "저장하지 않고 종료" (`hub.end({ save: false })`) deletes the session.
 - DRM-encrypted documents are taken from the Hangul program (`packages/desktop/src/hangul-import.ts`, rules from
   `docs/hwp_lesson_learn/README.md`): open with ShellExecute, attach through the ROT, `GetTextFile("HWP","")`; never COM Open(),
-  Save/SaveAs, clipboard or temp document files, never click security dialogs; close only what it opened and left unmodified.
+  Save/SaveAs, clipboard or temp document files, never click security dialogs; close only what it opened and left unmodified
+  ("unmodified" is read right before `GetTextFile`, which itself marks the document modified; user decision 2026-12-14).
   Single exception: the Fasoo popup `KNOWN_DRM_POPUP` ("보안 정책상 사용할 수 없는 기능입니다"), which the security team and Fasoo
   confirmed to be a DRM bug (2026-12-14), is closed with WM_CLOSE while the import runs (exact phrase only, no buttons;
   setting `dismissDrmPopup`). Do not widen it to other dialogs or shorter phrases without the user's confirmation.

@@ -17,6 +17,7 @@ import {
   hangulEnv,
   headKind,
   KNOWN_DRM_POPUP,
+  leftOpenReason,
   needsHangulImport,
   parseHangulOutput,
   powershellArgs,
@@ -163,6 +164,7 @@ $global:RhwpFakeCom = {
     if (@($a).Count -ne 2) { throw 'GetTextFile needs both arguments' }
     if ($o.busy -gt 0) { $o.busy--; throw (New-Object System.Runtime.InteropServices.COMException 'busy', -2147418111) }
     if ($spec.exportFails) { throw (New-Object System.Runtime.InteropServices.COMException 'denied', -2147024891) }
+    if ($spec.modifiedAfterExport -and $o.docs.active) { $o.docs.active.modified = $true }
     return $spec.data
   }
   if ($t -eq 'hwp' -and $name -eq 'Quit') { $o.quit = $true; return $null }
@@ -178,6 +180,8 @@ $global:RhwpFakeCom = {
   if ($t -eq 'doc' -and $name -eq 'SetActive_XHwpDocument') { $o.parent.active = $o; return $true }
   if ($t -eq 'doc' -and $name -eq 'Close') {
     if (@($a).Count -ne 1) { throw 'Close needs its argument' }
+    if ([int]$spec.closeFails -gt 0) { $spec.closeFails = [int]$spec.closeFails - 1; throw (New-Object System.Runtime.InteropServices.COMException 'Unspecified error', -2147467259) }
+    if ([int]$spec.closeIgnored -gt 0) { $spec.closeIgnored = [int]$spec.closeIgnored - 1; return $true }
     $o.parent.list.Remove($o)
     if ($o.parent.active -eq $o) { $o.parent.active = $null; if ($o.parent.list.Count) { $o.parent.active = $o.parent.list[0] } }
     return $true
@@ -315,6 +319,7 @@ test('fake Hangul: an open background tab is read, the user tab comes back, noth
   assert.ok(!r.log.includes('launch'));
   assert.ok(!r.log.some((l) => l.startsWith('doc.Close') || l.startsWith('hwp.Quit')));
   assert.equal(r.log.filter((l) => l === 'doc.SetActive_XHwpDocument()').length, 2); // ours, then the user's tab again
+  assert.equal(leftOpenReason(r.out), null, 'a document that was open before is not ours to close');
   assert.deepEqual(r.inst, [{ name: '!HwpObject.120.100', quit: false, docs: ['/docs/other.hwp', '/docs/a.hwp'], active: '/docs/other.hwp' }]);
 });
 
@@ -340,6 +345,69 @@ test('fake Hangul: a document modified meanwhile stays open', { skip }, () => {
   assert.equal(r.out.error, null);
   assert.ok(!r.log.some((l) => l.startsWith('doc.Close') || l.startsWith('hwp.Quit')));
   assert.deepEqual(r.inst[0]?.docs, ['/docs/a.hwp']);
+  const cleanup = r.out.steps.find((s) => s.step === 'cleanup');
+  assert.equal(cleanup?.modifiedBefore, true);
+  assert.equal(cleanup?.exportMarked, false);
+  assert.match(leftOpenReason(r.out) ?? '', /수정된 상태/);
+});
+
+test('fake Hangul: a Close that does not take is tried again and checked', { skip }, () => {
+  const r = runFake({
+    instances: [],
+    launch: { appearAfter: 1, instance: '!HwpObject.120.12', doc: { full: '/docs/a.hwp', id: 1, modified: false } },
+    data: DATA,
+    closeIgnored: 1,
+  });
+  assert.equal(r.out.error, null, JSON.stringify(r.out.error));
+  assert.equal(r.log.filter((l) => l === 'doc.Close(False)').length, 2);
+  const cleanup = r.out.steps.find((s) => s.step === 'cleanup');
+  assert.equal(cleanup?.closed, true);
+  assert.equal(cleanup?.attempts, 2);
+  assert.equal(cleanup?.stillOpen, false);
+  assert.equal(cleanup?.quit, true);
+  assert.equal(leftOpenReason(r.out), null);
+  assert.deepEqual(r.inst, [{ name: '!HwpObject.120.12', quit: true, docs: [], active: null }]);
+});
+
+test('fake Hangul: a Close that keeps failing is reported, Hangul is not quit', { skip }, () => {
+  const r = runFake({
+    instances: [],
+    launch: { appearAfter: 1, instance: '!HwpObject.120.13', doc: { full: '/docs/a.hwp', id: 1, modified: false } },
+    data: DATA,
+    closeFails: 99,
+  });
+  assert.equal(r.out.error, null, JSON.stringify(r.out.error));
+  assert.deepEqual([...r.out.data!], [...DOC]); // the document was taken all the same
+  assert.equal(r.log.filter((l) => l === 'doc.Close(False)').length, 3);
+  assert.ok(!r.log.includes('hwp.Quit()'));
+  const cleanup = r.out.steps.find((s) => s.step === 'cleanup');
+  assert.equal(cleanup?.closed, false);
+  assert.equal(cleanup?.stillOpen, true);
+  assert.equal(cleanup?.attempts, 3);
+  assert.match(String(cleanup?.closeError), /^Close 0x80004005/);
+  assert.match(leftOpenReason(r.out) ?? '', /닫기 요청을 받지 않았습니다\(Close 0x80004005/);
+  assert.deepEqual(r.inst[0]?.docs, ['/docs/a.hwp']);
+});
+
+test('fake Hangul: a document Hangul marks modified on the export is closed all the same', { skip }, () => {
+  // measured on Windows: modifiedBefore=false, then modified=true right after GetTextFile
+  const r = runFake({
+    instances: [],
+    launch: { appearAfter: 1, instance: '!HwpObject.120.14', doc: { full: '/docs/a.hwp', id: 1, modified: false } },
+    data: DATA,
+    modifiedAfterExport: true,
+  });
+  assert.equal(r.out.error, null, JSON.stringify(r.out.error));
+  assert.ok(r.log.includes('doc.Close(False)'));
+  assert.ok(r.log.includes('hwp.Quit()'));
+  const cleanup = r.out.steps.find((s) => s.step === 'cleanup');
+  assert.equal(cleanup?.modifiedBefore, false);
+  assert.equal(cleanup?.modified, true);
+  assert.equal(cleanup?.exportMarked, true);
+  assert.equal(cleanup?.closed, true);
+  assert.equal(cleanup?.stillOpen, false);
+  assert.equal(leftOpenReason(r.out), null);
+  assert.deepEqual(r.inst, [{ name: '!HwpObject.120.14', quit: true, docs: [], active: null }]);
 });
 
 test('fake Hangul: failures are reported and clean up', { skip }, () => {

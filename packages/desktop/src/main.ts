@@ -32,7 +32,7 @@ import {
 import { DocStore, startHost, type HostSession } from '../../server/src/index.ts';
 import { joinUrlOf, PROTOCOL } from './links.ts';
 import { fontFile, fontNames, listFonts } from './fonts.ts';
-import { headKind, hexHead, importViaHangul, KNOWN_DRM_POPUP, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
+import { headKind, hexHead, importViaHangul, KNOWN_DRM_POPUP, leftOpenReason, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
 
 const DEV = !app.isPackaged;
 
@@ -421,6 +421,15 @@ async function takeFromHangul(doc: string): Promise<Uint8Array | null | undefine
     setBusy(null);
   }
   bringToFront(startWin);
+  const leftOpen = leftOpenReason(r.out);
+  if (r.bytes && leftOpen) {
+    await box({
+      type: 'warning',
+      title: 'rhwp 공동편집',
+      message: '문서는 가져왔지만 한글에 연 문서를 닫지 못했습니다.',
+      detail: `${leftOpen}.\n한글에서 그 문서를 저장하지 말고 닫아 주세요(원본은 바뀌지 않습니다).\n\n진행 기록:\n${stepReport(r.out).join('\n')}`,
+    });
+  }
   if (r.bytes) return r.bytes;
   await box({
     type: 'error',
@@ -452,6 +461,8 @@ async function hangulCheck(doc: string | null): Promise<number> {
     const r = await importViaHangul(doc, hangulOpts());
     ok = r.bytes !== null;
     lines.push('', '진행 기록:', ...stepReport(r.out), '');
+    const leftOpen = leftOpenReason(r.out);
+    if (leftOpen) lines.push(`한글에 연 문서를 닫지 못함: ${leftOpen}`);
     lines.push(r.bytes ? `결과: 성공 — HWP ${r.bytes.length.toLocaleString('ko-KR')}바이트, 머리 ${hexHead(r.bytes)}` : `결과: 실패 — ${r.error}`);
   }
   const { response } = await dialog.showMessageBox({
