@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { AUTHOR_COLORS } from '../../packages/protocol/src/index.ts';
 import { Auth } from '../../packages/server/src/auth.ts';
 
 function clock(start = 1_000_000) {
@@ -68,4 +69,49 @@ test('participant limit, names and per-IP rate limiting', () => {
   c.t += 61_000;
   // the failure window passed: the request is evaluated again (and the session is full)
   assert.deepEqual(auth.join(token, 'x', '10.0.0.66'), { ok: false, reason: 'full' });
+});
+
+test('a wanted colour is used when free; names and colours in use are refused', () => {
+  const auth = new Auth({ tokenTtlMs: 60_000, maxParticipants: 10, joinAttemptsPerMinute: 10 });
+  const token = auth.inviteInfo().token;
+  const [c1, c2] = [AUTHOR_COLORS[3]!, AUTHOR_COLORS[7]!];
+  const host = auth.joinHost('호스트', '127.0.0.1', c1);
+  assert.equal(host.color, c1);
+  const a = auth.join(token, '김민수', '10.0.0.2', c2);
+  assert.ok(a.ok);
+  assert.equal(a.participant.color, c2, 'the saved colour is used');
+  const b = auth.join(token, '이영희', '10.0.0.3', c2);
+  assert.ok(b.ok);
+  assert.notEqual(b.participant.color, c2, 'taken: another colour is given');
+  const odd = auth.join(token, '박지훈', '10.0.0.4', '#000000');
+  assert.ok(odd.ok && AUTHOR_COLORS.includes(odd.participant.color), 'outside the palette: another colour');
+  assert.deepEqual(auth.join(token, ' 김민수 ', '10.0.0.5'), { ok: false, reason: 'name-taken' });
+
+  // only active people count (the hub: connected people and the host)
+  auth.setActiveCheck((p) => p.id !== a.participant.id);
+  const again = auth.join(token, '김민수', '10.0.0.2', c2);
+  assert.ok(again.ok, 'the name of someone who left is free again');
+  assert.equal(again.participant.color, c2);
+});
+
+test('participants change their own name and colour', () => {
+  const auth = new Auth({ tokenTtlMs: 60_000, maxParticipants: 10, joinAttemptsPerMinute: 10 });
+  const token = auth.inviteInfo().token;
+  const a = auth.join(token, '김민수', '10.0.0.2');
+  const b = auth.join(token, '이영희', '10.0.0.3');
+  assert.ok(a.ok && b.ok);
+  const id = a.participant.id;
+  const free = AUTHOR_COLORS.find((c) => c !== a.participant.color && c !== b.participant.color)!;
+  const r = auth.setProfile(id, { name: ' 김 민수<b> ', color: free });
+  assert.ok(r.ok);
+  assert.equal(auth.get(id)!.name, '김 민수b');
+  assert.equal(auth.get(id)!.color, free);
+  assert.ok(auth.setProfile(id, { name: '김 민수b' }).ok, 'keeping your own name is fine');
+  assert.deepEqual(auth.setProfile(id, { name: '  ' }), { ok: false, reason: 'bad-name' });
+  assert.deepEqual(auth.setProfile(id, { name: '이영희' }), { ok: false, reason: 'name-taken' });
+  assert.deepEqual(auth.setProfile(id, { color: '#123456' }), { ok: false, reason: 'bad-color' });
+  assert.deepEqual(auth.setProfile(id, { color: b.participant.color }), { ok: false, reason: 'color-taken' });
+  assert.deepEqual(auth.setProfile(id, { name: '새이름', color: b.participant.color }), { ok: false, reason: 'color-taken' });
+  assert.equal(auth.get(id)!.name, '김 민수b', 'a refused change changes nothing');
+  assert.deepEqual(auth.setProfile('nobody', { name: 'x' }), { ok: false, reason: 'unknown' });
 });

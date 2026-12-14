@@ -220,6 +220,35 @@ async function main(): Promise<void> {
     assert.ok(host.hub.isConnected((await state(lee)).you), 'the host still sees the real participant');
     console.log('✔ connection encrypted with the link key; cookie without the key is refused');
 
+    // 김민수 changes name and colour in the panel: everyone sees it, and it is kept for next time
+    await kim.page.click('.rc-chip');
+    await kim.page.click('.rc-me');
+    await kim.page.waitForSelector('.rc-profile .rc-name');
+    await kim.page.evaluate(() => ((document.querySelector('.rc-profile .rc-name') as HTMLInputElement).value = ''));
+    await kim.page.type('.rc-profile .rc-name', '김팀장');
+    const picked = await kim.page.evaluate(() => {
+      const b = [...document.querySelectorAll<HTMLButtonElement>('.rc-profile .rc-swatch')].find((x) => !x.disabled && !x.classList.contains('rc-on'))!;
+      b.click();
+      return b.dataset.color!;
+    });
+    await kim.page.click('.rc-profile .rc-primary');
+    const kimId = (await state(kim)).you;
+    await waitFor('new name and colour everywhere', async () => {
+      const seen = await Promise.all(
+        [h, lee].map((p) => p.page.evaluate((id: string) => (window as Any).__rhwpCowork.session.users.find((u: Any) => u.id === id), kimId)),
+      );
+      return seen.every((u: Any) => u?.name === '김팀장' && u?.color === picked);
+    });
+    await kim.page.click('.rc-chip');
+    const kept = await kim.page.evaluate(() => [localStorage.getItem('rhwp-cowork-name'), localStorage.getItem('rhwp-cowork-color')]);
+    assert.deepEqual(kept, ['김팀장', picked]);
+    const rejoin = await kim.page.browserContext().newPage();
+    await rejoin.goto(host.inviteUrl().replace(/^http:\/\/[^/]+/, base), { waitUntil: 'domcontentloaded' });
+    await rejoin.waitForSelector('#form:not(.hidden)');
+    await waitFor('saved name filled in', () => rejoin.evaluate(() => (document.getElementById('name') as HTMLInputElement).value === '김팀장'));
+    await rejoin.close();
+    console.log('✔ name and colour changed in the panel, shown to everyone and kept for the next join');
+
     // host writes three paragraphs
     await focusDoc(h);
     await h.page.keyboard.type('first');

@@ -43,6 +43,8 @@ export interface HostOptions {
   port?: number;
   bind?: string;
   hostName?: string;
+  /** The host's author colour (one of AUTHOR_COLORS; otherwise picked automatically). */
+  hostColor?: string;
   tokenTtlMs?: number;
   maxParticipants?: number;
   lanAddress?: string;
@@ -156,6 +158,7 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
     joinDir: opts.joinDir,
     appExePath: opts.appExePath,
     hostName: opts.hostName,
+    hostColor: opts.hostColor,
     lanAddress: opts.lanAddress,
     log: opts.log,
   });

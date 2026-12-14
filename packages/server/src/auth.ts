@@ -11,7 +11,7 @@
 // everyone who joined with that link. The host's editor has a key of its own.
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { colorFor, type Role, type UserInfo } from '../../protocol/src/index.ts';
+import { AUTHOR_COLORS, colorFor, type Role, type UserInfo } from '../../protocol/src/index.ts';
 
 export function newSecret(bytes = 16): string {
   return randomBytes(bytes).toString('base64url');
@@ -45,7 +45,9 @@ export interface Participant {
 
 export type JoinResult =
   | { ok: true; participant: Participant }
-  | { ok: false; reason: 'invalid-token' | 'expired' | 'full' | 'rate-limited' | 'bad-name' };
+  | { ok: false; reason: 'invalid-token' | 'expired' | 'full' | 'rate-limited' | 'bad-name' | 'name-taken' };
+
+export type ProfileResult = { ok: true; participant: Participant } | { ok: false; reason: 'bad-name' | 'name-taken' | 'bad-color' | 'color-taken' | 'unknown' };
 
 export interface AuthOptions {
   tokenTtlMs: number;
@@ -61,6 +63,8 @@ export class Auth {
   private bySession = new Map<string, Participant>();
   private attempts = new Map<string, number[]>();
   private opts: AuthOptions;
+  /** Who counts for "name / colour in use": set by the hub to connected people and the host. */
+  private active: (p: Participant) => boolean = () => true;
   readonly adminKey = newSecret(24);
   /** Session key of the host's own editor. */
   readonly hostKey = newSecret(32);
@@ -118,6 +122,24 @@ export class Auth {
     this.attempts.set(ip, list);
   }
 
+  setActiveCheck(fn: (p: Participant) => boolean): void {
+    this.active = fn;
+  }
+
+  /** Is `pick` true for an active participant other than `self`? */
+  private inUse(self: string | null, pick: (p: Participant) => boolean): boolean {
+    return [...this.byId.values()].some((p) => p.id !== self && this.active(p) && pick(p));
+  }
+
+  private nameTaken(name: string, self: string | null): boolean {
+    const key = name.toLowerCase();
+    return this.inUse(self, (p) => p.name.toLowerCase() === key);
+  }
+
+  private colorFree(color: unknown, self: string | null): color is string {
+    return typeof color === 'string' && AUTHOR_COLORS.includes(color) && !this.inUse(self, (p) => p.color === color);
+  }
+
   static cleanName(raw: unknown): string | null {
     if (typeof raw !== 'string') return null;
     // eslint-disable-next-line no-control-regex
@@ -125,7 +147,8 @@ export class Auth {
     return name.length ? name : null;
   }
 
-  join(token: string, rawName: unknown, ip: string): JoinResult {
+  /** `color`: the colour the person used last time (kept if it is free). */
+  join(token: string, rawName: unknown, ip: string, color?: unknown): JoinResult {
     if (this.rateLimited(ip)) return { ok: false, reason: 'rate-limited' };
     const v = this.inviteValid(token);
     if (v !== 'ok') {
@@ -134,22 +157,24 @@ export class Auth {
     }
     const name = Auth.cleanName(rawName);
     if (!name) return { ok: false, reason: 'bad-name' };
+    if (this.nameTaken(name, null)) return { ok: false, reason: 'name-taken' };
     const editors = [...this.byId.values()].filter((p) => p.role !== 'host').length;
     if (editors >= this.opts.maxParticipants) return { ok: false, reason: 'full' };
-    return { ok: true, participant: this.add(name, 'editor', ip, this.invite.key) };
+    return { ok: true, participant: this.add(name, 'editor', ip, this.invite.key, color) };
   }
 
   /** The host joins with the admin key (checked by the caller: loopback only). */
-  joinHost(name: string, ip: string): Participant {
+  joinHost(name: string, ip: string, color?: unknown): Participant {
     const existing = [...this.byId.values()].find((p) => p.role === 'host');
     if (existing) return existing;
-    return this.add(name, 'host', ip, this.hostKey);
+    return this.add(name, 'host', ip, this.hostKey, color);
   }
 
-  private add(name: string, role: Role, ip: string, key: string): Participant {
+  private add(name: string, role: Role, ip: string, key: string, wanted?: unknown): Participant {
     const id = `u${newSecret(6)}`;
     const taken = new Set([...this.byId.values()].map((p) => p.color));
-    const p: Participant = { id, sessionId: newSecret(24), name, color: colorFor(id, taken), role, ip, joinedAt: this.now(), key };
+    const color = this.colorFree(wanted, null) ? wanted : colorFor(id, taken);
+    const p: Participant = { id, sessionId: newSecret(24), name, color, role, ip, joinedAt: this.now(), key };
     this.byId.set(id, p);
     this.bySession.set(p.sessionId, p);
     return p;
@@ -173,6 +198,28 @@ export class Auth {
     if (!p || p.role === 'host') return undefined;
     p.role = role;
     return p;
+  }
+
+  /** A participant changes their own display name and / or colour (all or nothing). */
+  setProfile(id: string, change: { name?: unknown; color?: unknown }): ProfileResult {
+    const p = this.byId.get(id);
+    if (!p) return { ok: false, reason: 'unknown' };
+    let name = p.name;
+    if (change.name !== undefined) {
+      const n = Auth.cleanName(change.name);
+      if (!n) return { ok: false, reason: 'bad-name' };
+      if (this.nameTaken(n, id)) return { ok: false, reason: 'name-taken' };
+      name = n;
+    }
+    let color = p.color;
+    if (change.color !== undefined) {
+      if (typeof change.color !== 'string' || !AUTHOR_COLORS.includes(change.color)) return { ok: false, reason: 'bad-color' };
+      if (!this.colorFree(change.color, id)) return { ok: false, reason: 'color-taken' };
+      color = change.color;
+    }
+    p.name = name;
+    p.color = color;
+    return { ok: true, participant: p };
   }
 
   remove(id: string): Participant | undefined {

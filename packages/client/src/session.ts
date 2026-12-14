@@ -446,6 +446,11 @@ export class CoworkSession {
     this.send({ t: 'save' });
   }
 
+  /** Change my display name and / or colour (the server answers with a users list, or a notice). */
+  setProfile(change: { name?: string; color?: string }): void {
+    this.send({ t: 'profile', ...change });
+  }
+
   attribution(): AttributionLayer | null {
     return this.sync ? this.sync.displayLayer() : null;
   }

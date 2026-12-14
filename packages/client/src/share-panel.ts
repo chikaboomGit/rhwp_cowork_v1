@@ -1,9 +1,11 @@
 // Co-editing panel: connection status, participants (author colors = highlight
-// legend), highlight toggle, confirmed versions; for the host also the invite
-// link, participant management, save and end (admin API, loopback only).
+// legend, my own name and colour can be changed), highlight toggle, confirmed versions;
+// for the host also the invite link, participant management, save and end (admin API,
+// loopback only).
 
-import type { UserInfo } from '../../protocol/src/index.ts';
+import { AUTHOR_COLORS, type UserInfo } from '../../protocol/src/index.ts';
 import type { HighlightOverlay } from './overlays.ts';
+import { saveProfile } from './profile-store.ts';
 import type { CoworkSession } from './session.ts';
 
 interface AdminState {
@@ -47,6 +49,8 @@ async function admin(path: string, body?: Record<string, unknown>): Promise<Reco
 
 const ROLE: Record<string, string> = { host: '호스트', admin: '관리자', editor: '' };
 
+const toast = (text: string) => window.dispatchEvent(new CustomEvent('cowork-toast', { detail: text }));
+
 export class SharePanel {
   private session: CoworkSession;
   private highlights: HighlightOverlay;
@@ -56,6 +60,8 @@ export class SharePanel {
   private open = false;
   private adminState: AdminState | null = null;
   private statusText = '연결 중…';
+  /** "My name and colour" box: outside the panel body, which is rebuilt on every update. */
+  private profileBox: HTMLElement | null = null;
 
   constructor(session: CoworkSession, highlights: HighlightOverlay) {
     this.session = session;
@@ -134,7 +140,15 @@ export class SharePanel {
     for (const u of this.session.users) {
       const li = h('li', {}, dot(u.color), `${u.name}${u.id === this.session.you?.id ? ' (나)' : ''}`);
       if (ROLE[u.role]) li.append(h('small', {}, ROLE[u.role]!));
-      if (!u.connected) li.classList.add('rc-off');
+      if (!u.connected) {
+        li.classList.add('rc-off');
+        li.append(h('small', {}, '나감'));
+      }
+      if (u.id === this.session.you?.id) {
+        const edit = h('button', { type: 'button', textContent: '바꾸기', title: '내 표시 이름과 색 바꾸기', cls: 'rc-me' });
+        edit.addEventListener('click', () => this.openProfile(u));
+        li.append(edit);
+      }
       if (this.isHost() && u.role !== 'host') {
         const mk = h('button', { type: 'button', textContent: u.role === 'admin' ? '관리자 해제' : '관리자 지정' });
         mk.addEventListener('click', () => void this.act('role', { id: u.id, role: u.role === 'admin' ? 'editor' : 'admin' }));
@@ -174,6 +188,69 @@ export class SharePanel {
 
     if (this.isHost()) out.push(this.hostSection());
     return out;
+  }
+
+  /** Change my display name and colour; also kept for next time (profile-store.ts). */
+  private openProfile(me: UserInfo): void {
+    this.profileBox?.remove();
+    // in use = connected people and the host (the server checks the same and has the last word)
+    const others = this.session.users.filter((u) => u.id !== me.id && (u.connected || u.role === 'host'));
+    const taken = new Set(others.map((u) => u.color));
+    let color = me.color;
+    const name = h('input', { type: 'text', value: me.name, maxLength: 20, cls: 'rc-name' });
+    const swatches = h('div', { cls: 'rc-swatches' });
+    const paint = () => {
+      for (const b of swatches.querySelectorAll<HTMLElement>('button')) b.classList.toggle('rc-on', b.dataset.color === color);
+    };
+    for (const c of AUTHOR_COLORS) {
+      const used = taken.has(c) && c !== me.color;
+      const b = h('button', { type: 'button', cls: 'rc-swatch', disabled: used, title: used ? '다른 참여자가 쓰는 색' : '' });
+      b.dataset.color = c;
+      b.style.background = c;
+      b.addEventListener('click', () => {
+        color = c;
+        paint();
+      });
+      swatches.appendChild(b);
+    }
+    paint();
+    const close = () => {
+      box.remove();
+      if (this.profileBox === box) this.profileBox = null;
+    };
+    const submit = () => {
+      // eslint-disable-next-line no-control-regex
+      const n = name.value.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 20);
+      if (!n) return toast('표시 이름을 입력하세요.');
+      if (others.some((u) => u.name.toLowerCase() === n.toLowerCase())) return toast('같은 이름의 참여자가 있습니다. 다른 이름을 쓰세요.');
+      if (n !== me.name || color !== me.color) {
+        this.session.setProfile({ ...(n !== me.name ? { name: n } : {}), ...(color !== me.color ? { color } : {}) });
+      }
+      saveProfile({ name: n, color });
+      close();
+    };
+    const save = h('button', { type: 'button', cls: 'rc-primary', textContent: '저장' });
+    save.addEventListener('click', submit);
+    const cancel = h('button', { type: 'button', textContent: '취소' });
+    cancel.addEventListener('click', close);
+    name.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter' && !e.isComposing) submit();
+      else if (e.key === 'Escape') close();
+    });
+    const box = h(
+      'div',
+      { cls: 'rc-profile' },
+      h('h4', {}, '내 이름과 색'),
+      name,
+      swatches,
+      h('p', { cls: 'rc-muted' }, '다음에 참여할 때도 이 이름과 색을 씁니다.'),
+      h('div', { cls: 'rc-row' }, save, cancel),
+    );
+    this.root.appendChild(box);
+    this.profileBox = box;
+    name.focus();
+    name.select();
   }
 
   private hostSection(): HTMLElement {

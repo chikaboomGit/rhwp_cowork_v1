@@ -25,7 +25,7 @@ import {
   type ServerMsg,
   type UserInfo,
 } from '../../protocol/src/index.ts';
-import { Auth, newSecret, type Participant } from './auth.ts';
+import { Auth, newSecret, type Participant, type ProfileResult } from './auth.ts';
 import { SAVE_FORMAT, type DocStore, type LoadedSession } from './store.ts';
 
 export interface HubConn {
@@ -53,6 +53,14 @@ export interface HubOptions {
   maxBlobBytes: number;
   now?: () => number;
 }
+
+const PROFILE_REFUSED: Record<Extract<ProfileResult, { ok: false }>['reason'], string> = {
+  'bad-name': '표시 이름을 입력하세요.',
+  'name-taken': '같은 이름의 참여자가 있습니다. 다른 이름을 쓰세요.',
+  'bad-color': '고를 수 없는 색입니다.',
+  'color-taken': '다른 참여자가 쓰는 색입니다. 다른 색을 고르세요.',
+  unknown: '참여자 정보를 찾지 못했습니다.',
+};
 
 export const DEFAULT_HUB_OPTIONS: HubOptions = {
   idleLockMs: 60_000,
@@ -135,6 +143,8 @@ export class CoworkHub {
 
   constructor(auth: Auth, session: LoadedSession, opts: Partial<HubOptions> = {}) {
     this.auth = auth;
+    // names and colours count as taken while their owner is connected (the host always)
+    auth.setActiveCheck((p) => p.role === 'host' || this.conns.has(p.id));
     this.store = session.store;
     this.doc = session.meta.doc;
     this.opts = { ...DEFAULT_HUB_OPTIONS, ...opts };
@@ -207,9 +217,9 @@ export class CoworkHub {
   users(): UserInfo[] {
     const paraLocks = new Map<string, LockEntry>();
     for (const e of this.seqr.locks.list()) if (e.target.t === 'para') paraLocks.set(e.owner, e);
+    // people who left stay listed (not connected), so their text keeps its name and colour; kick removes them
     return this.auth
       .all()
-      .filter((p) => p.role === 'host' || this.conns.has(p.id))
       .map((p) => {
         const u = this.auth.toUserInfo(p, this.conns.has(p.id));
         const l = paraLocks.get(p.id);
@@ -396,6 +406,13 @@ export class CoworkHub {
       case 'snapshotError':
         if (this.snap && this.snap.reqId === msg.reqId && this.snap.provider === userId) this.nextProvider();
         return;
+      case 'profile': {
+        const r = this.auth.setProfile(userId, { name: msg.name, color: msg.color });
+        if (!r.ok) return this.notice(userId, 'warn', PROFILE_REFUSED[r.reason]);
+        this.broadcast({ t: 'users', list: this.users() });
+        this.emit({ t: 'users' });
+        return;
+      }
       case 'ping':
         this.send(userId, { t: 'pong' });
         return;

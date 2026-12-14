@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  AUTHOR_COLORS,
   bodyAddr,
   decodeFrame,
   encodeFrame,
@@ -534,5 +535,40 @@ test('one export at a time: a save during a compaction asks again for HWPX; an H
     assert.equal(x.hub.baseSeq, 1);
   } finally {
     x.cleanup();
+  }
+});
+
+test('profile changes reach everyone; people who left stay in the list until kicked', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const lee = s.join('이영희');
+    const free = AUTHOR_COLORS.find((c) => !s.auth.all().some((p) => p.color === c))!;
+    s.send(kim, { t: 'profile', name: '김팀장', color: free });
+    const me = lee.c.last('users')!.list.find((u) => u.id === kim.p.id)!;
+    assert.deepEqual([me.name, me.color], ['김팀장', free]);
+    assert.equal(s.host.c.last('users')!.list.find((u) => u.id === kim.p.id)!.name, '김팀장');
+
+    // refused: a notice, no change
+    const before = lee.c.all('users').length;
+    s.send(kim, { t: 'profile', name: '이영희' });
+    assert.match(kim.c.last('notice')!.text, /같은 이름/);
+    s.send(kim, { t: 'profile', color: lee.p.color });
+    assert.match(kim.c.last('notice')!.text, /다른 참여자가 쓰는 색/);
+    s.send(kim, { t: 'profile', color: 'red' } as unknown as ClientMsg);
+    assert.match(kim.c.last('notice')!.text, /고를 수 없는 색/);
+    assert.equal(lee.c.all('users').length, before);
+
+    // leaving keeps the name and colour for the highlights, marked as not connected
+    s.hub.detach(kim.p.id, kim.c);
+    const left = lee.c.last('users')!.list.find((u) => u.id === kim.p.id)!;
+    assert.deepEqual([left.name, left.connected], ['김팀장', false]);
+    // ... and frees the name for someone who comes back
+    const back = s.join('김팀장');
+    assert.equal(back.c.last('welcome')!.you.name, '김팀장');
+    s.hub.kick(kim.p.id);
+    assert.equal(lee.c.last('users')!.list.some((u) => u.id === kim.p.id), false, 'kicked: gone from the list');
+  } finally {
+    s.cleanup();
   }
 });

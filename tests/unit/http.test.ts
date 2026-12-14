@@ -7,6 +7,7 @@ import WebSocket from 'ws';
 import { ClientChannel } from '../../packages/client/src/secure-channel.ts';
 import {
   AUTH_TEXT,
+  AUTHOR_COLORS,
   CLOSE_BAD_KEY,
   decodeFrame,
   fromBase64Url,
@@ -138,6 +139,11 @@ test('join flow, editor gate, admin API and WebSocket handshake', async () => {
     assert.match(cookie, /^rc_sid=/);
     assert.match(r.headers.get('set-cookie')!, /HttpOnly; SameSite=Strict/);
     assert.equal((await fetch(`${base}/api/join`, { method: 'POST', body: JSON.stringify({ token: 'bad', name: 'x' }) })).status, 403);
+    // the colour saved by the join page is used when free
+    const wanted = AUTHOR_COLORS.find((c) => !host.auth.all().some((p) => p.color === c))!;
+    r = await fetch(`${base}/api/join`, { method: 'POST', body: JSON.stringify({ token, name: '박지훈', color: wanted }) });
+    assert.equal(r.status, 200);
+    assert.equal(host.auth.all().find((p) => p.name === '박지훈')!.color, wanted);
 
     r = await fetch(`${base}/edit/`, { headers: { cookie } });
     assert.equal(r.status, 200);
@@ -156,7 +162,7 @@ test('join flow, editor gate, admin API and WebSocket handshake', async () => {
     r = await fetch(`${base}/api/admin/state`, { headers: { cookie: hostCookie } });
     const state = (await r.json()) as { ok: boolean; users: Array<{ name: string; role: string }>; invite: { url: string } };
     assert.equal(state.ok, true);
-    assert.deepEqual(state.users.map((u) => [u.name, u.role]).sort(), [['김민수', 'editor'], ['호스트', 'host']]);
+    assert.deepEqual(state.users.map((u) => [u.name, u.role]).sort(), [['김민수', 'editor'], ['박지훈', 'editor'], ['호스트', 'host']]);
     const inviteKey = host.auth.inviteInfo().key;
     assert.match(state.invite.url, new RegExp(`/j/${token}#k=${inviteKey}$`));
     assert.match(host.hostUrl, new RegExp(`#k=${host.auth.hostKey}$`));

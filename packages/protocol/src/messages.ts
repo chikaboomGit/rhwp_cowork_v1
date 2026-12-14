@@ -50,6 +50,8 @@ export type ClientMsg =
   | { t: 'save' }
   /** The client cannot answer a snapshotRequest (export failed). */
   | { t: 'snapshotError'; reqId: string; error: string }
+  /** Change my display name and / or author colour (one of AUTHOR_COLORS). */
+  | { t: 'profile'; name?: string; color?: string }
   | { t: 'ping' };
 
 export type ServerMsg =

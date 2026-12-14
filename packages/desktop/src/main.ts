@@ -34,6 +34,7 @@ import {
 import { DocStore, startHost, type HostSession } from '../../server/src/index.ts';
 import { joinUrlOf, PROTOCOL } from './links.ts';
 import { fontFile, fontNames, listFonts } from './fonts.ts';
+import { loadProfile, saveProfile } from './profile.ts';
 import { headKind, hexHead, importViaHangul, KNOWN_DRM_POPUP, leftOpenReason, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
 // rhwp's own blank document (what rhwp-studio's "new document" uses), bundled into main.cjs:
 // no .hwp file is unpacked to disk, where a DRM agent could encrypt it.
@@ -97,6 +98,8 @@ const joinDir = () => resourcePath('join-page');
 const startPage = () => join(app.getAppPath(), 'start', 'start.html');
 const sessionsRoot = () => join(app.getPath('userData'), 'sessions');
 const recentFile = () => join(app.getPath('userData'), 'recent.json');
+/** Display name and author colour used last time (profile.ts). */
+const profileFile = () => join(app.getPath('userData'), 'profile.json');
 /** The exe participants download from the join page (the portable exe itself). */
 const appExe = () => process.env.PORTABLE_EXECUTABLE_FILE ?? (app.isPackaged ? process.execPath : undefined);
 
@@ -326,6 +329,8 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
       port: settings.port,
       tokenTtlMs: settings.inviteMinutes * 60_000,
       maxParticipants: settings.maxParticipants,
+      hostName: loadProfile(profileFile()).name,
+      hostColor: loadProfile(profileFile()).color,
       log: (line) => console.log(`[host] ${line}`),
     });
   } catch (err) {
@@ -674,6 +679,9 @@ function registerIpc(): void {
   });
   // installed fonts for the editor (fonts.ts): the list, and the faces of that list by number
   const fontId = (id: unknown) => (typeof id === 'number' && Number.isInteger(id) && id >= 0 ? id : -1);
+  // name and colour of this PC, for the join page and the editor (any host)
+  ipcMain.handle('profile:get', (e) => (fromEditor(e) && !fromStartPage(e) ? loadProfile(profileFile()) : {}));
+  ipcMain.handle('profile:set', (e, change: unknown) => (fromEditor(e) && !fromStartPage(e) ? saveProfile(profileFile(), change) : {}));
   ipcMain.handle('fonts:list', (e) => (fromEditor(e) && !fromStartPage(e) ? listFonts() : []));
   ipcMain.handle('fonts:names', (e, id: unknown) => (fromEditor(e) && !fromStartPage(e) ? fontNames(fontId(id)) : null));
   ipcMain.handle('fonts:file', (e, id: unknown) => (fromEditor(e) && !fromStartPage(e) ? fontFile(fontId(id)) : null));

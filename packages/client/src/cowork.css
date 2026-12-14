@@ -273,3 +273,56 @@
 .rc-busy-steps li[data-state='active'] { font-weight: 600; }
 .rc-busy-steps li[data-state='todo'] { color: #999; }
 .rc-busy-detail { color: #444; margin-top: 6px; }
+
+/* "my name and colour" box (share-panel.ts openProfile) */
+.rc-profile {
+  width: 340px;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  margin-bottom: 6px;
+  z-index: 1;
+}
+
+.rc-profile h4 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.rc-name {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  padding: 3px 6px;
+}
+
+.rc-swatches {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+  margin: 8px 0 4px;
+}
+
+.rc-swatch {
+  height: 24px;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.rc-swatch.rc-on {
+  outline: 2px solid #111827;
+  outline-offset: 1px;
+}
+
+.rc-swatch:disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}

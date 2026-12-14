@@ -25,12 +25,13 @@ import {
 } from './rhwp-adapter.ts';
 import { CoworkSession, type EditorPort } from './session.ts';
 import { takeSessionKey } from './secure-channel.ts';
+import { loadSavedProfile, saveProfile, type ShellProfile } from './profile-store.ts';
 import { SharePanel } from './share-panel.ts';
 
 declare global {
   interface Window {
     /** Exposed by the desktop app's preload script. */
-    rhwpCoworkShell?: { version: string; setTitle?(title: string): void; onShellKey?(cb: (key: string) => void): void; fonts?: ShellFonts };
+    rhwpCoworkShell?: { version: string; setTitle?(title: string): void; onShellKey?(cb: (key: string) => void): void; fonts?: ShellFonts; profile?: ShellProfile };
   }
 }
 
@@ -223,6 +224,10 @@ async function boot(): Promise<void> {
         updateInput();
         break;
       case 'ready': {
+        // the first colour given to this PC is kept for next time (a chosen one is saved by the panel)
+        void loadSavedProfile().then((saved) => {
+          if (!saved.color) saveProfile({ color: e.you.color });
+        });
         const title = `${e.doc.name} — rhwp 공동편집`;
         document.title = title;
         window.rhwpCoworkShell?.setTitle?.(title);

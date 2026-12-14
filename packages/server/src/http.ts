@@ -2,7 +2,7 @@
 //
 //   GET  /j/<token>             join page (ES5, works in IE11 to show guidance)
 //   GET  /api/invite/<token>    invite status for the join page
-//   POST /api/join              {token, name} -> personal session cookie
+//   POST /api/join              {token, name, color?} -> personal session cookie
 //   GET  /host?key=<adminKey>   loopback only: the host editor window signs in
 //   GET  /edit/...              editor (session cookie required)
 //   GET  /ws                    WebSocket (session cookie + same-origin required), encrypted with the
@@ -43,6 +43,8 @@ export interface HttpOptions {
   appExePath?: string;
   /** Name shown in the host's notices / logs. */
   hostName?: string;
+  /** The host's author colour (kept if it is one of AUTHOR_COLORS). */
+  hostColor?: string;
   maxPayloadBytes?: number;
   /** Close a connection whose send buffer grows beyond this (slow client). */
   maxBufferedBytes?: number;
@@ -350,7 +352,7 @@ export class CoworkHttp {
       return json(res, 400, { ok: false, reason: 'bad-request' });
     }
     const token = typeof body.token === 'string' ? body.token : '';
-    const r = this.hub.auth.join(token, body.name, clientIp(req));
+    const r = this.hub.auth.join(token, body.name, clientIp(req), body.color);
     if (!r.ok) return json(res, r.reason === 'rate-limited' ? 429 : 403, { ok: false, reason: r.reason });
     this.log(`join ${r.participant.name} (${r.participant.ip})`);
     json(res, 200, { ok: true, redirect: '/edit/' }, { 'Set-Cookie': sessionCookie(r.participant.sessionId) });
@@ -359,7 +361,7 @@ export class CoworkHttp {
   private hostSignIn(req: IncomingMessage, res: ServerResponse, url: URL): void {
     const key = url.searchParams.get('key') ?? '';
     if (!isLoopback(req) || !safeEqual(key, this.hub.auth.adminKey)) return send(res, 403, 'forbidden');
-    const p = this.hub.auth.joinHost(this.opts.hostName ?? '호스트', clientIp(req));
+    const p = this.hub.auth.joinHost(this.opts.hostName ?? '호스트', clientIp(req), this.opts.hostColor);
     redirect(res, '/edit/', { 'Set-Cookie': sessionCookie(p.sessionId) });
   }
 

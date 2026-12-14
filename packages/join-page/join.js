@@ -52,6 +52,21 @@
   var keyFrag = /^#k=[A-Za-z0-9_-]{43}$/.test(window.location.hash) ? window.location.hash : '';
   var desktop = query('shell') === 'desktop' || /rhwp-cowork/i.test(navigator.userAgent);
   var supported = editorSupported();
+  // Name and colour used last time: the desktop app keeps them for every host, a browser per host address.
+  var shellProfile = window.rhwpCoworkShell && window.rhwpCoworkShell.profile ? window.rhwpCoworkShell.profile : null;
+  var savedColor = '';
+
+  function stored(key) {
+    try { return window.localStorage.getItem(key) || ''; } catch (e) { return ''; }
+  }
+
+  function loadSaved(done) {
+    var local = { name: stored('rhwp-cowork-name'), color: stored('rhwp-cowork-color') };
+    if (!shellProfile) { done(local); return; }
+    shellProfile.get().then(function (p) {
+      done({ name: (p && p.name) || local.name, color: (p && p.color) || local.color });
+    }, function () { done(local); });
+  }
 
   if (!token) {
     text('doc', '문서를 공유한 분에게 받은 참여 링크로 접속하세요.');
@@ -94,10 +109,11 @@
       return;
     }
     show('form');
-    var saved = '';
-    try { saved = window.localStorage.getItem('rhwp-cowork-name') || ''; } catch (e) { saved = ''; }
-    $('name').value = saved;
-    $('name').focus();
+    loadSaved(function (saved) {
+      if (!$('name').value) $('name').value = saved.name;
+      savedColor = saved.color;
+      $('name').focus();
+    });
   });
 
   var REASONS = {
@@ -105,7 +121,8 @@
     'expired': '링크 사용 기간이 지났습니다.',
     'full': '참여 인원이 가득 찼습니다.',
     'rate-limited': '잠시 후 다시 시도하세요.',
-    'bad-name': '표시 이름을 입력하세요.'
+    'bad-name': '표시 이름을 입력하세요.',
+    'name-taken': '같은 이름의 참여자가 있습니다. 다른 이름을 쓰세요.'
   };
 
   $('form').onsubmit = function (ev) {
@@ -118,9 +135,12 @@
     }
     $('go').disabled = true;
     hide('error');
-    request('POST', '/api/join', { token: token, name: name }, function (status, data) {
+    var body = { token: token, name: name };
+    if (savedColor) body.color = savedColor;
+    request('POST', '/api/join', body, function (status, data) {
       if (data && data.ok) {
         try { window.localStorage.setItem('rhwp-cowork-name', name); } catch (e) { /* ignore */ }
+        if (shellProfile) shellProfile.set({ name: name });
         window.location.href = (data.redirect || '/edit/') + keyFrag;
         return;
       }

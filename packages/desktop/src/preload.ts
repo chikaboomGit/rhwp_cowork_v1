@@ -1,5 +1,5 @@
 // Minimal API for pages in the app windows (sandboxed preload, bundled to CommonJS).
-// Editor pages (from the host) get the version and a title setter only; the local
+// Editor pages (from the host) get the version, a title setter, fonts and the saved name/colour; the local
 // start page also gets the start actions (the main process re-checks the sender).
 
 import { contextBridge, ipcRenderer } from 'electron';
@@ -21,6 +21,12 @@ contextBridge.exposeInMainWorld('rhwpCoworkShell', {
           list: () => ipcRenderer.invoke('fonts:list'),
           names: (id: number) => ipcRenderer.invoke('fonts:names', Number(id)),
           file: (id: number) => ipcRenderer.invoke('fonts:file', Number(id)),
+        },
+        /** Display name and author colour used last time on this PC (checked again in the main process). */
+        profile: {
+          get: () => ipcRenderer.invoke('profile:get'),
+          set: (p: { name?: string; color?: string }) =>
+            ipcRenderer.invoke('profile:set', { name: typeof p?.name === 'string' ? p.name : undefined, color: typeof p?.color === 'string' ? p.color : undefined }),
         },
       }),
   ...(isStartPage
