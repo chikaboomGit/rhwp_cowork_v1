@@ -141,6 +141,9 @@
 - **digest**: 해시 API는 없습니다. 내보낸 바이트는 환경에 따라 달라질 수 있으므로 쓰지 않습니다.
   - **결정**: digest = SHA-256(`getTextFileUnicode()` + `getStructure(...)` 같은 텍스트·구조 덤프). 정확한 조합은 **확인 필요**합니다.
 - **내보내기**: `exportHwp()` / `exportHwpx()`. 내보내기 직전 `wasm.onBeforeExport` 훅이 있습니다.
+- **저장 형식(0.6.0~)**: 호스트가 쓰는 파일([저장]·확인본)은 항상 HWPX입니다(`SAVE_FORMAT`). 편집기에 HWPX 스냅숏을 요청하고, 세션 base는 원본 형식 그대로 둡니다.
+  - studio의 [다른 이름으로 저장](`file:save-as`)은 편집기 안 문서 형식을 따르므로(`chooseSaveAsFormat`), HWP 원본·빈 문서 템플릿·한글 가져오기에서는 저장 창에 `.hwp`만 나왔습니다. 0.6.1부터 `main.ts`의 `beforeCommand`가 `file:save-as-hwpx`로 돌립니다. [HWP 형식으로 저장...](`file:save-as-hwp`)은 그대로입니다.
+  - **검증**: e2e(`Ctrl+Shift+S` 뒤 저장 창 형식이 `.hwpx`만인지; 수정 전 코드에서는 `.hwp`만으로 실패). 직원 PC 0.6.1에서 `.hwpx`로 저장됨을 확인했습니다(2026-12-15).
 
 ### 9-1. 보안(DRM) 문서: 한컴 한글에서 가져오기 (0.4.0)
 
@@ -225,6 +228,7 @@
     - 그래서 `hancomFontDirs()`가 `Program Files [(x86)]\Hnc\<제품>[\<버전>]\Shared\TTF`(새 제품 먼저)를 Windows 글꼴 폴더보다 **먼저** 읽고, `collectFaces()`는 같은 PostScript 이름이 다시 나오면 건너뜁니다. 한글이 쓰는 파일이 이기도록 한 사용자 결정입니다(2026-12-15).
     - studio는 감지 결과를 저장해 두고 다시 감지하지 않습니다. 그래서 어댑터가 전용 프로그램 글꼴 목록의 요약값(`rhwp-cowork-font-list`, PostScript 이름의 FNV-1a)을 저장해 둡니다. 값이 바뀌면 편집기를 띄운 뒤 뒤에서 다시 감지하고, studio의 [로컬 글꼴 재감지]와 같은 이벤트(`source: 'options-dialog'`)로 다시 그립니다.
     - 브라우저 참여자의 `local()` 확인으로는 한컴 폴더에만 있는 글꼴을 찾지 못합니다(**미확인**: Windows에서 실측하지 않음).
+    - **검증(2026-12-15)**: 직원 PC(한컴오피스 2022)에서 0.6.1 전용 프로그램으로 HY울릉도M이 한글 2022처럼 굵게 보였습니다(0.6.0까지는 얇게 보임). 단위 테스트 `tests/unit/fonts.test.ts`(한컴 폴더 찾기 순서, 같은 이름이면 한컴 쪽).
   - **검증**: 실제 Electron 45.7.0(Linux, `--ozone-platform=headless`)을 참여자(`http://192.168.x.x`)와 호스트(`127.0.0.1`)로 띄웠습니다. 두 경우 모두 설치 글꼴이 감지되었고(2711개) 본문에 그 글꼴로 그려졌습니다. 이름이 한글인 시험 글꼴(`시험울릉도M`/`SihumWulM`)도 같았습니다. 이전 방식은 참여자에서 감지 자체가 되지 않았습니다. 단위 테스트 `tests/unit/fonts.test.ts`.
   - 화면 없는 Electron에서는 창 크기가 0이라 첫 쪽을 그리지 못합니다. 자동화할 때는 CDP로 뷰포트를 지정합니다.
 
