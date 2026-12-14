@@ -32,7 +32,7 @@ import {
 import { DocStore, startHost, type HostSession } from '../../server/src/index.ts';
 import { joinUrlOf, PROTOCOL } from './links.ts';
 import { fontFile, fontNames, listFonts } from './fonts.ts';
-import { headKind, hexHead, importViaHangul, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
+import { headKind, hexHead, importViaHangul, KNOWN_DRM_POPUP, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
 // rhwp's own blank document (what rhwp-studio's "new document" uses), bundled into main.cjs:
 // no .hwp file is unpacked to disk, where a DRM agent could encrypt it.
 import BLANK_TEMPLATE from '../../../vendor/rhwp/saved/blank2010.hwp';
@@ -55,9 +55,11 @@ interface Settings {
   finalOnEnd: boolean;
   /** Offer to take DRM-encrypted documents from the Hangul program (Windows, hangul-import.ts). */
   hangulImport: boolean;
+  /** Close the Fasoo popup confirmed to be a DRM bug (KNOWN_DRM_POPUP) during the Hangul import. */
+  dismissDrmPopup: boolean;
 }
 
-const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false, finalOnEnd: true, hangulImport: true };
+const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false, finalOnEnd: true, hangulImport: true, dismissDrmPopup: true };
 
 /** Folder of the portable exe (settings file lives next to it), else the user data folder. */
 function settingsPath(): string {
@@ -75,6 +77,7 @@ function loadSettings(): Settings {
     s.maxParticipants = num(s.maxParticipants, DEFAULTS.maxParticipants, 1, 200);
     s.finalOnEnd = s.finalOnEnd !== false;
     s.hangulImport = s.hangulImport !== false;
+    s.dismissDrmPopup = s.dismissDrmPopup !== false;
     return s;
   } catch {
     return { ...DEFAULTS };
@@ -366,6 +369,10 @@ function bringToFront(win: BrowserWindow | null): void {
  * (hangul-import.ts). Returns the document, null when the user cancelled or it failed (the user has been
  * told), undefined when the import does not apply (not Windows, turned off, a readable file).
  */
+function hangulOpts() {
+  return { dismissPopup: settings.dismissDrmPopup ? KNOWN_DRM_POPUP : null };
+}
+
 async function takeFromHangul(doc: string): Promise<Uint8Array | null | undefined> {
   if (process.platform !== 'win32' || !settings.hangulImport || !needsHangulImport(doc)) return undefined;
   showStart();
@@ -381,7 +388,7 @@ async function takeFromHangul(doc: string): Promise<Uint8Array | null | undefine
       '이 프로그램은 암호화된 파일을 직접 읽을 수 없습니다. 이 PC의 한글 프로그램으로 문서를 열어 내용을 가져올 수 있습니다.',
       '',
       '· 한글 창이 열렸다가 가져온 뒤 닫힙니다. 한글에 이미 열려 있던 문서는 그대로 둡니다.',
-      '· 한글이나 보안 프로그램의 확인 창·알림이 뜨면 직접 확인해 주세요.',
+      '· 가져오는 동안 뜨는 보안 프로그램의 "사용할 수 없는 기능" 알림 창(보안 프로그램 오류로 확인됨)은 자동으로 닫습니다. 그 밖의 확인 창·암호 입력 창이 뜨면 직접 확인해 주세요.',
       '· 원본 파일은 바뀌지 않습니다. 공동편집 내용은 같은 폴더의 _공동편집.json 파일에 저장됩니다.',
     ].join('\n'),
     buttons: ['한글로 열어 가져오기', '취소'],
@@ -392,7 +399,7 @@ async function takeFromHangul(doc: string): Promise<Uint8Array | null | undefine
   setBusy('한글에서 문서를 가져오는 중입니다…\n한글이나 보안 프로그램의 확인 창이 뜨면 직접 확인해 주세요.');
   let r: HangulImportResult;
   try {
-    r = await importViaHangul(doc);
+    r = await importViaHangul(doc, hangulOpts());
   } finally {
     setBusy(null);
   }
@@ -425,7 +432,7 @@ async function hangulCheck(doc: string | null): Promise<number> {
   if (process.platform !== 'win32') {
     lines.push('', '결과: Windows에서만 점검할 수 있습니다.');
   } else {
-    const r = await importViaHangul(doc);
+    const r = await importViaHangul(doc, hangulOpts());
     ok = r.bytes !== null;
     lines.push('', '진행 기록:', ...stepReport(r.out), '');
     lines.push(r.bytes ? `결과: 성공 — HWP ${r.bytes.length.toLocaleString('ko-KR')}바이트, 머리 ${hexHead(r.bytes)}` : `결과: 실패 — ${r.error}`);

@@ -10,9 +10,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  BOOTSTRAP,
+  compactScript,
   describeHangulError,
   HANGUL_SCRIPT,
+  hangulEnv,
   headKind,
+  KNOWN_DRM_POPUP,
   needsHangulImport,
   parseHangulOutput,
   powershellArgs,
@@ -48,16 +52,37 @@ test('only encrypted-looking .hwp/.hwpx files need Hangul', () => {
   }
 });
 
-test('the script is ASCII and fits the Windows command line', () => {
+test('the script is ASCII, travels in the environment and the command line stays short', () => {
   assert.doesNotMatch(HANGUL_SCRIPT, /[^\x00-\x7f]/);
   const args = powershellArgs();
-  assert.ok(args.join(' ').length + 80 < 32767, `command line too long: ${args.join(' ').length}`);
-  // the encoded command is the script, UTF-16LE
-  assert.equal(Buffer.from(args.at(-1) ?? '', 'base64').toString('utf16le'), HANGUL_SCRIPT);
+  // the encoded command is only the bootstrap (UTF-16LE); the script is in RHWP_HANGUL_SCRIPT
+  assert.equal(Buffer.from(args.at(-1) ?? '', 'base64').toString('utf16le'), BOOTSTRAP);
+  assert.ok(args.join(' ').length < 1000);
+  const env = hangulEnv('C:\\docs\\a.hwp', 120);
+  assert.equal(env.RHWP_HANGUL_SCRIPT, compactScript());
+  // one environment variable holds 32767 characters at most: keep room for changes
+  assert.ok(compactScript().length < 28000, `script too long: ${compactScript().length}`);
   // no forbidden Hangul calls in the script itself
   for (const bad of ["'Save'", "'SaveAs'", "'Open'", 'DispatchEx', 'RegisterModule', 'MovePos', 'Clipboard']) {
     assert.ok(!HANGUL_SCRIPT.includes(bad), bad);
   }
+});
+
+test('the DRM popup phrase: passed by environment, exact, never shown by this app', () => {
+  assert.equal(KNOWN_DRM_POPUP, '보안 정책상 사용할 수 없는 기능입니다');
+  assert.equal(hangulEnv('a.hwp', 120).RHWP_HANGUL_POPUP_TEXT, KNOWN_DRM_POPUP);
+  assert.equal(hangulEnv('a.hwp', 120, null).RHWP_HANGUL_POPUP_TEXT, undefined);
+  // the watcher closes windows showing the phrase: this app's own messages must never contain it
+  const own = parseHangulOutput('');
+  const codes = ['language-mode', 'add-type', 'rot', 'launch', 'timeout', 'activate', 'export', 'empty', 'other'];
+  for (const code of codes) {
+    own.error = { code, message: 'm', hresult: '0x80004005', detail: 'd' };
+    assert.ok(!describeHangulError(own).includes(KNOWN_DRM_POPUP), code);
+  }
+  assert.ok(HANGUL_SCRIPT.includes('$env:RHWP_HANGUL_POPUP_TEXT'));
+  // closing only: WM_CLOSE (0x0010) is the one message posted, no button clicks (BM_CLICK 0x00F5)
+  assert.ok(HANGUL_SCRIPT.includes('PostMessage(h, 0x0010,'));
+  assert.ok(!/BM_CLICK|0x00F5|SendInput|keybd_event|mouse_event/i.test(HANGUL_SCRIPT));
 });
 
 test('output parsing', () => {
@@ -91,6 +116,7 @@ const FAKE = String.raw`
 $global:RhwpLog = New-Object System.Collections.ArrayList
 $global:spec = $env:RHWP_FAKE_SPEC | ConvertFrom-Json
 $global:W = @{ inst = New-Object System.Collections.ArrayList; launched = $false; polls = 0 }
+if ($env:RHWP_FAKE_POPUP) { $global:RhwpFakePopup = @{ Closed = [int]$env:RHWP_FAKE_POPUP } }
 function global:New-FakeInst([string]$name) {
   $h = @{ type = 'hwp'; id = $name; quit = $false; busy = [int]$spec.busy }
   $h.docs = @{ type = 'docs'; id = $name; list = New-Object System.Collections.ArrayList; active = $null }
@@ -123,6 +149,7 @@ $global:RhwpFakeRot = {
       foreach ($x in $W.inst) { if ($x.id -eq $spec.launch.instance) { $h = $x } }
       if (-not $h) { $h = New-FakeInst $spec.launch.instance }
       $h.docs.active = Add-FakeDoc $h $spec.launch.doc
+      if ($spec.launch.alsoOpens) { [void](Add-FakeDoc $h $spec.launch.alsoOpens) }
     }
   }
   foreach ($h in $W.inst) { if (-not $h.quit) { $h.id; $h } }
@@ -140,7 +167,10 @@ $global:RhwpFakeCom = {
   }
   if ($t -eq 'hwp' -and $name -eq 'Quit') { $o.quit = $true; return $null }
   if ($t -eq 'docs' -and $name -eq 'Count') { return $o.list.Count }
-  if ($t -eq 'docs' -and $name -eq 'Item') { return $o.list[[int]$a[0]] }
+  if ($t -eq 'docs' -and $name -eq 'Item') {
+    if ($spec.itemFails) { throw (New-Object System.Runtime.InteropServices.COMException 'Member not found', -2147352573) }
+    return $o.list[[int]$a[0]]
+  }
   if ($t -eq 'docs' -and $name -eq 'Active_XHwpDocument') { return $o.active }
   if ($t -eq 'doc' -and $name -eq 'FullName') { return $o.full }
   if ($t -eq 'doc' -and $name -eq 'DocumentID') { return $o.did }
@@ -195,16 +225,21 @@ interface FakeResult {
   inst: { name: string; quit: boolean; docs: string[]; active: string | null }[];
 }
 
-function runFake(spec: unknown, path = '/docs/a.hwp'): FakeResult {
+function runFake(spec: unknown, path = '/docs/a.hwp', extraEnv: Record<string, string> = {}): FakeResult {
   const dir = mkdtempSync(join(tmpdir(), 'rhwp-hangul-ps-'));
   try {
     const script = join(dir, 'run.ps1');
-    writeFileSync(script, FAKE + HANGUL_SCRIPT + EPILOGUE);
+    // the script as it is sent: in RHWP_HANGUL_SCRIPT, run by the bootstrap (read from a file here, so that
+    // Docker does not need the multi-line value on its command line)
+    writeFileSync(join(dir, 'script.txt'), compactScript());
+    const load = "$env:RHWP_HANGUL_SCRIPT = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'script.txt'))";
+    writeFileSync(script, `${FAKE}\n${load}\n${BOOTSTRAP}\n${EPILOGUE}`);
     const stdout = runner!(script, dir, {
       RHWP_FAKE_SPEC: JSON.stringify(spec),
       RHWP_HANGUL_PATH: path,
       RHWP_HANGUL_TIMEOUT: '2',
       RHWP_HANGUL_POLL_MS: '50',
+      ...extraEnv,
     });
     const fake = stdout.split(/\r?\n/).find((l) => l.startsWith('@@FAKE '));
     assert.ok(fake, `no fake state in output:\n${stdout}`);
@@ -239,6 +274,25 @@ test('fake Hangul: a closed file is opened, taken, closed and the new Hangul qui
   const cleanup = r.out.steps.find((s) => s.step === 'cleanup');
   assert.equal(cleanup?.closed, true);
   assert.equal(cleanup?.quit, true);
+  assert.ok(!r.out.steps.some((s) => s.step === 'popup'), 'no phrase given: no popup watcher');
+});
+
+test('fake Hangul: with a phrase the popup watcher runs through the cleanup and reports what it closed', { skip }, () => {
+  const r = runFake(
+    {
+      instances: [],
+      launch: { appearAfter: 1, instance: '!HwpObject.120.11', doc: { full: '/docs/a.hwp', id: 1, modified: false } },
+      data: DATA,
+    },
+    '/docs/a.hwp',
+    { RHWP_HANGUL_POPUP_TEXT: 'POPUP-A; POPUP-B', RHWP_FAKE_POPUP: '2' },
+  );
+  assert.equal(r.out.error, null, JSON.stringify(r.out.error));
+  assert.deepEqual([...r.out.data!], [...DOC]);
+  const names = r.out.steps.map((s) => s.step);
+  assert.equal(r.out.steps.find((s) => s.step === 'popup')?.closed, 2);
+  assert.ok(names.indexOf('popup') > names.indexOf('cleanup'), names.join(','));
+  assert.deepEqual(r.inst, [{ name: '!HwpObject.120.11', quit: true, docs: [], active: null }]);
 });
 
 test('fake Hangul: an open background tab is read, the user tab comes back, nothing is closed', { skip }, () => {
@@ -308,4 +362,44 @@ test('fake Hangul: failures are reported and clean up', { skip }, () => {
   assert.equal(refused.out.data, null);
   assert.ok(refused.log.includes('doc.Close(False)')); // the document it opened is closed again
   assert.deepEqual(refused.inst[0]?.docs, []);
+});
+
+test('fake Hangul: a path written differently is matched by a single new document of that file name', { skip }, () => {
+  const r = runFake({
+    instances: [{ name: '!HwpObject.120.100', active: 0, docs: [{ full: '/old/a.hwp', id: 1, modified: false }] }],
+    launch: { appearAfter: 1, instance: '!HwpObject.120.100', doc: { full: '/mnt/share/A.HWP', id: 2, modified: false } },
+    data: DATA,
+  });
+  assert.equal(r.out.error, null, JSON.stringify(r.out.error));
+  assert.equal(r.out.steps.find((s) => s.step === 'appeared')?.matchedBy, 'name');
+  assert.deepEqual(r.inst[0]?.docs, ['/old/a.hwp'], 'the old same-name document is not taken, the new one is closed');
+
+  // two new candidates: no guess, the wait reports what it sees
+  const two = runFake({
+    instances: [],
+    launch: {
+      appearAfter: 1,
+      instance: '!HwpObject.120.7',
+      doc: { full: '/x/a.hwp', id: 1, modified: false },
+      alsoOpens: { full: '/y/a.hwp', id: 2, modified: false },
+    },
+    data: DATA,
+  });
+  assert.equal(two.out.error?.code, 'timeout');
+  const waiting = two.out.steps.filter((s) => s.step === 'waiting');
+  assert.ok(waiting.some((s) => s.documents === 2 && s.newDocuments === 2 && s.sameName === 2), JSON.stringify(waiting));
+  assert.ok(!two.log.some((l) => l.startsWith('hwp.GetTextFile') || l.startsWith('doc.Close')));
+});
+
+test('fake Hangul: a failing call while waiting shows up in the report', { skip }, () => {
+  const r = runFake({
+    instances: [],
+    launch: { appearAfter: 1, instance: '!HwpObject.120.8', doc: { full: '/docs/a.hwp', id: 1, modified: false } },
+    data: DATA,
+    itemFails: true,
+  });
+  assert.equal(r.out.error?.code, 'timeout');
+  const waiting = r.out.steps.filter((s) => s.step === 'waiting');
+  assert.ok(waiting.some((s) => s.instances === 1 && String(s.error).startsWith('Item 0x80020003')), JSON.stringify(waiting));
+  assert.ok(stepReport(r.out).some((l) => l.includes('waiting') && l.includes('error=Item 0x80020003')));
 });

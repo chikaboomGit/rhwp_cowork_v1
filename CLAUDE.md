@@ -20,7 +20,12 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
 - DRM-encrypted documents are taken from the Hangul program (`packages/desktop/src/hangul-import.ts`, rules from
   `docs/hwp_lesson_learn/README.md`): open with ShellExecute, attach through the ROT, `GetTextFile("HWP","")`; never COM Open(),
   Save/SaveAs, clipboard or temp document files, never click security dialogs; close only what it opened and left unmodified.
-  The PowerShell script stays ASCII and must keep passing `tests/unit/hangul-import.test.ts` (fake Hangul, needs pwsh or Docker).
+  Single exception: the Fasoo popup `KNOWN_DRM_POPUP` ("보안 정책상 사용할 수 없는 기능입니다"), which the security team and Fasoo
+  confirmed to be a DRM bug (2026-12-14), is closed with WM_CLOSE while the import runs (exact phrase only, no buttons;
+  setting `dismissDrmPopup`). Do not widen it to other dialogs or shorter phrases without the user's confirmation.
+  The PowerShell script stays ASCII (Korean text reaches it through environment variables) and must keep passing
+  `tests/unit/hangul-import.test.ts` (fake Hangul, needs pwsh or Docker). It travels in the environment variable
+  `RHWP_HANGUL_SCRIPT` (run by a one-line `-EncodedCommand`), since it no longer fits the command line.
 
 ## Layout
 - `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.

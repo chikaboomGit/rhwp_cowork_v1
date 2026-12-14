@@ -9,7 +9,9 @@
 //
 // Rules taken over from the lessons document:
 //   - no COM Open() / hidden DispatchEx (they stop at Hangul's security confirmation), no RegisterModule
-//   - security dialogs are never clicked by the tool: the user answers them (we wait up to two minutes)
+//   - security dialogs are never clicked by the tool: the user answers them (we wait up to two minutes).
+//     One exception, KNOWN_DRM_POPUP below: a Fasoo popup the security team and Fasoo confirmed (2026-12-14)
+//     to be a DRM bug is closed (WM_CLOSE only, exact phrase only, while the import runs; setting dismissDrmPopup)
 //   - Hangul never saves (no Save/SaveAs), no clipboard, no temporary document files
 //   - objects from the ROT are dynamic IDispatch: every argument is passed explicitly (Close(False) ...)
 //   - a tab is activated only when it is not the active one, and the previous tab is activated again
@@ -18,8 +20,8 @@
 //   - the report (steps) has numbers and flags only, never document text or names
 //
 // The bridge is Windows PowerShell 5.1 (on every Windows 10, no Python needed) with a few lines of C#
-// (Add-Type) for the running object table. The script is ASCII only and goes in -EncodedCommand; the
-// document path goes in an environment variable (no quoting). Results come back on stdout as
+// (Add-Type) for the running object table. The script is ASCII only and goes in an environment variable, run by
+// a one-line -EncodedCommand (BOOTSTRAP); the document path goes in an environment variable too (no quoting). Results come back on stdout as
 // `@@RHWP <kind> <json>` lines, the document as one `@@RHWP data <base64>` line.
 
 import { spawn } from 'node:child_process';
@@ -64,6 +66,15 @@ export function needsHangulImport(path: string, head: Uint8Array | null = readHe
 // ------------------------------------------------------------------ script
 
 /**
+ * The message of the Fasoo popup that appears when the document is taken from Hangul (GetTextFile) and when it is
+ * closed, although the read works. The security team and Fasoo confirmed on 2026-12-14 that this popup is a DRM bug,
+ * not a security control; the import closes it (WM_CLOSE) while it runs. Full phrase on purpose: a shorter one such
+ * as "보안 정책" would also match this app's own error messages. It reaches the ASCII script through
+ * RHWP_HANGUL_POPUP_TEXT.
+ */
+export const KNOWN_DRM_POPUP = '보안 정책상 사용할 수 없는 기능입니다';
+
+/**
  * The PowerShell side. ASCII only (Windows PowerShell 5.1), C# 5 only (5.1 compiles Add-Type with the
  * .NET Framework compiler). Reads $env:RHWP_HANGUL_PATH and $env:RHWP_HANGUL_TIMEOUT (seconds).
  */
@@ -73,7 +84,7 @@ export const HANGUL_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
-$ctx = @{ t0 = [Environment]::TickCount; match = $null; prevActive = $null; switched = $false; opened = $false; newInstance = $false; done = $false }
+$ctx = @{ t0 = [Environment]::TickCount; match = $null; prevActive = $null; switched = $false; opened = $false; newInstance = $false; done = $false; call = ''; matchedBy = ''; popup = $false }
 
 function Out-Line([string]$kind, $obj) {
   $json = ConvertTo-Json -InputObject $obj -Compress -Depth 3
@@ -97,15 +108,15 @@ function Fail([string]$code, [string]$message, $err) {
   Out-Line 'error' $o
   throw 'RHWP_FAIL'
 }
-# Late-bound IDispatch calls (objects from the ROT are dynamic Dispatch: pass every argument).
+# Late-bound IDispatch calls, made in C# (RhwpRot.Invoke): objects from the ROT are dynamic Dispatch, every
+# argument is passed. Calls go as DISPATCH_METHOD|DISPATCH_PROPERTYGET like pywin32 does (Item(i) may be a property).
 # Hangul refuses calls while it is busy (starting, showing a dialog): RPC_E_CALL_REJECTED / RPC_E_SERVERCALL_RETRYLATER
 function Com($o, [string]$name, [string]$kind, [object[]]$a) {
-  $flags = [Reflection.BindingFlags]::InvokeMethod
-  if ($kind -eq 'get') { $flags = [Reflection.BindingFlags]::GetProperty }
+  $ctx.call = $name
   for ($i = 1; ; $i++) {
     try {
       if ($global:RhwpFakeCom -and $o -is [hashtable]) { return ,(& $global:RhwpFakeCom $o $name $kind $a) }
-      return ,($o.GetType().InvokeMember($name, $flags, $null, $o, $a))
+      return ,([RhwpRot]::Invoke($o, $name, ($kind -eq 'get'), $a))
     } catch {
       $hr = (Inner $_).HResult
       if ($i -ge 20 -or ($hr -ne -2147418111 -and $hr -ne -2147417846)) { throw }
@@ -117,13 +128,41 @@ function Norm([string]$p) {
   if (-not $p) { return '' }
   try { return [IO.Path]::GetFullPath($p).ToLowerInvariant() } catch { return $p.ToLowerInvariant() }
 }
+function Leaf([string]$p) {
+  if (-not $p) { return '' }
+  $i = $p.LastIndexOfAny([char[]]@([char]92, [char]47))
+  return $p.Substring($i + 1).ToLowerInvariant()
+}
+# A failed call for the report: which call, HRESULT, message (no document names)
+function Describe($err) {
+  $e = Inner $err
+  return ('{0} 0x{1:X8} {2}' -f $ctx.call, $e.HResult, [string]$e.Message).Trim()
+}
 
 $cs = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+using System.Threading;
 public static class RhwpRot {
+  public static object Invoke(object o, string name, bool get, object[] args) {
+    Type t = o.GetType();
+    BindingFlags both = BindingFlags.InvokeMethod | BindingFlags.GetProperty;
+    if (!get) return t.InvokeMember(name, both, null, o, args);
+    try { return t.InvokeMember(name, BindingFlags.GetProperty, null, o, args); }
+    catch (Exception first) {
+      if (Busy(first)) throw;
+      try { return t.InvokeMember(name, both, null, o, args); }
+      catch { throw first; }
+    }
+  }
+  static bool Busy(Exception e) {
+    while (e.InnerException != null) e = e.InnerException;
+    return e.HResult == unchecked((int)0x80010001) || e.HResult == unchecked((int)0x8001010A);
+  }
   [DllImport("ole32.dll")] static extern int GetRunningObjectTable(int reserved, out IRunningObjectTable rot);
   [DllImport("ole32.dll")] static extern int CreateBindCtx(int reserved, out IBindCtx ctx);
   public static object[] Find(string prefix) {
@@ -146,11 +185,84 @@ public static class RhwpRot {
     return found.ToArray();
   }
 }
+public static class RhwpPopup {
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr p);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr p);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, StringBuilder l, uint flags, uint ms, out IntPtr res);
+  delegate bool EnumProc(IntPtr h, IntPtr p);
+  static string[] _markers = new string[0];
+  static volatile bool _run;
+  static int _closed;
+  static Thread _t;
+  static bool _hit;
+  public static int Closed { get { return _closed; } }
+  public static void Start(string[] markers) {
+    _markers = markers; _closed = 0; _run = true;
+    _t = new Thread(new ThreadStart(Loop)); _t.IsBackground = true; _t.Start();
+  }
+  public static void Stop() {
+    _run = false;
+    Thread t = _t;
+    if (t != null) { try { t.Join(700); } catch { } }
+  }
+  static void Loop() {
+    while (_run) {
+      try { EnumWindows(OnTop, IntPtr.Zero); } catch { }
+      Thread.Sleep(250);
+    }
+  }
+  static bool OnTop(IntPtr h, IntPtr p) {
+    if (!IsWindowVisible(h)) return true;
+    _hit = Matches(Text(h));
+    if (!_hit) { try { EnumChildWindows(h, OnChild, IntPtr.Zero); } catch { } }
+    if (_hit) { PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero); _closed++; }
+    return true;
+  }
+  static bool OnChild(IntPtr h, IntPtr p) {
+    if (Matches(Text(h))) { _hit = true; return false; }
+    return true;
+  }
+  static string Text(IntPtr h) {
+    StringBuilder sb = new StringBuilder(512);
+    IntPtr res;
+    SendMessageTimeout(h, 0x000D, (IntPtr)512, sb, 0x0002, 200, out res);
+    return sb.ToString();
+  }
+  static bool Matches(string s) {
+    if (s == null || s.Length == 0) return false;
+    for (int i = 0; i < _markers.Length; i++)
+      if (_markers[i] != null && _markers[i].Length > 0 && s.IndexOf(_markers[i], StringComparison.Ordinal) >= 0) return true;
+    return false;
+  }
+}
 '@
+
+# One known Fasoo DRM popup ("feature not allowed by security policy") appears on GetTextFile and on Close
+# although the read succeeds. The security team and Fasoo confirmed on 2026-12-14 that it is a DRM bug, not a
+# control, so it is closed while the import runs: only a window showing the exact phrase from
+# $env:RHWP_HANGUL_POPUP_TEXT (set by the app, kept out of this ASCII script; ';' separates phrases), by WM_CLOSE,
+# never a button or a choice. No phrase: no watcher. Test hook: $global:RhwpFakePopup (Closed = count).
+function Start-Popup {
+  if (-not $env:RHWP_HANGUL_POPUP_TEXT) { return }
+  $mk = @($env:RHWP_HANGUL_POPUP_TEXT -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  if (-not $mk.Count) { return }
+  $ctx.popup = $true
+  if ($global:RhwpFakePopup) { return }
+  try { [RhwpPopup]::Start([string[]]$mk) } catch { }
+}
+function Stop-Popup {
+  if (-not $ctx.popup) { return }
+  $n = 0
+  # the popup may come a moment after Close/Quit: keep watching a little longer
+  if ($global:RhwpFakePopup) { $n = [int]$global:RhwpFakePopup.Closed } else { try { Start-Sleep -Milliseconds 1500; [RhwpPopup]::Stop(); $n = [RhwpPopup]::Closed } catch { } }
+  Step 'popup' ([ordered]@{ closed = $n })
+}
 
 # Every document in every running Hangul (one ROT entry per Hangul window, documents are its tabs).
 function Get-HwpDocs {
-  $r = @{ instances = @{}; docs = New-Object System.Collections.ArrayList }
+  $r = @{ instances = @{}; docs = New-Object System.Collections.ArrayList; error = '' }
   if ($global:RhwpFakeRot) { $pairs = @(& $global:RhwpFakeRot) } else { $pairs = [RhwpRot]::Find('!HwpObject.') }
   for ($i = 0; $i -lt $pairs.Length; $i += 2) {
     $name = [string]$pairs[$i]
@@ -162,15 +274,41 @@ function Get-HwpDocs {
       for ($k = 0; $k -lt $n; $k++) {
         $d = Com $docs 'Item' 'call' @($k)
         $full = [string](Com $d 'FullName' 'get' $null)
-        [void]$r.docs.Add([pscustomobject]@{ Name = $name; Hwp = $hwp; Docs = $docs; Doc = $d; Full = (Norm $full) })
+        $id = ''
+        try { $id = [string](Com $d 'DocumentID' 'get' $null) } catch { }
+        [void]$r.docs.Add([pscustomobject]@{ Name = $name; Hwp = $hwp; Docs = $docs; Doc = $d; Full = (Norm $full); Leaf = (Leaf $full); Key = ($name + '|' + $id + '|' + $full) })
       }
-    } catch { }
+    } catch { $r.error = Describe $_ }
   }
   return $r
 }
-function Find-Doc($list, [string]$want) {
-  foreach ($x in $list.docs) { if ($x.Full -eq $want) { return $x } }
+# The document with this path; after launching it, also a single new document with the same file name
+# (the path Hangul reports may be written differently: mapped drive or UNC, short names ...). Never a guess beyond that.
+function Find-Doc($list, [string]$want, $before) {
+  foreach ($x in $list.docs) { if ($x.Full -eq $want) { $ctx.matchedBy = 'path'; return $x } }
+  if (-not $before) { return $null }
+  $leaf = Leaf $want
+  $same = @()
+  foreach ($x in $list.docs) {
+    $old = $false
+    foreach ($y in $before.docs) { if ($y.Key -eq $x.Key) { $old = $true } }
+    if (-not $old -and $x.Leaf -eq $leaf) { $same += $x }
+  }
+  if ($same.Count -eq 1) { $ctx.matchedBy = 'name'; return $same[0] }
   return $null
+}
+# What the wait sees, for the report: counts and the last failed call only
+function Seen($list, $before, [string]$want) {
+  $leaf = Leaf $want
+  $new = 0
+  $names = 0
+  foreach ($x in $list.docs) {
+    $old = $false
+    foreach ($y in $before.docs) { if ($y.Key -eq $x.Key) { $old = $true } }
+    if (-not $old) { $new++ }
+    if ($x.Leaf -eq $leaf) { $names++ }
+  }
+  return [ordered]@{ instances = $list.instances.Count; documents = $list.docs.Count; newDocuments = $new; sameName = $names; error = $list.error }
 }
 
 function Main {
@@ -184,11 +322,12 @@ function Main {
   if (-not $path) { Fail 'no-path' 'no document path' $null }
   if ($mode -ne 'FullLanguage') { Fail 'language-mode' $mode $null }
   try { Add-Type -TypeDefinition $cs -Language CSharp } catch { Fail 'add-type' 'Add-Type failed' $_ }
+  Start-Popup
   $want = Norm $path
   $before = $null
   try { $before = Get-HwpDocs } catch { Fail 'rot' 'running object table' $_ }
-  Step 'rot' ([ordered]@{ instances = $before.instances.Count; documents = $before.docs.Count })
-  $m = Find-Doc $before $want
+  Step 'rot' ([ordered]@{ instances = $before.instances.Count; documents = $before.docs.Count; error = $before.error })
+  $m = Find-Doc $before $want $null
   if ($m) {
     Step 'already-open' $null
   } else {
@@ -199,13 +338,27 @@ function Main {
     $ctx.opened = $true
     Step 'launched' $null
     $deadline = [DateTime]::UtcNow.AddSeconds($timeout)
+    $last = ''
+    $lastAt = [DateTime]::UtcNow
     while (-not $m) {
       if ([DateTime]::UtcNow -gt $deadline) { Fail 'timeout' 'the document did not appear in Hangul' $null }
       Start-Sleep -Milliseconds $poll
-      try { $m = Find-Doc (Get-HwpDocs) $want } catch { }
+      $seen = $null
+      try {
+        $now = Get-HwpDocs
+        $m = Find-Doc $now $want $before
+        $seen = Seen $now $before $want
+      } catch { $seen = [ordered]@{ error = (Describe $_) } }
+      # report what the wait sees whenever it changes (and every 15 seconds)
+      $sig = ConvertTo-Json -InputObject $seen -Compress
+      if (-not $m -and ($sig -ne $last -or ([DateTime]::UtcNow - $lastAt).TotalSeconds -ge 15)) {
+        Step 'waiting' $seen
+        $last = $sig
+        $lastAt = [DateTime]::UtcNow
+      }
     }
     $ctx.newInstance = -not $before.instances.ContainsKey($m.Name)
-    Step 'appeared' ([ordered]@{ newInstance = $ctx.newInstance })
+    Step 'appeared' ([ordered]@{ newInstance = $ctx.newInstance; matchedBy = $ctx.matchedBy })
     Start-Sleep -Milliseconds $poll
   }
   $ctx.match = $m
@@ -274,13 +427,33 @@ try {
   }
 } finally {
   try { Cleanup } catch { }
+  try { Stop-Popup } catch { }
   Out-Line 'end' ([ordered]@{ ok = $ctx.done })
 }
 `;
 
-/** powershell.exe arguments running HANGUL_SCRIPT (fits the Windows command line: checked by a unit test). */
-export function powershellArgs(script = HANGUL_SCRIPT): string[] {
-  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+/**
+ * The script as sent: comment lines, indentation and empty lines removed. Safe for this script: no line starts
+ * with '#' inside the C# here-string, and the here-string terminator has to start its line anyway.
+ */
+export function compactScript(script = HANGUL_SCRIPT): string {
+  return script
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'))
+    .join('\n');
+}
+
+/**
+ * What -EncodedCommand runs. The script itself travels in the environment variable RHWP_HANGUL_SCRIPT (up to 32767
+ * characters); encoded on the command line (UTF-16LE, base64: 2.7 characters per script character) it no longer fits
+ * the 32767-character Windows command line. The variable is removed before anything starts, so Hangul does not inherit it.
+ */
+export const BOOTSTRAP = '$rhwpScript = $env:RHWP_HANGUL_SCRIPT; $env:RHWP_HANGUL_SCRIPT = $null; Invoke-Expression $rhwpScript';
+
+/** powershell.exe arguments: the bootstrap, encoded (the script comes from hangulEnv). */
+export function powershellArgs(): string[] {
+  const encoded = Buffer.from(BOOTSTRAP, 'utf16le').toString('base64');
   return ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded];
 }
 
@@ -356,7 +529,7 @@ export function describeHangulError(out: HangulOutput, stderr = ''): string {
     case 'launch':
       return `문서를 한글로 열지 못했습니다${why}. 한글이 설치되어 있고 .hwp/.hwpx 파일이 한글에 연결되어 있는지 확인해 주세요.`;
     case 'timeout':
-      return '한글에 문서가 열리지 않았습니다(2분 대기). 한글에 확인 창이나 암호 입력 창이 떠 있으면 처리한 뒤 다시 시도해 주세요. 관리자 권한으로 실행한 한글은 연결할 수 없습니다.';
+      return '2분을 기다렸지만 한글에 열린 문서를 찾지 못했습니다. 한글에 확인 창이나 암호 입력 창이 떠 있으면 처리한 뒤 다시 시도해 주세요. 관리자 권한으로 실행한 한글은 연결할 수 없습니다. 한글에 문서가 열려 있었다면 아래 진행 기록(waiting 줄)을 담당자에게 알려 주세요.';
     case 'activate':
       return `한글에서 문서 탭을 선택하지 못했습니다${why}.`;
     case 'export':
@@ -392,12 +565,20 @@ export function powershellPath(): string {
   return join(process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
+/** Environment of the PowerShell run. `dismissPopup`: phrase of the popup to close (default KNOWN_DRM_POPUP, null: none). */
+export function hangulEnv(path: string, timeoutSec: number, dismissPopup: string | null = KNOWN_DRM_POPUP): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, RHWP_HANGUL_SCRIPT: compactScript(), RHWP_HANGUL_PATH: path, RHWP_HANGUL_TIMEOUT: String(timeoutSec) };
+  delete env.RHWP_HANGUL_POPUP_TEXT;
+  if (dismissPopup) env.RHWP_HANGUL_POPUP_TEXT = dismissPopup;
+  return env;
+}
+
 /** Opens `path` in Hangul (unless it is open already) and takes the document from it. Windows only. */
-export function importViaHangul(path: string, opts: { timeoutSec?: number } = {}): Promise<HangulImportResult> {
+export function importViaHangul(path: string, opts: { timeoutSec?: number; dismissPopup?: string | null } = {}): Promise<HangulImportResult> {
   const timeoutSec = opts.timeoutSec ?? 120;
   return new Promise((resolve) => {
     const child = spawn(powershellPath(), powershellArgs(), {
-      env: { ...process.env, RHWP_HANGUL_PATH: path, RHWP_HANGUL_TIMEOUT: String(timeoutSec) },
+      env: hangulEnv(path, timeoutSec, opts.dismissPopup === undefined ? KNOWN_DRM_POPUP : opts.dismissPopup),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });

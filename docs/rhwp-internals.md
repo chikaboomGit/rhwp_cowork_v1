@@ -148,16 +148,29 @@
 - **근거**: `docs/hwp_lesson_learn/README.md`(사내 PC 실측). 실행 중인 한글에 COM으로 붙어 메모리의 문서를 읽는 길만 동작했습니다. 닫힌 파일은 ShellExecute(더블클릭과 같음)로 한글이 열게 했습니다. COM `Open()`과 숨긴 `DispatchEx`는 보안 확인 창에서 멈췄습니다.
 - **구현**: `packages/desktop/src/hangul-import.ts`
   - Electron main이 파일 머리 8바이트를 읽습니다. `.hwp`/`.hwpx`인데 OLE(`d0cf11e0a1b11ae1`)도 zip(`PK\x03\x04`)도 아니면 가져오기를 제안합니다.
-  - Windows PowerShell 5.1을 `-EncodedCommand`로 실행합니다. 스크립트는 ASCII이고, Python은 필요 없습니다. 문서 경로는 환경 변수로 넘깁니다.
+  - Windows PowerShell 5.1을 실행합니다. Python은 필요 없습니다. 스크립트는 ASCII이고 환경 변수 `RHWP_HANGUL_SCRIPT`로 넘기며, `-EncodedCommand`에는 그것을 실행하는 한 줄(`BOOTSTRAP`: 변수를 지운 뒤 `Invoke-Expression`)만 넣습니다. 문서 경로·팝업 문구도 환경 변수로 넘깁니다.
   - 순서: C#(`Add-Type`)으로 ROT의 `!HwpObject.*`를 찾습니다 → `XHwpDocuments`의 `FullName`을 경로와 비교합니다 → 없으면 `Process.Start(path)`로 열고 1초마다 최대 120초 기다립니다 → 활성 탭이 아니면 `SetActive_XHwpDocument()`를 부릅니다 → `GetTextFile("HWP", "")`로 HWP 바이너리를 base64로 받습니다 → 뒷정리합니다.
   - 뒷정리: 원래 탭을 다시 활성화하고, 이번에 열었고 수정되지 않은 문서만 `Close(False)`로 닫습니다. 이번에 띄운 한글은 빈 상태일 때만 `Quit()`합니다.
-  - 모든 COM 호출은 `GetType().InvokeMember`(IDispatch 지연 바인딩)로 하고, 인자를 빠짐없이 넘깁니다. `RPC_E_CALL_REJECTED`/`RETRYLATER`는 0.3초 간격으로 다시 시도합니다.
+  - 모든 COM 호출은 C#의 `RhwpRot.Invoke`(`Type.InvokeMember`, IDispatch 지연 바인딩)로 하고, 인자를 빠짐없이 넘깁니다.
+    - 메서드는 pywin32처럼 `DISPATCH_METHOD|DISPATCH_PROPERTYGET`으로 부릅니다. `Item(i)`는 속성일 수 있기 때문입니다.
+    - 속성 읽기가 실패하면 같은 플래그로 한 번 더 부릅니다.
+    - `RPC_E_CALL_REJECTED`/`RETRYLATER`는 0.3초 간격으로 다시 시도합니다.
+    - 0.4.0 실기에서 한글에 문서가 열렸는데도 2분 대기 뒤 실패했습니다. 메서드 플래그만 쓴 `Item` 호출이 실패했고, 대기 루프가 그 오류를 삼킨 것으로 추정합니다.
+  - 문서 찾기는 전체 경로가 같은 문서를 먼저 봅니다. 없으면, 실행 뒤 새로 나타난 문서 중 파일 이름이 같은 것이 정확히 하나일 때만 씁니다(드라이브 문자·UNC 표기 차이 대비).
+  - 대기 중에는 상태가 바뀔 때마다(그리고 15초마다) `waiting` 기록을 남깁니다: 한글 창 수, 문서 수, 새 문서 수, 같은 이름 수, 마지막 실패 호출(이름·HRESULT).
+  - 스크립트는 주석·들여쓰기를 지워 보냅니다(현재 약 12,300자). 0.4.0까지는 스크립트 자체를 `-EncodedCommand`로 보냈는데, UTF-16LE+base64라 글자당 약 2.7자가 들어 팝업 감시를 더하자 명령줄이 32,747자로 한도(32,767자)에 닿았습니다. 그래서 0.4.1부터 환경 변수(변수 하나에 32,767자)로 옮겼습니다.
+  - **Fasoo 팝업 자동 닫기 (0.4.1, 유일한 예외)**: 0.4.1 실기에서 읽기는 성공했지만, `GetTextFile`과 닫기 때 Fasoo가 "보안 정책상 사용할 수 없는 기능입니다" 창을 띄웠습니다. 회사 보안 담당과 Fasoo가 이 창을 DRM 오류로 확인했습니다(2026-12-14). 그래서 가져오는 동안만 이 창을 닫습니다.
+    - C# `RhwpPopup`이 백그라운드 스레드에서 0.25초마다 보이는 최상위 창과 그 자식 창의 글자(`WM_GETTEXT`, `SendMessageTimeout` 0.2초)를 봅니다. 문구 전체(`KNOWN_DRM_POPUP`, 환경 변수 `RHWP_HANGUL_POPUP_TEXT`)가 들어 있으면 그 최상위 창에 `PostMessage(WM_CLOSE)`를 보냅니다.
+    - 버튼을 누르거나 선택지를 고르지 않습니다(`BM_CLICK`·입력 흉내 없음, 시험이 확인). 짧은 문구("보안 정책")는 이 앱의 오류 문구와 겹치므로 쓰지 않고, 이 앱의 문구에는 전체 문구를 넣지 않습니다(시험이 확인).
+    - 감시는 `Add-Type` 직후 켜고 뒷정리(`Close`/`Quit`) 뒤에 끕니다. 진행 기록 `popup closed=<n>`으로 몇 번 닫았는지 남깁니다.
+    - 설정 `dismissDrmPopup: false`로 끕니다. 다른 창이나 더 짧은 문구로 넓히려면 사용자 확인이 필요합니다(CLAUDE.md).
   - 받은 바이트는 `startHost({docPath, docBytes})` → `openSession`으로 넘깁니다. 형식은 바이트로 정하므로 `.hwpx` 원본도 `hwp`가 됩니다. 작업본은 원본 옆 `<이름>_공동편집.json`입니다. 세션 폴더의 base도 base64라 원문 HWP가 디스크에 남지 않습니다.
-- **쓰지 않는 것**: COM `Open()`/`DispatchEx`/`RegisterModule`, `Save`/`SaveAs`, 클립보드, 임시 문서 파일, 보안 창 자동 클릭. 단위 시험의 가짜 한글은 모르는 호출을 받으면 실패하므로, 이런 호출이 생기면 시험이 잡습니다.
+- **쓰지 않는 것**: COM `Open()`/`DispatchEx`/`RegisterModule`, `Save`/`SaveAs`, 클립보드, 임시 문서 파일, 보안 창 자동 클릭(위의 DRM 오류 팝업 닫기만 예외). 단위 시험의 가짜 한글은 모르는 호출을 받으면 실패하므로, 이런 호출이 생기면 시험이 잡습니다.
 - **API 선택**: 교훈 문서는 `InitScan`을 권합니다. `GetTextFile`은 Fasoo(`fclient.exe`) 알림을 띄우기 때문입니다. 하지만 `InitScan`은 글자만 주므로 서식·표가 있는 문서를 공동편집할 수 없습니다. 그래서 `GetTextFile("HWP")`을 씁니다. 알림을 피하려고 API를 바꾸지 않습니다. 허용 여부는 보안 담당과 확인합니다.
 - **실기 확인 필요**
-  - Fasoo 환경에서 `GetTextFile("HWP", "")`가 실제로 데이터를 주는지(알림만 뜨는지, 막히는지)
+  - Fasoo 환경에서 `GetTextFile("HWP", "")`가 실제로 데이터를 주는지(알림만 뜨는지, 막히는지): 0.4.1 시험판에서 읽기 성공
   - 돌려준 HWP를 rhwp가 여는지
+  - Fasoo 팝업이 `WM_GETTEXT`로 문구를 내주고 `WM_CLOSE`로 닫히는지(`popup closed=` 값), 이후 한글 창이 닫히는지(`cleanup closed=… quit=…`)
   - PowerShell 5.1의 `Add-Type`이 응용 프로그램 제어(AppLocker·WDAC, 제한 언어 모드)에 막히지 않는지
   - 점검 명령: `rhwp-cowork.exe --hangul-check <문서>` (단계·시간·크기만 보고하고 문서 내용은 보고하지 않음)
 - **시험**: `tests/unit/hangul-import.test.ts`가 스크립트를 PowerShell 7(`pwsh` 또는 Docker `mcr.microsoft.com/powershell`)에서 가짜 ROT·한글로 실행합니다. 다음을 확인합니다.
