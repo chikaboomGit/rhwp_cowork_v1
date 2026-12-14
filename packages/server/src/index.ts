@@ -20,6 +20,11 @@ export { listLanAddresses, primaryLanAddress } from './lan.ts';
 export interface HostOptions {
   /** New session from this document ... */
   docPath?: string;
+  /**
+   * ... whose content was obtained elsewhere: a DRM-encrypted file taken from the Hangul program
+   * (packages/desktop/src/hangul-import.ts). The format follows these bytes, not the file name.
+   */
+  docBytes?: Uint8Array;
   /** ... or resume the session stored in this directory ... */
   resumeDir?: string;
   /**
@@ -73,7 +78,14 @@ function newId(now: number): string {
   return `${stamp(now)}-${randomBytes(3).toString('hex')}`;
 }
 
-export function openSession(opts: Pick<HostOptions, 'docPath' | 'resumeDir' | 'blank' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
+/** Format of document bytes that did not come from the named file (Hangul import): by content only. */
+export function bytesFormatOf(name: string, bytes: Uint8Array): DocInfo['format'] {
+  if (looksLikeDoc(bytes, 'hwp')) return 'hwp';
+  if (looksLikeDoc(bytes, 'hwpx')) return 'hwpx';
+  throw new Error(`${basename(name)}: 한글에서 가져온 내용이 HWP/HWPX 문서가 아닙니다.`);
+}
+
+export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 'resumeDir' | 'blank' | 'sessionsRoot' | 'outputDir'>): LoadedSession {
   if (opts.resumeDir) return DocStore.open(opts.resumeDir);
   if (opts.blank) return openBlankSession(opts.blank, opts.sessionsRoot);
   if (!opts.docPath) throw new Error('docPath, resumeDir or blank is required');
@@ -81,7 +93,16 @@ export function openSession(opts: Pick<HostOptions, 'docPath' | 'resumeDir' | 'b
   const now = Date.now();
   let meta: SessionMeta;
   let bytes: Uint8Array;
-  if (extname(path).toLowerCase() === `.${SAVED_EXT}`) {
+  if (opts.docBytes) {
+    bytes = opts.docBytes;
+    meta = {
+      id: newId(now),
+      doc: { name: basename(path), format: bytesFormatOf(path, bytes) },
+      sourcePath: path,
+      outputDir: opts.outputDir ?? dirname(path),
+      createdAt: now,
+    };
+  } else if (extname(path).toLowerCase() === `.${SAVED_EXT}`) {
     // our own intermediate file: the shared document keeps its original name; an opened working copy
     // is continued in place (backups and confirmed copies start a working copy next to them)
     const saved = decodeSaved(readFileSync(path, 'utf8'), basename(path));

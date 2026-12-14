@@ -81,6 +81,25 @@ test('saved files hold the document base64 inside JSON, never raw document bytes
   assert.equal(docFormatOf('회의록_공동편집.coworkx', ZIP), 'hwpx');
 });
 
+test('a DRM document taken from Hangul starts a session from those bytes (HWP even for .hwpx)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-import-'));
+  try {
+    const sessionsRoot = join(root, 'sessions');
+    const encrypted = join(root, '보안문서.hwpx');
+    writeFileSync(encrypted, new Uint8Array([0x9b, 0x20, 0x44, 0x52, 0x4d, 0x4f, 0x4e, 0x45, 1, 2]));
+    const s = openSession({ docPath: encrypted, docBytes: HWP, sessionsRoot });
+    assert.deepEqual(s.meta.doc, { name: '보안문서.hwpx', format: 'hwp' });
+    assert.deepEqual(s.baseBytes, HWP);
+    assert.equal(s.meta.sourcePath, encrypted);
+    // working copy: JSON next to the original, which is left alone
+    assert.equal(s.store.saveWorkingCopy(HWP, Date.now()), join(root, '보안문서_공동편집.json'));
+    assert.deepEqual([...readFileSync(encrypted)].slice(0, 2), [0x9b, 0x20]);
+    assert.throws(() => openSession({ docPath: encrypted, docBytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]), sessionsRoot }), /HWP\/HWPX 문서가 아닙니다/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('documents that cannot be read point to the blank start (DRM)', () => {
   assert.throws(() => docFormatOf('보안문서.hwp', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])), /DRM.*빈 문서로 시작/);
 });

@@ -17,6 +17,10 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   the document base64 inside (`packages/server/src/saved-file.ts`) and can be opened again. The `.hwp`/`.hwpx` file is written
   only as the final copy on request (`DocStore.saveFinal`, share panel "한글 파일로 저장", end-of-session option).
   The blank template is bundled into the desktop main bundle (esbuild binary loader), not shipped as a file.
+- DRM-encrypted documents are taken from the Hangul program (`packages/desktop/src/hangul-import.ts`, rules from
+  `docs/hwp_lesson_learn/README.md`): open with ShellExecute, attach through the ROT, `GetTextFile("HWP","")`; never COM Open(),
+  Save/SaveAs, clipboard or temp document files, never click security dialogs; close only what it opened and left unmodified.
+  The PowerShell script stays ASCII and must keep passing `tests/unit/hangul-import.test.ts` (fake Hangul, needs pwsh or Docker).
 
 ## Layout
 - `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.
@@ -25,7 +29,8 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
   `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`.
 - `packages/join-page/` — ES5 join page (must render in IE11).
-- `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`), bundled with esbuild
+- `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,
+  Hangul import `hangul-import.ts`), bundled with esbuild
   (`scripts/build-desktop.mjs`) and packaged as a portable exe: on Linux `scripts/build-exe.sh` (Docker `electronuserland/builder:wine`),
   on Windows `scripts/build-exe.ps1` (native, no Docker; Korean guide `docs/윈도우-빌드.md`).
 - `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.

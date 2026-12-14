@@ -142,6 +142,29 @@
   - **결정**: digest = SHA-256(`getTextFileUnicode()` + `getStructure(...)` 같은 텍스트·구조 덤프). 정확한 조합은 **확인 필요**합니다.
 - **내보내기**: `exportHwp()` / `exportHwpx()`. 내보내기 직전 `wasm.onBeforeExport` 훅이 있습니다.
 
+### 9-1. 보안(DRM) 문서: 한컴 한글에서 가져오기 (0.4.0)
+
+- **문제**: Fasoo DRM은 .hwp·.hwpx를 한글이 아닌 프로세스(rhwp-cowork.exe 포함)에 암호문으로 넘깁니다. rhwp의 `detect_format`은 이것을 `DrmProtected`나 `Unknown`으로 판정해 열지 못합니다.
+- **근거**: `docs/hwp_lesson_learn/README.md`(사내 PC 실측). 실행 중인 한글에 COM으로 붙어 메모리의 문서를 읽는 길만 동작했습니다. 닫힌 파일은 ShellExecute(더블클릭과 같음)로 한글이 열게 했습니다. COM `Open()`과 숨긴 `DispatchEx`는 보안 확인 창에서 멈췄습니다.
+- **구현**: `packages/desktop/src/hangul-import.ts`
+  - Electron main이 파일 머리 8바이트를 읽습니다. `.hwp`/`.hwpx`인데 OLE(`d0cf11e0a1b11ae1`)도 zip(`PK\x03\x04`)도 아니면 가져오기를 제안합니다.
+  - Windows PowerShell 5.1을 `-EncodedCommand`로 실행합니다. 스크립트는 ASCII이고, Python은 필요 없습니다. 문서 경로는 환경 변수로 넘깁니다.
+  - 순서: C#(`Add-Type`)으로 ROT의 `!HwpObject.*`를 찾습니다 → `XHwpDocuments`의 `FullName`을 경로와 비교합니다 → 없으면 `Process.Start(path)`로 열고 1초마다 최대 120초 기다립니다 → 활성 탭이 아니면 `SetActive_XHwpDocument()`를 부릅니다 → `GetTextFile("HWP", "")`로 HWP 바이너리를 base64로 받습니다 → 뒷정리합니다.
+  - 뒷정리: 원래 탭을 다시 활성화하고, 이번에 열었고 수정되지 않은 문서만 `Close(False)`로 닫습니다. 이번에 띄운 한글은 빈 상태일 때만 `Quit()`합니다.
+  - 모든 COM 호출은 `GetType().InvokeMember`(IDispatch 지연 바인딩)로 하고, 인자를 빠짐없이 넘깁니다. `RPC_E_CALL_REJECTED`/`RETRYLATER`는 0.3초 간격으로 다시 시도합니다.
+  - 받은 바이트는 `startHost({docPath, docBytes})` → `openSession`으로 넘깁니다. 형식은 바이트로 정하므로 `.hwpx` 원본도 `hwp`가 됩니다. 작업본은 원본 옆 `<이름>_공동편집.json`입니다. 세션 폴더의 base도 base64라 원문 HWP가 디스크에 남지 않습니다.
+- **쓰지 않는 것**: COM `Open()`/`DispatchEx`/`RegisterModule`, `Save`/`SaveAs`, 클립보드, 임시 문서 파일, 보안 창 자동 클릭. 단위 시험의 가짜 한글은 모르는 호출을 받으면 실패하므로, 이런 호출이 생기면 시험이 잡습니다.
+- **API 선택**: 교훈 문서는 `InitScan`을 권합니다. `GetTextFile`은 Fasoo(`fclient.exe`) 알림을 띄우기 때문입니다. 하지만 `InitScan`은 글자만 주므로 서식·표가 있는 문서를 공동편집할 수 없습니다. 그래서 `GetTextFile("HWP")`을 씁니다. 알림을 피하려고 API를 바꾸지 않습니다. 허용 여부는 보안 담당과 확인합니다.
+- **실기 확인 필요**
+  - Fasoo 환경에서 `GetTextFile("HWP", "")`가 실제로 데이터를 주는지(알림만 뜨는지, 막히는지)
+  - 돌려준 HWP를 rhwp가 여는지
+  - PowerShell 5.1의 `Add-Type`이 응용 프로그램 제어(AppLocker·WDAC, 제한 언어 모드)에 막히지 않는지
+  - 점검 명령: `rhwp-cowork.exe --hangul-check <문서>` (단계·시간·크기만 보고하고 문서 내용은 보고하지 않음)
+- **시험**: `tests/unit/hangul-import.test.ts`가 스크립트를 PowerShell 7(`pwsh` 또는 Docker `mcr.microsoft.com/powershell`)에서 가짜 ROT·한글로 실행합니다. 다음을 확인합니다.
+  - 새로 열기, 이미 열린 뒤쪽 탭, 이미 활성인 탭, 수정된 문서
+  - 시간 초과, 연결 프로그램 없음, 내보내기 거부
+  - 바쁨 재시도
+
 ## 10. 입력 차단 지점 (남의 락)
 
 - 문서 전체 읽기 전용 플래그는 없습니다. 양식 모드(`editMode:'form'`)는 의미가 다르고, `deactivate()`는 기록을 지웁니다.
@@ -208,5 +231,6 @@
 - [x] 로컬 글꼴 감지 대화상자: studio가 문서를 열 때마다 묻습니다. 공동편집에서는 페이지당 한 번만 묻고, 재동기화로 다시 열 때는 앞선 답을 씁니다(어댑터).
 - [ ] IME 조합 중 원격 반영 시점(문서 적용과 렌더 지연)을 확인합니다. 헤드리스 브라우저로는 한글 IME를 재현할 수 없어 실기에서 확인해야 합니다.
 - [ ] 그림 넣기, HTML 붙여넣기, 머리말 편집, 셀 안 편집의 그 자리 반영을 E2E에 추가합니다.
+- [ ] 사내 PC(Fasoo DRM, 한컴 한글)에서 보안 문서 가져오기를 확인합니다(9-1절, `--hangul-check`).
 - [ ] Windows 10 LTSC 2019에서 Electron portable exe를 확인합니다: 시작 시간, WASM 동작, 단축키 통과, 한글 IME.
 - [x] 릴리스용 WASM(업스트림 프로필: LTO, codegen-units=1)으로 다시 빌드해 같은 E2E를 통과했습니다(2026-12-14, Docker 캐시 사용 시 27분).

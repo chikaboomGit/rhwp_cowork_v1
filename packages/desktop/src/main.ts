@@ -8,6 +8,8 @@
 //   rhwp-cowork.exe rhwp-cowork://join?u=http%3A%2F%2F192.168.0.10%3A7700%2Fj%2F...
 //   rhwp-cowork.exe http://192.168.0.10:7700/j/<token>
 //   rhwp-cowork.exe --firewall           add an inbound firewall rule (run as administrator)
+//   rhwp-cowork.exe --hangul-check 문서.hwp
+//                                        check the Hangul import of a DRM document step by step (report only)
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -30,6 +32,7 @@ import {
 import { DocStore, startHost, type HostSession } from '../../server/src/index.ts';
 import { joinUrlOf, PROTOCOL } from './links.ts';
 import { fontFile, fontNames, listFonts } from './fonts.ts';
+import { headKind, hexHead, importViaHangul, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
 // rhwp's own blank document (what rhwp-studio's "new document" uses), bundled into main.cjs:
 // no .hwp file is unpacked to disk, where a DRM agent could encrypt it.
 import BLANK_TEMPLATE from '../../../vendor/rhwp/saved/blank2010.hwp';
@@ -50,9 +53,11 @@ interface Settings {
   outputDir?: string;
   /** Default of "also save as a Hangul file (.hwp/.hwpx)" when the session ends. */
   finalOnEnd: boolean;
+  /** Offer to take DRM-encrypted documents from the Hangul program (Windows, hangul-import.ts). */
+  hangulImport: boolean;
 }
 
-const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false, finalOnEnd: true };
+const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false, finalOnEnd: true, hangulImport: true };
 
 /** Folder of the portable exe (settings file lives next to it), else the user data folder. */
 function settingsPath(): string {
@@ -69,6 +74,7 @@ function loadSettings(): Settings {
     s.inviteMinutes = num(s.inviteMinutes, DEFAULTS.inviteMinutes, 30, 1440);
     s.maxParticipants = num(s.maxParticipants, DEFAULTS.maxParticipants, 1, 200);
     s.finalOnEnd = s.finalOnEnd !== false;
+    s.hangulImport = s.hangulImport !== false;
     return s;
   } catch {
     return { ...DEFAULTS };
@@ -121,11 +127,22 @@ function remember(r: Omit<Recent, 'at'>): void {
 
 // ---------------------------------------------------------- argv parsing
 
-type Launch = { t: 'start' } | { t: 'host'; doc: string } | { t: 'blank' } | { t: 'join'; url: string } | { t: 'firewall' };
+type Launch =
+  | { t: 'start' }
+  | { t: 'host'; doc: string }
+  | { t: 'blank' }
+  | { t: 'join'; url: string }
+  | { t: 'firewall' }
+  | { t: 'hangul-check'; doc: string | null };
 
 function parseLaunch(argv: string[]): Launch {
   const args = argv.slice(app.isPackaged ? 1 : 2);
   if (args.includes('--firewall')) return { t: 'firewall' };
+  const check = args.indexOf('--hangul-check');
+  if (check >= 0) {
+    const doc = args[check + 1];
+    return { t: 'hangul-check', doc: doc && !doc.startsWith('--') ? doc : null };
+  }
   if (args.includes('--new')) return { t: 'blank' };
   for (const a of args) {
     if (a.startsWith('--')) continue;
@@ -252,9 +269,29 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
     if (opts.doc || opts.blankSavePath) void dialog.showMessageBox({ type: 'info', message: '이미 공동편집을 진행 중입니다. 먼저 세션을 끝내 주세요.' });
     return;
   }
+  if (importing) {
+    bringToFront(startWin);
+    return;
+  }
+  let docBytes: Uint8Array | undefined;
+  if (opts.doc) {
+    importing = true;
+    let taken: Uint8Array | null | undefined;
+    try {
+      taken = await takeFromHangul(opts.doc);
+    } finally {
+      importing = false;
+    }
+    if (taken === null) {
+      showStart();
+      return;
+    }
+    docBytes = taken;
+  }
   try {
     host = await startHost({
       docPath: opts.doc,
+      docBytes,
       resumeDir: opts.resumeDir,
       blank: opts.blankSavePath ? { template: BLANK_TEMPLATE, savePath: opts.blankSavePath } : undefined,
       sessionsRoot: sessionsRoot(),
@@ -301,6 +338,109 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
         else if (response === 1) toTray();
       });
   });
+}
+
+// --------------------------------------------- DRM documents via Hangul
+
+let importing = false;
+let busyText: string | null = null;
+
+/** The start page shows `text` over its buttons while a long step runs (null: done). */
+function setBusy(text: string | null): void {
+  busyText = text;
+  if (startWin && !startWin.isDestroyed()) startWin.webContents.send('start:busy', text);
+}
+
+function bringToFront(win: BrowserWindow | null): void {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  // Hangul was in front: Windows lets a background process take the foreground only this way
+  win.setAlwaysOnTop(true);
+  win.show();
+  win.focus();
+  win.setAlwaysOnTop(false);
+}
+
+/**
+ * A DRM-encrypted .hwp/.hwpx (this process reads ciphertext): offer to take it from the Hangul program
+ * (hangul-import.ts). Returns the document, null when the user cancelled or it failed (the user has been
+ * told), undefined when the import does not apply (not Windows, turned off, a readable file).
+ */
+async function takeFromHangul(doc: string): Promise<Uint8Array | null | undefined> {
+  if (process.platform !== 'win32' || !settings.hangulImport || !needsHangulImport(doc)) return undefined;
+  showStart();
+  const box = async (o: Parameters<typeof dialog.showMessageBox>[0]) =>
+    startWin && !startWin.isDestroyed() ? dialog.showMessageBox(startWin, o) : dialog.showMessageBox(o);
+  const { response } = await box({
+    type: 'question',
+    title: 'rhwp 공동편집',
+    message: '보안(DRM)이 적용된 문서입니다.',
+    detail: [
+      basename(doc),
+      '',
+      '이 프로그램은 암호화된 파일을 직접 읽을 수 없습니다. 이 PC의 한글 프로그램으로 문서를 열어 내용을 가져올 수 있습니다.',
+      '',
+      '· 한글 창이 열렸다가 가져온 뒤 닫힙니다. 한글에 이미 열려 있던 문서는 그대로 둡니다.',
+      '· 한글이나 보안 프로그램의 확인 창·알림이 뜨면 직접 확인해 주세요.',
+      '· 원본 파일은 바뀌지 않습니다. 공동편집 내용은 같은 폴더의 _공동편집.json 파일에 저장됩니다.',
+    ].join('\n'),
+    buttons: ['한글로 열어 가져오기', '취소'],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response !== 0) return null;
+  setBusy('한글에서 문서를 가져오는 중입니다…\n한글이나 보안 프로그램의 확인 창이 뜨면 직접 확인해 주세요.');
+  let r: HangulImportResult;
+  try {
+    r = await importViaHangul(doc);
+  } finally {
+    setBusy(null);
+  }
+  bringToFront(startWin);
+  if (r.bytes) return r.bytes;
+  await box({
+    type: 'error',
+    title: 'rhwp 공동편집',
+    message: '한글에서 문서를 가져오지 못했습니다.',
+    detail: `${r.error ?? ''}\n\n진행 기록:\n${stepReport(r.out).join('\n') || '(없음)'}\n\n보안 문서를 열 수 없으면 [빈 문서로 시작]을 이용하세요.`,
+  });
+  return null;
+}
+
+/** `--hangul-check <문서>`: the import step by step, as a report with numbers and flags only (no document text). */
+async function hangulCheck(doc: string | null): Promise<number> {
+  const title = 'rhwp 공동편집 — 한글 가져오기 점검';
+  if (!doc || !existsSync(doc)) {
+    await dialog.showMessageBox({ type: 'info', title, message: '사용법: rhwp-cowork.exe --hangul-check <문서.hwp>' });
+    return 2;
+  }
+  const head = readHead(doc);
+  const kind = head && head.length ? headKind(head) : null;
+  const lines = [
+    `rhwp-cowork ${app.getVersion()} / Windows ${process.getSystemVersion()}`,
+    `파일: ${basename(doc)}`,
+    `이 프로그램이 받은 파일 머리: ${head ? hexHead(head) : '(읽지 못함)'} → ${kind === 'other' ? '암호화(DRM)로 보임' : kind ? `${kind} 문서(직접 열 수 있음)` : '-'}`,
+  ];
+  let ok = false;
+  if (process.platform !== 'win32') {
+    lines.push('', '결과: Windows에서만 점검할 수 있습니다.');
+  } else {
+    const r = await importViaHangul(doc);
+    ok = r.bytes !== null;
+    lines.push('', '진행 기록:', ...stepReport(r.out), '');
+    lines.push(r.bytes ? `결과: 성공 — HWP ${r.bytes.length.toLocaleString('ko-KR')}바이트, 머리 ${hexHead(r.bytes)}` : `결과: 실패 — ${r.error}`);
+  }
+  const { response } = await dialog.showMessageBox({
+    type: ok ? 'info' : 'warning',
+    title,
+    message: ok ? '한글에서 문서를 가져올 수 있습니다.' : '한글에서 문서를 가져오지 못했습니다.',
+    detail: lines.join('\n'),
+    buttons: ['보고서 복사', '닫기'],
+    defaultId: 1,
+    cancelId: 1,
+  });
+  if (response === 0) clipboard.writeText(lines.join('\n'));
+  return ok ? 0 : 1;
 }
 
 function toTray(): void {
@@ -441,6 +581,7 @@ function registerIpc(): void {
     if (!fromStartPage(e)) return null;
     return {
       version: app.getVersion(),
+      busy: busyText,
       recent: recentList(),
       recover: DocStore.list(sessionsRoot())
         .filter((m) => !m.endedAt)
@@ -502,6 +643,11 @@ const launch = parseLaunch(process.argv);
 
 if (launch.t === 'firewall') {
   app.whenReady().then(() => app.exit(addFirewallRule()));
+} else if (launch.t === 'hangul-check') {
+  const doc = launch.doc;
+  app.whenReady()
+    .then(() => hangulCheck(doc))
+    .then((code) => app.exit(code), () => app.exit(1));
 } else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {

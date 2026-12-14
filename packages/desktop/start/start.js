@@ -33,8 +33,16 @@
     });
   });
 
+  function busy(text) {
+    var box = document.getElementById('busy');
+    box.hidden = !text;
+    document.getElementById('busy-text').textContent = text || '';
+  }
+  if (api.onBusy) api.onBusy(busy);
+
   api.state().then(function (s) {
     if (!s) return;
+    if (s.busy) busy(s.busy);
     document.getElementById('version').textContent = 'rhwp-cowork ' + s.version;
 
     var rec = document.getElementById('recover');
