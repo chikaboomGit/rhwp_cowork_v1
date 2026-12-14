@@ -235,19 +235,38 @@ async function main(): Promise<void> {
     const kimId = (await state(kim)).you;
     await waitFor('new name and colour everywhere', async () => {
       const seen = await Promise.all(
-        [h, lee].map((p) => p.page.evaluate((id: string) => (window as Any).__rhwpCowork.session.users.find((u: Any) => u.id === id), kimId)),
+        [h, lee, kim].map((p) => p.page.evaluate((id: string) => (window as Any).__rhwpCowork.session.users.find((u: Any) => u.id === id), kimId)),
       );
       return seen.every((u: Any) => u?.name === '김팀장' && u?.color === picked);
     });
+    // a colour mixed in the colour picker (not in the palette)
+    const mixed = '#3a7bd5';
+    // the panel body is rebuilt on every users message: click inside the page
+    await waitFor('profile box again', () =>
+      kim.page.evaluate(() => {
+        (document.querySelector('.rc-me') as HTMLElement | null)?.click();
+        return Boolean(document.querySelector('.rc-profile .rc-mixer'));
+      }),
+    );
+    await kim.page.evaluate((c: string) => {
+      const m = document.querySelector('.rc-profile .rc-mixer') as HTMLInputElement;
+      m.value = c;
+      m.dispatchEvent(new Event('input', { bubbles: true }));
+    }, mixed);
+    await kim.page.click('.rc-profile .rc-primary');
+    await waitFor('mixed colour everywhere', async () => {
+      const u = await lee.page.evaluate((id: string) => (window as Any).__rhwpCowork.session.users.find((x: Any) => x.id === id), kimId);
+      return u?.color === mixed;
+    });
     await kim.page.click('.rc-chip');
     const kept = await kim.page.evaluate(() => [localStorage.getItem('rhwp-cowork-name'), localStorage.getItem('rhwp-cowork-color')]);
-    assert.deepEqual(kept, ['김팀장', picked]);
+    assert.deepEqual(kept, ['김팀장', mixed]);
     const rejoin = await kim.page.browserContext().newPage();
     await rejoin.goto(host.inviteUrl().replace(/^http:\/\/[^/]+/, base), { waitUntil: 'domcontentloaded' });
     await rejoin.waitForSelector('#form:not(.hidden)');
     await waitFor('saved name filled in', () => rejoin.evaluate(() => (document.getElementById('name') as HTMLInputElement).value === '김팀장'));
     await rejoin.close();
-    console.log('✔ name and colour changed in the panel, shown to everyone and kept for the next join');
+    console.log('✔ name and colour (palette and colour picker) changed in the panel, shown to everyone and kept for the next join');
 
     // host writes three paragraphs
     await focusDoc(h);

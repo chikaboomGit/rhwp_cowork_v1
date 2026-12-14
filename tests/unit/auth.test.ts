@@ -83,8 +83,13 @@ test('a wanted colour is used when free; names and colours in use are refused', 
   const b = auth.join(token, '이영희', '10.0.0.3', c2);
   assert.ok(b.ok);
   assert.notEqual(b.participant.color, c2, 'taken: another colour is given');
-  const odd = auth.join(token, '박지훈', '10.0.0.4', '#000000');
-  assert.ok(odd.ok && AUTHOR_COLORS.includes(odd.participant.color), 'outside the palette: another colour');
+  const mixed = auth.join(token, '박지훈', '10.0.0.4', '#3A7BD5');
+  assert.ok(mixed.ok);
+  assert.equal(mixed.participant.color, '#3a7bd5', 'a colour mixed in the picker is kept (lower case)');
+  for (const [i, bad] of ['red', '#12345', '#1234567', 'url(x)', '#12345g;'].entries()) {
+    const r = auth.join(token, `사람${i}`, '10.0.0.6', bad);
+    assert.ok(r.ok && AUTHOR_COLORS.includes(r.participant.color), `not #rrggbb (${bad}): a palette colour instead`);
+  }
   assert.deepEqual(auth.join(token, ' 김민수 ', '10.0.0.5'), { ok: false, reason: 'name-taken' });
 
   // only active people count (the hub: connected people and the host)
@@ -109,7 +114,12 @@ test('participants change their own name and colour', () => {
   assert.ok(auth.setProfile(id, { name: '김 민수b' }).ok, 'keeping your own name is fine');
   assert.deepEqual(auth.setProfile(id, { name: '  ' }), { ok: false, reason: 'bad-name' });
   assert.deepEqual(auth.setProfile(id, { name: '이영희' }), { ok: false, reason: 'name-taken' });
-  assert.deepEqual(auth.setProfile(id, { color: '#123456' }), { ok: false, reason: 'bad-color' });
+  for (const bad of ['red', '#123', 'rgb(1,2,3)', '#12345g', '#123456;x']) {
+    assert.deepEqual(auth.setProfile(id, { color: bad }), { ok: false, reason: 'bad-color' }, bad);
+  }
+  assert.ok(auth.setProfile(id, { color: '#ABCDEF' }).ok);
+  assert.equal(auth.get(id)!.color, '#abcdef', 'mixed colours are allowed, stored in lower case');
+  assert.deepEqual(auth.setProfile(b.participant.id, { color: '#abcdef' }), { ok: false, reason: 'color-taken' });
   assert.deepEqual(auth.setProfile(id, { color: b.participant.color }), { ok: false, reason: 'color-taken' });
   assert.deepEqual(auth.setProfile(id, { name: '새이름', color: b.participant.color }), { ok: false, reason: 'color-taken' });
   assert.equal(auth.get(id)!.name, '김 민수b', 'a refused change changes nothing');

@@ -146,7 +146,7 @@ export class SharePanel {
       }
       if (u.id === this.session.you?.id) {
         const edit = h('button', { type: 'button', textContent: '바꾸기', title: '내 표시 이름과 색 바꾸기', cls: 'rc-me' });
-        edit.addEventListener('click', () => this.openProfile(u));
+        edit.addEventListener('click', () => this.openProfile());
         li.append(edit);
       }
       if (this.isHost() && u.role !== 'host') {
@@ -191,7 +191,9 @@ export class SharePanel {
   }
 
   /** Change my display name and colour; also kept for next time (profile-store.ts). */
-  private openProfile(me: UserInfo): void {
+  private openProfile(): void {
+    const me = this.session.users.find((u) => u.id === this.session.you?.id);
+    if (!me) return;
     this.profileBox?.remove();
     // in use = connected people and the host (the server checks the same and has the last word)
     const others = this.session.users.filter((u) => u.id !== me.id && (u.connected || u.role === 'host'));
@@ -199,9 +201,16 @@ export class SharePanel {
     let color = me.color;
     const name = h('input', { type: 'text', value: me.name, maxLength: 20, cls: 'rc-name' });
     const swatches = h('div', { cls: 'rc-swatches' });
+    // any colour, mixed in the browser's own colour picker (works offline)
+    const mixer = h('input', { type: 'color', value: me.color, cls: 'rc-mixer', title: '원하는 색 직접 고르기' });
     const paint = () => {
       for (const b of swatches.querySelectorAll<HTMLElement>('button')) b.classList.toggle('rc-on', b.dataset.color === color);
+      mixer.classList.toggle('rc-on', !AUTHOR_COLORS.includes(color));
     };
+    mixer.addEventListener('input', () => {
+      color = mixer.value.toLowerCase();
+      paint();
+    });
     for (const c of AUTHOR_COLORS) {
       const used = taken.has(c) && c !== me.color;
       const b = h('button', { type: 'button', cls: 'rc-swatch', disabled: used, title: used ? '다른 참여자가 쓰는 색' : '' });
@@ -209,6 +218,7 @@ export class SharePanel {
       b.style.background = c;
       b.addEventListener('click', () => {
         color = c;
+        mixer.value = c;
         paint();
       });
       swatches.appendChild(b);
@@ -223,6 +233,7 @@ export class SharePanel {
       const n = name.value.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 20);
       if (!n) return toast('표시 이름을 입력하세요.');
       if (others.some((u) => u.name.toLowerCase() === n.toLowerCase())) return toast('같은 이름의 참여자가 있습니다. 다른 이름을 쓰세요.');
+      if (color !== me.color && taken.has(color)) return toast('다른 참여자가 쓰는 색입니다. 다른 색을 고르세요.');
       if (n !== me.name || color !== me.color) {
         this.session.setProfile({ ...(n !== me.name ? { name: n } : {}), ...(color !== me.color ? { color } : {}) });
       }
@@ -244,6 +255,7 @@ export class SharePanel {
       h('h4', {}, '내 이름과 색'),
       name,
       swatches,
+      h('label', { cls: 'rc-row' }, mixer, '직접 고르기 (색 조합)'),
       h('p', { cls: 'rc-muted' }, '다음에 참여할 때도 이 이름과 색을 씁니다.'),
       h('div', { cls: 'rc-row' }, save, cancel),
     );

@@ -50,7 +50,7 @@ export type ClientMsg =
   | { t: 'save' }
   /** The client cannot answer a snapshotRequest (export failed). */
   | { t: 'snapshotError'; reqId: string; error: string }
-  /** Change my display name and / or author colour (one of AUTHOR_COLORS). */
+  /** Change my display name and / or author colour (#rrggbb: a palette colour or one mixed in the picker). */
   | { t: 'profile'; name?: string; color?: string }
   | { t: 'ping' };
 
@@ -121,6 +121,14 @@ export const AUTHOR_COLORS = [
   '#ffd6a5', '#caffbf', '#9bf6ff', '#bdb2ff', '#ffc6ff', '#fdffb6',
   '#a0c4ff', '#ffadad', '#d0f4de', '#e4c1f9', '#f1c0e8', '#b9fbc0',
 ];
+
+/**
+ * An author colour as stored and sent: lower-case #rrggbb (from the palette or mixed in the
+ * colour picker), null for anything else. Colours go into inline styles, so nothing else passes.
+ */
+export function authorColor(raw: unknown): string | null {
+  return typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw) ? raw.toLowerCase() : null;
+}
 
 export function colorFor(seed: string, taken: ReadonlySet<string> = new Set()): string {
   let h = 2166136261;

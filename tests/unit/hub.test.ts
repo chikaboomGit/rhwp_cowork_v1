@@ -555,7 +555,7 @@ test('profile changes reach everyone; people who left stay in the list until kic
     assert.match(kim.c.last('notice')!.text, /같은 이름/);
     s.send(kim, { t: 'profile', color: lee.p.color });
     assert.match(kim.c.last('notice')!.text, /다른 참여자가 쓰는 색/);
-    s.send(kim, { t: 'profile', color: 'red' } as unknown as ClientMsg);
+    s.send(kim, { t: 'profile', color: 'red;x' } as unknown as ClientMsg);
     assert.match(kim.c.last('notice')!.text, /고를 수 없는 색/);
     assert.equal(lee.c.all('users').length, before);
 

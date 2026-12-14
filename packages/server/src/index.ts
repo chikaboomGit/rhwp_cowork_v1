@@ -43,7 +43,7 @@ export interface HostOptions {
   port?: number;
   bind?: string;
   hostName?: string;
-  /** The host's author colour (one of AUTHOR_COLORS; otherwise picked automatically). */
+  /** The host's author colour (#rrggbb; otherwise picked automatically from the palette). */
   hostColor?: string;
   tokenTtlMs?: number;
   maxParticipants?: number;

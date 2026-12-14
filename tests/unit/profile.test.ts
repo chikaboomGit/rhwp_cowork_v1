@@ -14,7 +14,8 @@ test('the saved name and colour: merged, checked, broken files ignored', () => {
     const c = AUTHOR_COLORS[2]!;
     assert.deepEqual(saveProfile(file, { name: '김민수' }), { name: '김민수' });
     assert.deepEqual(saveProfile(file, { color: c }), { name: '김민수', color: c }, 'merged');
-    assert.deepEqual(saveProfile(file, { name: '  ', color: '#000000', extra: 1 }), { name: '김민수', color: c }, 'invalid fields are not saved');
+    assert.deepEqual(saveProfile(file, { name: '  ', color: 'black', extra: 1 }), { name: '김민수', color: c }, 'invalid fields are not saved');
+    assert.deepEqual(cleanProfile({ color: '#3A7BD5' }), { color: '#3a7bd5' }, 'a mixed colour is kept');
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { name: '김민수', color: c });
     assert.deepEqual(cleanProfile({ name: '가'.repeat(30), color: c }), { name: '가'.repeat(20), color: c });
     assert.deepEqual(cleanProfile('x'), {});

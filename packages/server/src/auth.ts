@@ -11,7 +11,7 @@
 // everyone who joined with that link. The host's editor has a key of its own.
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { AUTHOR_COLORS, colorFor, type Role, type UserInfo } from '../../protocol/src/index.ts';
+import { authorColor, colorFor, type Role, type UserInfo } from '../../protocol/src/index.ts';
 
 export function newSecret(bytes = 16): string {
   return randomBytes(bytes).toString('base64url');
@@ -136,8 +136,10 @@ export class Auth {
     return this.inUse(self, (p) => p.name.toLowerCase() === key);
   }
 
-  private colorFree(color: unknown, self: string | null): color is string {
-    return typeof color === 'string' && AUTHOR_COLORS.includes(color) && !this.inUse(self, (p) => p.color === color);
+  /** `color` as an author colour if it is valid and nobody else active uses it, else null. */
+  private freeColor(color: unknown, self: string | null): string | null {
+    const c = authorColor(color);
+    return c && !this.inUse(self, (p) => p.color === c) ? c : null;
   }
 
   static cleanName(raw: unknown): string | null {
@@ -173,7 +175,7 @@ export class Auth {
   private add(name: string, role: Role, ip: string, key: string, wanted?: unknown): Participant {
     const id = `u${newSecret(6)}`;
     const taken = new Set([...this.byId.values()].map((p) => p.color));
-    const color = this.colorFree(wanted, null) ? wanted : colorFor(id, taken);
+    const color = this.freeColor(wanted, null) ?? colorFor(id, taken);
     const p: Participant = { id, sessionId: newSecret(24), name, color, role, ip, joinedAt: this.now(), key };
     this.byId.set(id, p);
     this.bySession.set(p.sessionId, p);
@@ -213,9 +215,10 @@ export class Auth {
     }
     let color = p.color;
     if (change.color !== undefined) {
-      if (typeof change.color !== 'string' || !AUTHOR_COLORS.includes(change.color)) return { ok: false, reason: 'bad-color' };
-      if (!this.colorFree(change.color, id)) return { ok: false, reason: 'color-taken' };
-      color = change.color;
+      const c = authorColor(change.color);
+      if (!c) return { ok: false, reason: 'bad-color' };
+      if (!this.freeColor(c, id)) return { ok: false, reason: 'color-taken' };
+      color = c;
     }
     p.name = name;
     p.color = color;

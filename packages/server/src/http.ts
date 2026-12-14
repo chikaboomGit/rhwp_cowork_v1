@@ -43,7 +43,7 @@ export interface HttpOptions {
   appExePath?: string;
   /** Name shown in the host's notices / logs. */
   hostName?: string;
-  /** The host's author colour (kept if it is one of AUTHOR_COLORS). */
+  /** The host's author colour (#rrggbb, kept if free). */
   hostColor?: string;
   maxPayloadBytes?: number;
   /** Close a connection whose send buffer grows beyond this (slow client). */

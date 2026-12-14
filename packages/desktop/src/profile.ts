@@ -3,7 +3,7 @@
 // values, checked on every read and write (the editor pages come from the host).
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { AUTHOR_COLORS } from '../../protocol/src/index.ts';
+import { authorColor } from '../../protocol/src/index.ts';
 import { Auth } from '../../server/src/auth.ts';
 
 export interface Profile {
@@ -17,7 +17,8 @@ export function cleanProfile(raw: unknown): Profile {
   const out: Profile = {};
   const name = Auth.cleanName(r.name);
   if (name) out.name = name;
-  if (typeof r.color === 'string' && AUTHOR_COLORS.includes(r.color)) out.color = r.color;
+  const color = authorColor(r.color);
+  if (color) out.color = color;
   return out;
 }
 

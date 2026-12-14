@@ -15,6 +15,14 @@ interface Box {
 
 const MAX_HIGHLIGHT_RUNS = 4000;
 
+/** Dark text on light author colours, white on dark ones (colours can be mixed freely). */
+function textOn(color: string): string {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color);
+  if (!m) return '#111';
+  const [r, g, b] = [m[1]!, m[2]!, m[3]!].map((x) => parseInt(x, 16));
+  return 0.299 * r! + 0.587 * g! + 0.114 * b! < 140 ? '#fff' : '#111';
+}
+
 function layer(id: string, z: number): HTMLDivElement {
   let el = document.getElementById(id) as HTMLDivElement | null;
   const host = scrollContent();
@@ -96,7 +104,7 @@ export class LockOverlay {
       bar.style.cssText = `left:${box.left - 8}px;top:${box.top}px;height:${box.height}px;background:${color}`;
       const tag = document.createElement('div');
       tag.className = 'rc-lock-tag';
-      tag.style.cssText = `left:${box.left - 8}px;top:${box.top - 18}px;background:${color}`;
+      tag.style.cssText = `left:${box.left - 8}px;top:${box.top - 18}px;background:${color};color:${textOn(color)}`;
       const what = e.target.t === 'region' ? ' (표·개체)' : e.target.t === 'range' ? ' (여러 문단)' : '';
       tag.textContent = `${this.session.userName(e.owner)}${what}`;
       if (e.target.t !== 'para') {
