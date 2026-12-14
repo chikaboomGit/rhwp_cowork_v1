@@ -24,6 +24,7 @@ import {
   toast,
 } from './rhwp-adapter.ts';
 import { CoworkSession, type EditorPort } from './session.ts';
+import { takeSessionKey } from './secure-channel.ts';
 import { SharePanel } from './share-panel.ts';
 
 declare global {
@@ -68,7 +69,8 @@ const port: EditorPort = {
   localBlob,
 };
 
-const session = new CoworkSession(port);
+// the key leaves the address bar right away (it stays in this tab's sessionStorage)
+const session = new CoworkSession(port, takeSessionKey());
 const applier = new RemoteApplier({ blob: (id) => session.blob(id), notice: toast });
 const gates = new Gates(session, applier);
 

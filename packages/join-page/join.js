@@ -48,6 +48,8 @@
 
   var match = /^\/j\/([A-Za-z0-9_-]+)/.exec(window.location.pathname);
   var token = match ? match[1] : '';
+  // The session key rides in the fragment (never sent to the server); it goes on to the editor.
+  var keyFrag = /^#k=[A-Za-z0-9_-]{43}$/.test(window.location.hash) ? window.location.hash : '';
   var desktop = query('shell') === 'desktop' || /rhwp-cowork/i.test(navigator.userAgent);
   var supported = editorSupported();
 
@@ -55,12 +57,17 @@
     text('doc', '문서를 공유한 분에게 받은 참여 링크로 접속하세요.');
     return;
   }
+  if (!keyFrag) {
+    text('doc', '참여 링크가 잘렸습니다. 끝의 #k=... 부분까지 포함한 링크 전체로 접속하세요.');
+    return;
+  }
 
   function setupApp(hasApp) {
     if (desktop) return;
     show('app');
-    $('this-url').value = window.location.href.replace(/[?#].*$/, '');
-    $('open-app').href = 'rhwp-cowork://join?u=' + encodeURIComponent(window.location.href.replace(/[?#].*$/, ''));
+    var link = window.location.href.replace(/[?#].*$/, '') + keyFrag;
+    $('this-url').value = link;
+    $('open-app').href = 'rhwp-cowork://join?u=' + encodeURIComponent(link);
     if (hasApp) {
       $('download').href = '/download/app?t=' + encodeURIComponent(token);
     } else {
@@ -114,7 +121,7 @@
     request('POST', '/api/join', { token: token, name: name }, function (status, data) {
       if (data && data.ok) {
         try { window.localStorage.setItem('rhwp-cowork-name', name); } catch (e) { /* ignore */ }
-        window.location.href = data.redirect || '/edit/';
+        window.location.href = (data.redirect || '/edit/') + keyFrag;
         return;
       }
       $('go').disabled = false;

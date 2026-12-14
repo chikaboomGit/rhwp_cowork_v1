@@ -1,15 +1,23 @@
 // Connection to the host: WebSocket transport, ClientSync (ordering / transforms),
 // locks, freeze protocol, snapshot requests and digests. Editor access goes
 // through the EditorPort implemented by main.ts on top of rhwp-adapter.ts.
+// The WebSocket is encrypted with the session key from the join link (secure-channel.ts,
+// docs/lan-encryption.md).
 
 import {
   AttributionLayer,
+  AUTH_TEXT,
   blobRefs,
+  CLOSE_BAD_KEY,
   ClientSync,
   decodeFrame,
   deltasOfSteps,
   encodeFrame,
+  helloText,
+  KIND_BINARY,
+  KIND_TEXT,
   mapLockEntries,
+  parseHello,
   type Batch,
   type CheckpointInfo,
   type ClientMsg,
@@ -22,6 +30,7 @@ import {
   type Step,
   type UserInfo,
 } from '../../protocol/src/index.ts';
+import { ClientChannel } from './secure-channel.ts';
 
 export interface EditorPort {
   /** Replace the document with `bytes` (join / resync). */
@@ -50,6 +59,11 @@ export type SessionEvent =
   /** A large remote edit (e.g. a long paste) is about to be applied / has been applied. */
   | { t: 'remoteBusy'; phase: 'start' | 'end'; author: string; bytes: number };
 
+const utf8 = new TextEncoder();
+const utf8d = new TextDecoder();
+const KEY_MISSING = '이 창에는 연결에 필요한 보안 키가 없습니다. 받은 참여 링크로 다시 들어오세요.';
+const KEY_REFUSED = '보안 키가 맞지 않아 호스트가 연결을 거절했습니다. 새 참여 링크를 받아 다시 들어오세요.';
+
 /** Remote edits larger than this (message length) are announced before the synchronous apply. */
 const BIG_REMOTE = 200_000;
 
@@ -72,6 +86,9 @@ export class CoworkSession {
   settings = { idleLockMs: 60_000 };
 
   private ws: WebSocket | null = null;
+  /** Encryption of the current connection, set once the server's hello arrived. */
+  private channel: ClientChannel | null = null;
+  private key: Uint8Array | null;
   private port: EditorPort;
   private listeners: Array<(e: SessionEvent) => void> = [];
   private blobs = new Map<string, Uint8Array>();
@@ -80,11 +97,13 @@ export class CoworkSession {
   private retry = 0;
   private stopped = false;
   private loading = false;
-  private backlog: Array<string | ArrayBuffer> = [];
+  private backlog: Array<string | Uint8Array> = [];
   private timers: number[] = [];
 
-  constructor(port: EditorPort) {
+  /** `key`: the session key of this tab (secure-channel.ts takeSessionKey), null when the link had none. */
+  constructor(port: EditorPort, key: Uint8Array | null) {
     this.port = port;
+    this.key = key;
   }
 
   on(l: (e: SessionEvent) => void): () => void {
@@ -108,21 +127,57 @@ export class CoworkSession {
 
   connect(): void {
     if (this.stopped) return;
+    const key = this.key;
+    if (!key) {
+      this.stopped = true;
+      this.emit({ t: 'status', state: 'ended', detail: KEY_MISSING });
+      return;
+    }
     this.emit({ t: 'status', state: 'connecting' });
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    this.channel = null;
+    const clientNonce = ClientChannel.nonce();
     ws.onopen = () => {
       this.retry = 0;
+      ws.send(helloText(clientNonce));
     };
     ws.onmessage = (ev) => {
-      if (this.loading) this.backlog.push(ev.data as string | ArrayBuffer);
-      else this.receive(ev.data as string | ArrayBuffer);
+      if (this.ws !== ws) return;
+      if (!this.channel) {
+        const serverNonce = typeof ev.data === 'string' ? parseHello(ev.data) : null;
+        if (!serverNonce) {
+          ws.close();
+          return;
+        }
+        this.channel = new ClientChannel(key, clientNonce, serverNonce);
+        ws.send(this.channel.seal(KIND_TEXT, utf8.encode(AUTH_TEXT)) as Uint8Array<ArrayBuffer>);
+        return;
+      }
+      let data: string | Uint8Array;
+      try {
+        if (typeof ev.data === 'string') throw new Error('plain message');
+        const plain = this.channel.open(new Uint8Array(ev.data as ArrayBuffer));
+        data = plain.kind === KIND_BINARY ? plain.payload : utf8d.decode(plain.payload);
+      } catch (err) {
+        console.error('[cowork] refused a frame from the host', err);
+        ws.close();
+        return;
+      }
+      if (this.loading) this.backlog.push(data);
+      else this.receive(data);
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this.channel = null;
       this.sync = null;
+      if (ev.code === CLOSE_BAD_KEY) {
+        this.stopped = true;
+        this.emit({ t: 'status', state: 'ended', detail: KEY_REFUSED });
+        return;
+      }
       this.emit({ t: 'status', state: this.stopped ? 'ended' : 'offline' });
       if (this.stopped) return;
       const delay = Math.min(10_000, 500 * 2 ** this.retry++);
@@ -135,16 +190,20 @@ export class CoworkSession {
   }
 
   private send(msg: ClientMsg): void {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+    if (this.ws?.readyState === WebSocket.OPEN && this.channel) {
+      this.ws.send(this.channel.seal(KIND_TEXT, utf8.encode(JSON.stringify(msg))) as Uint8Array<ArrayBuffer>);
+    }
   }
 
   private sendFrame(bytes: Uint8Array): void {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(bytes as Uint8Array<ArrayBuffer>);
+    if (this.ws?.readyState === WebSocket.OPEN && this.channel) {
+      this.ws.send(this.channel.seal(KIND_BINARY, bytes) as Uint8Array<ArrayBuffer>);
+    }
   }
 
-  private receive(data: string | ArrayBuffer): void {
+  private receive(data: string | Uint8Array): void {
     if (typeof data !== 'string') {
-      const { header, payload } = decodeFrame(new Uint8Array(data));
+      const { header, payload } = decodeFrame(data);
       if (header.kind === 'blob') this.blobs.set(header.id, new Uint8Array(payload));
       else if (header.kind === 'doc' && this.welcome) void this.start(this.welcome, new Uint8Array(payload));
       return;

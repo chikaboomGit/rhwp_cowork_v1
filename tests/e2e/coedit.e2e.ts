@@ -101,17 +101,33 @@ async function open(browser: Any, url: string, name: string): Promise<Peer> {
   return { name, page, errors };
 }
 
+/** Join through the real join page with the invite link (its #k= fragment carries the session key). */
 async function joinPeer(browser: Any, host: HostSession, base: string, name: string): Promise<Peer> {
-  const token = host.auth.inviteInfo().token;
-  const p = await open(browser, `${base}/j/${token}`, name);
-  const ok = await p.page.evaluate(
-    async (t: string, n: string) => (await fetch('/api/join', { method: 'POST', body: JSON.stringify({ token: t, name: n }) })).ok,
-    token,
-    name,
-  );
-  assert.ok(ok, `${name} joins`);
-  await p.page.goto(`${base}/edit/`, { waitUntil: 'domcontentloaded' });
+  const link = host.inviteUrl().replace(/^http:\/\/[^/]+/, base);
+  assert.match(link, /\/j\/[\w-]+#k=[\w-]{43}$/);
+  const p = await open(browser, link, name);
+  await p.page.waitForSelector('#form:not(.hidden)');
+  await p.page.evaluate(() => ((document.getElementById('name') as HTMLInputElement).value = ''));
+  await p.page.type('#name', name);
+  await Promise.all([p.page.waitForNavigation({ waitUntil: 'domcontentloaded' }), p.page.click('#go')]);
+  assert.match(p.page.url(), /\/edit\//, `${name} joins`);
   return p;
+}
+
+/** Another tab of `p`'s browser (same session cookie, no key of its own) opening the editor at `url`. */
+async function stolenTab(p: Peer, url: string): Promise<string> {
+  const page = await p.page.browserContext().newPage();
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    return await waitFor('refusal banner', () =>
+      page.evaluate(() => {
+        const t = document.getElementById('rc-banner')?.textContent ?? '';
+        return t.includes('보안 키') ? t : '';
+      }),
+    );
+  } finally {
+    await page.close();
+  }
 }
 
 async function ready(p: Peer): Promise<void> {
@@ -191,6 +207,18 @@ async function main(): Promise<void> {
     peers.push(kim, lee);
     await Promise.all([ready(kim), ready(lee)]);
     console.log('✔ two participants joined');
+
+    // the key left the address bar; a tab with the cookie but without the key (or with another key)
+    // is refused and does not take over the real participant's connection
+    assert.equal(await kim.page.evaluate(() => location.hash), '', 'key removed from the address bar');
+    let refusal = await stolenTab(lee, `${base}/edit/`);
+    assert.match(refusal, /보안 키가 없습니다/);
+    refusal = await stolenTab(lee, `${base}/edit/#k=${host.auth.hostKey}`);
+    assert.match(refusal, /보안 키가 맞지 않아/);
+    await sleep(500);
+    assert.ok((await state(lee)).online, 'the real participant stays online');
+    assert.ok(host.hub.isConnected((await state(lee)).you), 'the host still sees the real participant');
+    console.log('✔ connection encrypted with the link key; cookie without the key is refused');
 
     // host writes three paragraphs
     await focusDoc(h);

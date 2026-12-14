@@ -5,6 +5,10 @@
 // link. Joining issues a personal session id (HttpOnly cookie) that stays valid
 // after the invite expires, until the session ends, the user is kicked, or the
 // host re-issues the token with "disconnect existing participants".
+//
+// Each invite also carries a session key (docs/lan-encryption.md). It travels only in the
+// link's fragment (#k=...), which browsers never send, and encrypts the WebSocket of
+// everyone who joined with that link. The host's editor has a key of its own.
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { colorFor, type Role, type UserInfo } from '../../protocol/src/index.ts';
@@ -21,6 +25,8 @@ export function safeEqual(a: string, b: string): boolean {
 
 export interface InviteState {
   token: string;
+  /** Session key of this invite (32 bytes, base64url). */
+  key: string;
   expiresAt: number;
   revoked: boolean;
 }
@@ -33,6 +39,8 @@ export interface Participant {
   role: Role;
   ip: string;
   joinedAt: number;
+  /** Session key (32 bytes, base64url) that encrypts this participant's connection. */
+  key: string;
 }
 
 export type JoinResult =
@@ -54,10 +62,12 @@ export class Auth {
   private attempts = new Map<string, number[]>();
   private opts: AuthOptions;
   readonly adminKey = newSecret(24);
+  /** Session key of the host's own editor. */
+  readonly hostKey = newSecret(32);
 
   constructor(opts: AuthOptions) {
     this.opts = opts;
-    this.invite = { token: newSecret(), expiresAt: this.now() + opts.tokenTtlMs, revoked: false };
+    this.invite = { token: newSecret(), key: newSecret(32), expiresAt: this.now() + opts.tokenTtlMs, revoked: false };
   }
 
   private now(): number {
@@ -81,9 +91,9 @@ export class Auth {
     return this.inviteInfo();
   }
 
-  /** Issue a new token (the old link stops working). Optionally drop everyone but the host. */
+  /** Issue a new token and key (the old link stops working). Optionally drop everyone but the host. */
   reissue(ttlMs: number, dropParticipants: boolean): { invite: InviteState; dropped: Participant[] } {
-    this.invite = { token: newSecret(), expiresAt: this.now() + ttlMs, revoked: false };
+    this.invite = { token: newSecret(), key: newSecret(32), expiresAt: this.now() + ttlMs, revoked: false };
     const dropped: Participant[] = [];
     if (dropParticipants) {
       for (const p of [...this.byId.values()]) if (p.role !== 'host') dropped.push(this.remove(p.id)!);
@@ -126,20 +136,20 @@ export class Auth {
     if (!name) return { ok: false, reason: 'bad-name' };
     const editors = [...this.byId.values()].filter((p) => p.role !== 'host').length;
     if (editors >= this.opts.maxParticipants) return { ok: false, reason: 'full' };
-    return { ok: true, participant: this.add(name, 'editor', ip) };
+    return { ok: true, participant: this.add(name, 'editor', ip, this.invite.key) };
   }
 
   /** The host joins with the admin key (checked by the caller: loopback only). */
   joinHost(name: string, ip: string): Participant {
     const existing = [...this.byId.values()].find((p) => p.role === 'host');
     if (existing) return existing;
-    return this.add(name, 'host', ip);
+    return this.add(name, 'host', ip, this.hostKey);
   }
 
-  private add(name: string, role: Role, ip: string): Participant {
+  private add(name: string, role: Role, ip: string, key: string): Participant {
     const id = `u${newSecret(6)}`;
     const taken = new Set([...this.byId.values()].map((p) => p.color));
-    const p: Participant = { id, sessionId: newSecret(24), name, color: colorFor(id, taken), role, ip, joinedAt: this.now() };
+    const p: Participant = { id, sessionId: newSecret(24), name, color: colorFor(id, taken), role, ip, joinedAt: this.now(), key };
     this.byId.set(id, p);
     this.bySession.set(p.sessionId, p);
     return p;

@@ -5,7 +5,8 @@
 //   POST /api/join              {token, name} -> personal session cookie
 //   GET  /host?key=<adminKey>   loopback only: the host editor window signs in
 //   GET  /edit/...              editor (session cookie required)
-//   GET  /ws                    WebSocket (session cookie + same-origin required)
+//   GET  /ws                    WebSocket (session cookie + same-origin required), encrypted with the
+//                               participant's session key (docs/lan-encryption.md)
 //   GET  /download/app          the desktop program (valid invite or session)
 //   GET  /api/me                current participant
 //   *    /api/admin/...         loopback + (host session or X-Admin-Key)
@@ -15,9 +16,21 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
+import {
+  AUTH_TEXT,
+  CLOSE_BAD_HELLO,
+  CLOSE_BAD_KEY,
+  CLOSE_HANDSHAKE_TIMEOUT,
+  fromBase64Url,
+  helloText,
+  KIND_BINARY,
+  KIND_TEXT,
+  parseHello,
+} from '../../protocol/src/index.ts';
 import { safeEqual, type Participant } from './auth.ts';
 import type { CoworkHub, HubConn } from './hub.ts';
 import { listLanAddresses, primaryLanAddress } from './lan.ts';
+import { ServerChannel } from './secure-channel.ts';
 
 export const SESSION_COOKIE = 'rc_sid';
 
@@ -34,6 +47,8 @@ export interface HttpOptions {
   /** Close a connection whose send buffer grows beyond this (slow client). */
   maxBufferedBytes?: number;
   heartbeatMs?: number;
+  /** Time allowed for the encryption handshake of a new WebSocket. */
+  handshakeMs?: number;
   /** Preferred LAN address for invite links. */
   lanAddress?: string;
   log?: (line: string) => void;
@@ -244,12 +259,15 @@ export class CoworkHttp {
     this.lan = address;
   }
 
+  /** The link to hand out: the session key rides in the fragment, which browsers never send. */
   inviteUrl(): string {
-    return `http://${primaryLanAddress(this.lan)}:${this.port}/j/${this.hub.auth.inviteInfo().token}`;
+    const inv = this.hub.auth.inviteInfo();
+    return `http://${primaryLanAddress(this.lan)}:${this.port}/j/${inv.token}#k=${inv.key}`;
   }
 
+  /** The host editor's sign-in (the 302 to /edit/ keeps the fragment). */
   hostUrl(): string {
-    return `http://127.0.0.1:${this.port}/host?key=${encodeURIComponent(this.hub.auth.adminKey)}`;
+    return `http://127.0.0.1:${this.port}/host?key=${encodeURIComponent(this.hub.auth.adminKey)}#k=${this.hub.auth.hostKey}`;
   }
 
   close(): Promise<void> {
@@ -466,8 +484,15 @@ export class CoworkHttp {
     this.wss.handleUpgrade(req, socket, head, (ws) => this.connected(p, ws));
   }
 
+  /**
+   * The connection is encrypted with the participant's session key: hello / hello, then the
+   * client's sealed auth message proves the key. Only then does the hub see the user, so a
+   * stolen cookie or invite token without the key reaches nothing.
+   */
   private connected(p: Participant, ws: WebSocket): void {
     const maxBuffered = this.opts.maxBufferedBytes ?? 128 * 1024 * 1024;
+    let channel: ServerChannel | null = null;
+    let attached = false;
     const conn: HubConn = {
       sendText: (text) => {
         if (ws.readyState !== ws.OPEN) return;
@@ -476,24 +501,57 @@ export class CoworkHttp {
           ws.terminate();
           return;
         }
-        ws.send(text);
+        ws.send(channel!.seal(KIND_TEXT, Buffer.from(text, 'utf8')), { binary: true });
       },
       sendBinary: (data) => {
-        if (ws.readyState === ws.OPEN) ws.send(data, { binary: true });
+        if (ws.readyState === ws.OPEN) ws.send(channel!.seal(KIND_BINARY, data), { binary: true });
       },
       close: () => ws.close(4000, 'bye'),
     };
+    const refuse = (code: number, why: string) => {
+      this.log(`refused connection of ${p.name}: ${why}`);
+      ws.close(code, why);
+    };
+    const timer = setTimeout(() => {
+      if (!attached) refuse(CLOSE_HANDSHAKE_TIMEOUT, 'handshake timeout');
+    }, this.opts.handshakeMs ?? 15_000);
+    timer.unref?.();
     this.alive.set(ws, true);
     ws.on('pong', () => this.alive.set(ws, true));
     ws.on('message', (data: RawData, isBinary: boolean) => {
       const buf = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
-      if (isBinary) this.hub.handleBinary(p.id, conn, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
-      else this.hub.handleText(p.id, conn, buf.toString('utf8'));
+      if (!channel) {
+        const clientNonce = isBinary ? null : parseHello(buf.toString('utf8'));
+        const key = fromBase64Url(p.key);
+        if (!clientNonce || !key) return refuse(CLOSE_BAD_HELLO, 'bad hello');
+        const serverNonce = ServerChannel.nonce();
+        channel = new ServerChannel(key, clientNonce, serverNonce);
+        ws.send(helloText(serverNonce));
+        return;
+      }
+      if (!isBinary) return refuse(CLOSE_BAD_KEY, 'plain message');
+      let plain;
+      try {
+        plain = channel.open(buf);
+      } catch {
+        return refuse(CLOSE_BAD_KEY, attached ? 'damaged frame' : 'wrong key');
+      }
+      if (!attached) {
+        if (plain.kind !== KIND_TEXT || Buffer.from(plain.payload).toString('utf8') !== AUTH_TEXT) return refuse(CLOSE_BAD_KEY, 'bad auth');
+        attached = true;
+        clearTimeout(timer);
+        this.hub.attach(p, conn);
+        this.log(`connected ${p.name}`);
+        return;
+      }
+      if (plain.kind === KIND_BINARY) this.hub.handleBinary(p.id, conn, plain.payload);
+      else this.hub.handleText(p.id, conn, Buffer.from(plain.payload.buffer, plain.payload.byteOffset, plain.payload.byteLength).toString('utf8'));
     });
-    ws.on('close', () => this.hub.detach(p.id, conn));
+    ws.on('close', () => {
+      clearTimeout(timer);
+      if (attached) this.hub.detach(p.id, conn);
+    });
     ws.on('error', () => ws.terminate());
-    this.hub.attach(p, conn);
-    this.log(`connected ${p.name}`);
   }
 
   private beat(): void {

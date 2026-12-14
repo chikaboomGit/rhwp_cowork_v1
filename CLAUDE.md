@@ -15,6 +15,11 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
   Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
 - Target runtime: Windows 10 LTSC 2019/2021 (offline, standard user, no Edge/WebView2 on 2019). No external CDN or network access at runtime.
 - Never write session authorship/highlights into the HWP file; they live in the authorship layer only.
+- The WebSocket is encrypted end to end on the LAN (`docs/lan-encryption.md`): the session key travels only in the link
+  fragment `#k=` (invite key per link, a separate host key), hello/hello + sealed `{"t":"auth"}` before `hub.attach`, then
+  ChaCha20-Poly1305 frames. Layout lives in `packages/protocol/src/secure.ts`; the server uses `node:crypto`, the editor
+  `@noble/ciphers`/`@noble/hashes` 2.5.0 (no `crypto.subtle` on plain http). Never send the key to the server or log it,
+  and keep `#k=` intact wherever links are built or parsed (`http.ts`, `join.js`, `links.ts`).
 - The original document is never overwritten by default (`<name>_공동편집.hwpx`, confirmed versions under `확인본/`).
   Saved files are always HWPX (`SAVE_FORMAT`, user decision 2026-12-14): "저장" and confirmed versions ask an editor for an
   HWPX snapshot, while the session base (compaction, newcomers) stays in the original's format.

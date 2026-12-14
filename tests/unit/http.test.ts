@@ -4,13 +4,70 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import WebSocket from 'ws';
-import { decodeFrame, type ServerMsg } from '../../packages/protocol/src/index.ts';
+import { ClientChannel } from '../../packages/client/src/secure-channel.ts';
+import {
+  AUTH_TEXT,
+  CLOSE_BAD_KEY,
+  decodeFrame,
+  fromBase64Url,
+  helloText,
+  KIND_BINARY,
+  KIND_TEXT,
+  parseHello,
+  type ServerMsg,
+} from '../../packages/protocol/src/index.ts';
 import { safeJoin, parseCookies } from '../../packages/server/src/http.ts';
 import { isPrivateIPv4, listLanAddresses } from '../../packages/server/src/lan.ts';
 import { startHost } from '../../packages/server/src/index.ts';
 
 const repo = resolve(import.meta.dirname, '../..');
 const HWP = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 5, 5, 5]);
+
+/** The editor's side of the encrypted WebSocket (session.ts), on top of the `ws` package. */
+function secureSocket(url: string, headers: Record<string, string>, key: Uint8Array) {
+  const ws = new WebSocket(url, { headers });
+  const cn = ClientChannel.nonce();
+  let channel: ClientChannel | null = null;
+  const texts: ServerMsg[] = [];
+  const frames: Uint8Array[] = [];
+  const plain: string[] = [];
+  let wake = () => {};
+  const closed = new Promise<number>((done) => ws.on('close', (code) => done(code)));
+  ws.on('open', () => ws.send(helloText(cn)));
+  ws.on('message', (data, isBinary) => {
+    const buf = new Uint8Array(data as Buffer);
+    if (!channel) {
+      channel = new ClientChannel(key, cn, parseHello(Buffer.from(buf).toString('utf8'))!);
+      ws.send(channel.seal(KIND_TEXT, new TextEncoder().encode(AUTH_TEXT)));
+      return;
+    }
+    if (!isBinary) plain.push(Buffer.from(buf).toString('utf8'));
+    else {
+      const m = channel.open(buf);
+      if (m.kind === KIND_BINARY) frames.push(m.payload);
+      else texts.push(JSON.parse(new TextDecoder().decode(m.payload)) as ServerMsg);
+    }
+    wake();
+  });
+  const until = <T>(f: () => T | undefined) =>
+    new Promise<T>((done) => {
+      const check = () => {
+        const v = f();
+        if (v !== undefined) done(v);
+      };
+      wake = check;
+      check();
+    });
+  return {
+    ws,
+    closed,
+    texts,
+    frames,
+    plain,
+    until,
+    send: (msg: unknown) => ws.send(channel!.seal(KIND_TEXT, new TextEncoder().encode(JSON.stringify(msg)))),
+  };
+}
 
 test('join page is plain ES5 (Internet Explorer 11)', () => {
   const src = readFileSync(join(repo, 'packages/join-page/join.js'), 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
@@ -100,7 +157,10 @@ test('join flow, editor gate, admin API and WebSocket handshake', async () => {
     const state = (await r.json()) as { ok: boolean; users: Array<{ name: string; role: string }>; invite: { url: string } };
     assert.equal(state.ok, true);
     assert.deepEqual(state.users.map((u) => [u.name, u.role]).sort(), [['김민수', 'editor'], ['호스트', 'host']]);
-    assert.match(state.invite.url, new RegExp(`/j/${token}$`));
+    const inviteKey = host.auth.inviteInfo().key;
+    assert.match(state.invite.url, new RegExp(`/j/${token}#k=${inviteKey}$`));
+    assert.match(host.hostUrl, new RegExp(`#k=${host.auth.hostKey}$`));
+    assert.notEqual(inviteKey, host.auth.hostKey);
     r = await fetch(`${base}/api/admin/invite/reissue`, {
       method: 'POST',
       headers: { cookie: hostCookie, 'x-admin-key': host.auth.adminKey, origin: 'http://evil.example' },
@@ -116,25 +176,39 @@ test('join flow, editor gate, admin API and WebSocket handshake', async () => {
       ws.on('open', () => done(101));
     });
     assert.equal(refused, 403);
-    const ws = new WebSocket(wsUrl, { headers: { cookie, origin: base } });
-    sockets.push(ws);
-    const got = await new Promise<{ welcome: ServerMsg; doc: Uint8Array }>((done, fail) => {
-      let welcome: ServerMsg | undefined;
-      ws.on('message', (data, isBinary) => {
-        if (!isBinary) {
-          const m = JSON.parse(data.toString()) as ServerMsg;
-          if (m.t === 'welcome') welcome = m;
-        } else if (welcome) {
-          done({ welcome, doc: decodeFrame(new Uint8Array(data as Buffer)).payload });
-        }
-      });
-      ws.on('error', fail);
-    });
-    assert.equal(got.welcome.t, 'welcome');
-    assert.deepEqual(new Uint8Array(got.doc), HWP);
-    ws.send(JSON.stringify({ t: 'ping' }));
-    const pong = await new Promise<ServerMsg>((done) => ws.on('message', (d, b) => !b && done(JSON.parse(d.toString()) as ServerMsg)));
-    assert.equal(pong.t, 'pong');
+    // encrypted: the invite's key opens the session, the welcome and the document arrive sealed
+    const key = fromBase64Url(inviteKey)!;
+    const good = secureSocket(wsUrl, { cookie, origin: base }, key);
+    sockets.push(good.ws);
+    const welcome = await good.until(() => good.texts.find((m) => m.t === 'welcome'));
+    const doc = await good.until(() => good.frames[0]);
+    assert.equal(welcome.t, 'welcome');
+    assert.deepEqual(new Uint8Array(decodeFrame(doc).payload), HWP);
+    assert.deepEqual(good.plain, [], 'nothing but the hello travels in clear');
+    good.send({ t: 'ping' });
+    await good.until(() => good.texts.find((m) => m.t === 'pong'));
+
+    // a stolen cookie without the key: refused, and the real user stays connected
+    const kim = host.auth.all().find((p) => p.name === '김민수')!;
+    const thief = secureSocket(wsUrl, { cookie, origin: base }, fromBase64Url(host.auth.hostKey)!);
+    sockets.push(thief.ws);
+    assert.equal(await thief.closed, CLOSE_BAD_KEY);
+    assert.equal(thief.texts.length, 0);
+    assert.equal(host.hub.isConnected(kim.id), true);
+    good.send({ t: 'ping' });
+    const pongs = good.texts.filter((m) => m.t === 'pong').length;
+    await good.until(() => (good.texts.filter((m) => m.t === 'pong').length > pongs ? true : undefined));
+
+    // plain JSON instead of the hello is refused too
+    const old = new WebSocket(wsUrl, { headers: { cookie, origin: base } });
+    sockets.push(old);
+    old.on('open', () => old.send(JSON.stringify({ t: 'ping' })));
+    assert.equal(await new Promise<number>((done) => old.on('close', (code) => done(code))), 4400);
+
+    // a reissued link brings a new key; those who joined before keep theirs
+    host.hub.reissue(60 * 60_000, false);
+    assert.notEqual(host.auth.inviteInfo().key, inviteKey);
+    assert.equal(host.auth.get(kim.id)!.key, inviteKey);
   } finally {
     for (const s of sockets) s.close();
     await host.close();

@@ -8,6 +8,12 @@ test('desktop join links', () => {
   assert.equal(joinUrlOf(`  http://10.1.2.3:7701/j/${t}?x=1#frag `), `http://10.1.2.3:7701/j/${t}?shell=desktop`);
   const wrapped = `rhwp-cowork://join?u=${encodeURIComponent(`http://192.168.0.10:7700/j/${t}`)}`;
   assert.equal(joinUrlOf(wrapped), `http://192.168.0.10:7700/j/${t}?shell=desktop`);
+  // the session key fragment is kept (and only that)
+  const k = 'k'.repeat(40) + '_-A';
+  assert.equal(joinUrlOf(`http://192.168.0.10:7700/j/${t}#k=${k}`), `http://192.168.0.10:7700/j/${t}?shell=desktop#k=${k}`);
+  const wrappedKey = `rhwp-cowork://join?u=${encodeURIComponent(`http://192.168.0.10:7700/j/${t}#k=${k}`)}`;
+  assert.equal(joinUrlOf(wrappedKey), `http://192.168.0.10:7700/j/${t}?shell=desktop#k=${k}`);
+  assert.equal(joinUrlOf(`http://192.168.0.10:7700/j/${t}#k=short`), `http://192.168.0.10:7700/j/${t}?shell=desktop`);
   // refused: other schemes, other paths, credentials, short tokens, nested schemes
   for (const bad of [
     `https://example.com/j/${t}`,

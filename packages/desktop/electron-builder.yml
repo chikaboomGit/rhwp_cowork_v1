@@ -19,6 +19,11 @@ extraResources:
     to: licenses/rhwp-cowork-LICENSE.txt
   - from: ../../vendor/rhwp/LICENSE
     to: licenses/rhwp-LICENSE.txt
+  # the editor bundles @noble (WebSocket encryption, docs/lan-encryption.md); paths follow package-lock.json
+  - from: ../../node_modules/@noble/ciphers/LICENSE
+    to: licenses/noble-ciphers-LICENSE.txt
+  - from: ../client/node_modules/@noble/hashes/LICENSE
+    to: licenses/noble-hashes-LICENSE.txt
 asar: true
 compression: maximum
 protocols:

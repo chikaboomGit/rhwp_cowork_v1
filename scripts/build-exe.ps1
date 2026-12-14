@@ -82,10 +82,12 @@ if ($Wasm -or -not (Test-Path -LiteralPath (Join-Path $pkg 'rhwp_bg.wasm'))) {
 }
 
 # ---------------------------------------------------------------- npm packages
-if (-not (Test-Path -LiteralPath (Join-Path $root 'node_modules\electron-builder\cli.js'))) {
+# @noble/ciphers: the editor's WebSocket encryption (added in a later version than older checkouts)
+if (-not (Test-Path -LiteralPath (Join-Path $root 'node_modules\electron-builder\cli.js')) -or
+    -not (Test-Path -LiteralPath (Join-Path $root 'node_modules\@noble\ciphers\package.json'))) {
     Push-Location $root
     try {
-        Invoke-Checked 'npm ci (workspace: esbuild, electron-builder)' { & npm ci --no-audit --no-fund }
+        Invoke-Checked 'npm ci (workspace: esbuild, electron-builder, @noble)' { & npm ci --no-audit --no-fund }
     } finally {
         Pop-Location
     }
