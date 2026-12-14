@@ -2,7 +2,7 @@
 
 상태: 구현·자체 시험 끝남, 직원 PC(Windows) 확인 전 (2026-12-15)
 무엇을: 호스트와 참여자 사이의 WebSocket(문서 내용, 편집, 잠금, 작성자 기록, 저장용 스냅숏)을 초대 링크마다 다른 키로 암호화한다.
-어떻게: 초대 링크 끝 `#k=`에 32바이트 키를 실어 보내고(브라우저는 `#` 뒤를 서버로 보내지 않음), 연결마다 HKDF-SHA256으로 방향별 키를 만들어 ChaCha20-Poly1305로 모든 메시지를 감싼다. 서버는 `node:crypto`, 편집기는 `@noble/ciphers`·`@noble/hashes`(MIT)를 쓴다.
+어떻게: 초대 링크 끝 `#k=`에 32바이트 키를 실어 보내고(브라우저는 `#` 뒤를 서버로 보내지 않음), 연결마다 HKDF-SHA256으로 방향별 키를 만들어 ChaCha20-Poly1305로 모든 메시지를 감싼다. 암호는 양쪽 모두 `@noble/ciphers`(MIT), HKDF는 서버가 `node:crypto`, 편집기가 `@noble/hashes`(MIT)를 쓴다.
 
 ## 1. 배경
 
@@ -18,7 +18,7 @@
 | 암호 | ChaCha20-Poly1305 (AEAD) | AES-GCM: 순수 JS 구현이 느리고 타이밍 공격에 약함 |
 | 키 유도 | HKDF-SHA256, 연결마다 양쪽 난수 16바이트씩을 salt로 | 키를 그대로 쓰기(연결 사이 재전송을 막지 못함) |
 | 편집기 쪽 구현 | `@noble/ciphers` 2.5.0, `@noble/hashes` 2.5.0 (MIT, 의존성 없음, 외부 감사 받음, 버전 고정) | 직접 구현(검증 부담), `crypto.subtle`(http에서 없음) |
-| 서버 쪽 구현 | `node:crypto` (표준 라이브러리) | — |
+| 서버 쪽 구현 | 암호는 `@noble/ciphers`, HKDF·난수는 `node:crypto` | 암호까지 `node:crypto`: Electron의 Node는 BoringSSL이라 `chacha20-poly1305`가 없음(0.7.0에서 호스트가 모든 연결을 거절, 0.7.1에서 고침) |
 | 키 단위 | 초대 링크마다 하나, 호스트 편집기는 따로 하나 | 참여자마다 하나(링크 하나를 여럿이 쓰는 현재 방식과 맞지 않음) |
 
 ## 3. 설계
@@ -75,7 +75,8 @@
 | 파일 | 내용 |
 |---|---|
 | `packages/protocol/src/secure.ts` (새) | 배치·상수, base64url, hello 만들기/읽기, nonce, 종류 바이트 |
-| `packages/server/src/secure-channel.ts` (새) | `ServerChannel` (node:crypto) |
+| `packages/server/src/secure-channel.ts` (새) | `ServerChannel` (암호 @noble, HKDF node:crypto) |
+| `scripts/electron-crypto-check.ts`·`.sh` (새, 0.7.1) | 배포 exe의 Electron 안에서 호스트를 띄워 암호 연결 확인. `build-exe.sh`가 마지막에 돌림 |
 | `packages/client/src/secure-channel.ts` (새) | `ClientChannel` (@noble), `takeSessionKey` |
 | `packages/server/src/auth.ts` | 초대 키, 호스트 키, `Participant.key` |
 | `packages/server/src/http.ts` | 링크에 `#k=`, `/ws` 연결 과정, auth 뒤에 `hub.attach` |
@@ -113,3 +114,4 @@
 ## 8. 경과
 
 - 2026-12-15: 사용자 요청("랜 통신 구간에 E2E 적용")으로 설계·구현·자체 시험.
+- 2026-12-15: 0.7.0 exe에서 호스트 창이 "보안 키가 맞지 않아…"로 거절됨(직원 PC). 원인: Electron의 `node:crypto`(BoringSSL)에 `chacha20-poly1305`가 없어 서버가 모든 프레임을 못 풂(wine에서 `Unknown cipher` 실측). 서버 암호를 @noble로 바꾸고, Electron 안에서 확인하는 점검을 빌드에 넣음. 시험이 일반 Node(OpenSSL)로만 호스트를 띄운 것이 빠진 이유.

@@ -17,8 +17,10 @@ The approved design is in `docs/plan.md`; rhwp internals found in Phase 0 are in
 - Never write session authorship/highlights into the HWP file; they live in the authorship layer only.
 - The WebSocket is encrypted end to end on the LAN (`docs/lan-encryption.md`): the session key travels only in the link
   fragment `#k=` (invite key per link, a separate host key), hello/hello + sealed `{"t":"auth"}` before `hub.attach`, then
-  ChaCha20-Poly1305 frames. Layout lives in `packages/protocol/src/secure.ts`; the server uses `node:crypto`, the editor
-  `@noble/ciphers`/`@noble/hashes` 2.5.0 (no `crypto.subtle` on plain http). Never send the key to the server or log it,
+  ChaCha20-Poly1305 frames. Layout lives in `packages/protocol/src/secure.ts`; the cipher is `@noble/ciphers` 2.5.0 on both
+  sides (Electron's Node uses BoringSSL: `node:crypto` has no `chacha20-poly1305` there, which broke 0.7.0), HKDF is
+  `node:crypto` on the server and `@noble/hashes` in the editor (no `crypto.subtle` on plain http). Unit tests and e2e run
+  the host in plain Node, so `scripts/electron-crypto-check.sh` (run by `build-exe.sh`) checks it inside the packaged Electron. Never send the key to the server or log it,
   and keep `#k=` intact wherever links are built or parsed (`http.ts`, `join.js`, `links.ts`).
 - The original document is never overwritten by default (`<name>_공동편집.hwpx`, confirmed versions under `확인본/`).
   Saved files are always HWPX (`SAVE_FORMAT`, user decision 2026-12-14): "저장" and confirmed versions ask an editor for an

@@ -1,7 +1,10 @@
 // Server side of the encrypted WebSocket (layout: packages/protocol/src/secure.ts,
-// design: docs/lan-encryption.md). node:crypto only.
+// design: docs/lan-encryption.md). The host runs inside Electron, whose Node uses BoringSSL:
+// node:crypto has no 'chacha20-poly1305' there ("Unknown cipher"), so the cipher comes from
+// @noble/ciphers like in the editor; HKDF and random bytes stay with node:crypto (both work).
 
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
+import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { hkdfSync, randomBytes } from 'node:crypto';
 import {
   frameNonce,
   helloSalt,
@@ -15,34 +18,31 @@ import {
 } from '../../protocol/src/index.ts';
 
 export class ServerChannel {
-  private sendKey: Buffer;
-  private recvKey: Buffer;
+  private sendKey: Uint8Array;
+  private recvKey: Uint8Array;
   private sent = 0;
   private received = 0;
 
   constructor(key: Uint8Array, clientNonce: Uint8Array, serverNonce: Uint8Array) {
     if (key.length !== KEY_BYTES) throw new Error('bad session key');
     const salt = helloSalt(clientNonce, serverNonce);
-    this.sendKey = Buffer.from(hkdfSync('sha256', key, salt, INFO_S2C, KEY_BYTES));
-    this.recvKey = Buffer.from(hkdfSync('sha256', key, salt, INFO_C2S, KEY_BYTES));
+    this.sendKey = new Uint8Array(hkdfSync('sha256', key, salt, INFO_S2C, KEY_BYTES));
+    this.recvKey = new Uint8Array(hkdfSync('sha256', key, salt, INFO_C2S, KEY_BYTES));
   }
 
   static nonce(): Uint8Array {
     return new Uint8Array(randomBytes(16));
   }
 
-  seal(kind: number, payload: Uint8Array): Buffer {
-    const c = createCipheriv('chacha20-poly1305', this.sendKey, frameNonce(this.sent++), { authTagLength: TAG_BYTES });
-    return Buffer.concat([c.update(packPlain(kind, payload)), c.final(), c.getAuthTag()]);
+  seal(kind: number, payload: Uint8Array): Uint8Array {
+    return chacha20poly1305(this.sendKey, frameNonce(this.sent++)).encrypt(packPlain(kind, payload));
   }
 
   /** Throws when the frame is forged, damaged, repeated or out of order. */
   open(frame: Uint8Array): Plain {
     if (frame.length < TAG_BYTES + 1) throw new Error('short frame');
-    const d = createDecipheriv('chacha20-poly1305', this.recvKey, frameNonce(this.received), { authTagLength: TAG_BYTES });
-    d.setAuthTag(frame.subarray(frame.length - TAG_BYTES));
-    const plain = Buffer.concat([d.update(frame.subarray(0, frame.length - TAG_BYTES)), d.final()]);
+    const plain = chacha20poly1305(this.recvKey, frameNonce(this.received)).decrypt(frame);
     this.received++;
-    return unpackPlain(new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength));
+    return unpackPlain(plain);
   }
 }

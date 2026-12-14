@@ -25,3 +25,5 @@ docker run --rm \
   bash -ec "node /project/node_modules/electron-builder/cli.js --win portable --x64 --config electron-builder.yml --publish never; chown -R $(id -u):$(id -g) release"
 
 ls -l packages/desktop/release/*.exe
+# the host runs in Electron's Node (BoringSSL): check the encrypted WebSocket there, not only in plain Node
+scripts/electron-crypto-check.sh

@@ -38,7 +38,7 @@ test('base64url round trip and hello parsing', () => {
   assert.equal(parseHello('not json'), null);
 });
 
-test('node and noble channels understand each other', () => {
+test('server and editor channels understand each other', () => {
   const { client, server } = pair();
   let got = server.open(client.seal(KIND_TEXT, text(AUTH_TEXT)));
   assert.equal(got.kind, KIND_TEXT);
