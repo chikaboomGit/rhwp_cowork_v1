@@ -13,7 +13,14 @@ import { CommandDispatcher } from '@/command/dispatcher';
 import { CanvasView } from '@/view/canvas-view';
 import { AutosaveManager } from '@/recovery/autosave-manager';
 import { LocalFontsModal } from '@/ui/local-fonts-modal';
-import { detectLocalFonts, getLocalFontState, isLocalFontAccessSupported, loadStoredLocalFonts } from '@/core/local-fonts';
+import {
+  changedLocalFontNames,
+  detectLocalFonts,
+  getLocalFontRecords,
+  getLocalFontState,
+  isLocalFontAccessSupported,
+  loadStoredLocalFonts,
+} from '@/core/local-fonts';
 import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
 import { decodeRhwpPath, encodeRhwpPath, fromRhwpPath, toRhwpPath, type ContainerAddr, type ParaAddr } from '../../protocol/src/index.ts';
@@ -107,9 +114,13 @@ export async function detectInstalledFonts(fonts: ShellFonts | undefined, timeou
   const run = (async () => {
     if (!isLocalFontAccessSupported()) return false;
     if (!getLocalFontState().loaded) await loadStoredLocalFonts();
-    if (getLocalFontState().source === 'local-font-access') return false;
+    if (getLocalFontState().source === 'local-font-access') {
+      if (fonts) void redetectIfListChanged(fonts);
+      return false;
+    }
     await detectLocalFonts({ force: true });
     console.info('[cowork] local fonts:', getLocalFontState().count);
+    if (fonts) localStorage.setItem(FONT_LIST_KEY, await fontListSignature(fonts));
     return true;
   })().catch((err) => {
     console.warn('[cowork] local fonts not available', err);
@@ -122,6 +133,36 @@ export async function detectInstalledFonts(fonts: ShellFonts | undefined, timeou
     void run.then(async (detected) => {
       if (detected) (await studioReady).bus.emit('local-fonts-changed', { source: 'cowork' });
     });
+  }
+}
+
+const FONT_LIST_KEY = 'rhwp-cowork-font-list';
+
+/** The app's font list in short (FNV-1a of the PostScript names): tells when the stored detection is out of date. */
+async function fontListSignature(fonts: ShellFonts): Promise<string> {
+  const list = await fonts.list();
+  let h = 0x811c9dc5;
+  for (const f of list) for (const c of `${f.postscriptName}\n`) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0;
+  return `${list.length}:${h.toString(16)}`;
+}
+
+/**
+ * The stored detection may predate fonts the app reads now (installed later, or Hancom Office's own folder,
+ * read since 0.6.1): detect again in the background when the app's list differs, then redraw the way the
+ * studio's own "로컬 글꼴 재감지" does (that source also drops the substitutes registered before).
+ */
+async function redetectIfListChanged(fonts: ShellFonts): Promise<void> {
+  try {
+    const sig = await fontListSignature(fonts);
+    if (localStorage.getItem(FONT_LIST_KEY) === sig) return;
+    const before = getLocalFontRecords({ includeRegistered: true });
+    const found = await detectLocalFonts({ force: true });
+    localStorage.setItem(FONT_LIST_KEY, sig);
+    const changedNames = changedLocalFontNames(before, getLocalFontRecords({ includeRegistered: true }));
+    console.info('[cowork] local fonts changed:', getLocalFontState().count, changedNames.length);
+    (await studioReady).bus.emit('local-fonts-changed', { fonts: found, changedNames, source: 'options-dialog' });
+  } catch (err) {
+    console.warn('[cowork] local fonts not refreshed', err);
   }
 }
 

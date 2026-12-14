@@ -6,8 +6,9 @@
 // also fails while the window is still hidden. The app therefore lists the font files itself and the
 // editor page gets a queryLocalFonts() built on these calls (packages/client/src/rhwp-adapter.ts).
 //
-// Only font files are read (Windows: the system and per-user font folders plus the registered font
-// paths); the page can ask for the faces of this list by number and nothing else.
+// Only font files are read (Windows: Hancom Office's own font folders, the system and per-user font folders
+// plus the registered font paths); the page can ask for the faces of this list by number and nothing else.
+// Hancom's folders come first: Hangul draws with those files, and some faces (HY울릉도M …) exist only there.
 
 import { execFile } from 'node:child_process';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
@@ -22,7 +23,7 @@ export interface FontMeta {
   style: string;
 }
 
-interface FontEntry extends FontMeta {
+export interface FontEntry extends FontMeta {
   file: string;
   /** Start of this face's table directory in the file (0 unless a collection). */
   offset: number;
@@ -82,17 +83,62 @@ function entries(): Promise<FontEntry[]> {
 
 async function scan(): Promise<FontEntry[]> {
   const files = new Set<string>();
-  for (const dir of fontDirs()) for (const f of await walk(dir, 3)) files.add(f);
+  const hancom = process.platform === 'win32' ? await hancomFontDirs(programFilesDirs()) : [];
+  for (const dir of [...hancom, ...fontDirs()]) for (const f of await walk(dir, 3)) files.add(f);
   for (const f of await registeredFonts()) files.add(f);
+  return collectFaces([...files]);
+}
+
+/** The faces of these files in order; a PostScript name met before is skipped (the earlier file wins). */
+export async function collectFaces(files: string[]): Promise<FontEntry[]> {
   const out: FontEntry[] = [];
+  const seen = new Set<string>();
   for (const file of files) {
     try {
-      for (const face of await readFaces(file)) out.push({ ...face, id: out.length, file });
+      for (const face of await readFaces(file)) {
+        const key = face.postscriptName.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ ...face, id: out.length, file });
+      }
     } catch {
       /* unreadable or not a font: skip */
     }
   }
   return out;
+}
+
+function programFilesDirs(): string[] {
+  return [...new Set([process.env['ProgramFiles(x86)'], process.env.ProgramFiles].filter((d): d is string => Boolean(d)))];
+}
+
+/** Hancom Office's font folders, `<base>\Hnc\<product>[\<version>]\Shared\TTF`, newest product first. */
+export async function hancomFontDirs(bases: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const base of bases) {
+    const hnc = join(base, 'Hnc');
+    for (const product of await subdirs(hnc)) {
+      const p = join(hnc, product);
+      for (const dir of [p, ...(await subdirs(p)).map((v) => join(p, v))]) {
+        const ttf = (await subdirs(join(dir, 'Shared'))).find((n) => n.toLowerCase() === 'ttf');
+        if (ttf) out.push(join(dir, 'Shared', ttf));
+      }
+    }
+  }
+  return out;
+}
+
+/** Folder names in `dir`, in reverse name order ("Office 2022" before "Office 2018"); none if unreadable. */
+async function subdirs(dir: string): Promise<string[]> {
+  try {
+    return (await readdir(dir, { withFileTypes: true }))
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort()
+      .reverse();
+  } catch {
+    return [];
+  }
 }
 
 function fontDirs(): string[] {

@@ -221,6 +221,10 @@
     - preload가 `rhwpCoworkShell.fonts`(목록, 번호별 이름 표 글꼴, 번호별 전체 파일)를 노출하고, 어댑터 `installShellFontAccess()`가 이것으로 `window.queryLocalFonts`를 만듭니다.
     - 열거 호출의 `blob()`은 head·name·OS/2 표만 담은 작은 글꼴을 돌려줍니다. studio는 열거할 때 모든 face의 이름 표(한글 이름 포함)를 읽습니다. `postscriptNames` 지정 호출은 그리기·측정용으로 전체 파일을 돌려줍니다.
     - `detectInstalledFonts()`는 studio 부팅 전에 `detectLocalFonts({force:true})`를 실행합니다. 15초를 넘기면 편집기를 먼저 띄우고, 끝난 뒤 `local-fonts-changed`를 보내 다시 그립니다. 결과는 studio가 출처(origin)별로 저장하므로 다음 실행부터는 건너뜁니다.
+  - **추가(0.6.1)**: 한컴오피스는 일부 글꼴을 자기 폴더에만 둡니다. 직원 PC 실측(2026-12-15): `HYWULM.TTF`(HY울릉도M)가 `C:\Program Files (x86)\Hnc\Office 2022\HOffice120\Shared\TTF\All`에만 있고, Windows 글꼴 폴더와 레지스트리에는 없었습니다. GDI(`InstalledFontCollection`)에는 보였지만 전용 프로그램은 찾지 못해 대체 글꼴로 그렸습니다.
+    - 그래서 `hancomFontDirs()`가 `Program Files [(x86)]\Hnc\<제품>[\<버전>]\Shared\TTF`(새 제품 먼저)를 Windows 글꼴 폴더보다 **먼저** 읽고, `collectFaces()`는 같은 PostScript 이름이 다시 나오면 건너뜁니다. 한글이 쓰는 파일이 이기도록 한 사용자 결정입니다(2026-12-15).
+    - studio는 감지 결과를 저장해 두고 다시 감지하지 않습니다. 그래서 어댑터가 전용 프로그램 글꼴 목록의 요약값(`rhwp-cowork-font-list`, PostScript 이름의 FNV-1a)을 저장해 둡니다. 값이 바뀌면 편집기를 띄운 뒤 뒤에서 다시 감지하고, studio의 [로컬 글꼴 재감지]와 같은 이벤트(`source: 'options-dialog'`)로 다시 그립니다.
+    - 브라우저 참여자의 `local()` 확인으로는 한컴 폴더에만 있는 글꼴을 찾지 못합니다(**미확인**: Windows에서 실측하지 않음).
   - **검증**: 실제 Electron 45.7.0(Linux, `--ozone-platform=headless`)을 참여자(`http://192.168.x.x`)와 호스트(`127.0.0.1`)로 띄웠습니다. 두 경우 모두 설치 글꼴이 감지되었고(2711개) 본문에 그 글꼴로 그려졌습니다. 이름이 한글인 시험 글꼴(`시험울릉도M`/`SihumWulM`)도 같았습니다. 이전 방식은 참여자에서 감지 자체가 되지 않았습니다. 단위 테스트 `tests/unit/fonts.test.ts`.
   - 화면 없는 Electron에서는 창 크기가 0이라 첫 쪽을 그리지 못합니다. 자동화할 때는 CDP로 뷰포트를 지정합니다.
 

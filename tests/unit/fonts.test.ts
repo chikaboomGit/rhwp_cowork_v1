@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { nameTablesFont, readFaces } from '../../packages/desktop/src/fonts.ts';
+import { collectFaces, hancomFontDirs, nameTablesFont, readFaces } from '../../packages/desktop/src/fonts.ts';
 
 /** A name table with Windows Unicode records: [language, nameID, text]. */
 function nameTable(recs: Array<[number, number, string]>): Buffer {
@@ -104,6 +104,30 @@ test('installed fonts: every face of a collection', async () => {
     );
     const mini = Buffer.from(await nameTablesFont(file, 20 + a.length));
     assert.ok(mini.includes(second));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('installed fonts: Hancom Office font folders are found, newest first, and win over the Windows folder', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cowork-fonts-'));
+  try {
+    const x86 = join(dir, 'Program Files (x86)');
+    const ttf = (...p: string[]) => join(x86, 'Hnc', ...p, 'Shared', 'TTF');
+    for (const d of [ttf('Office 2022', 'HOffice120'), ttf('Office 2018', 'HOffice100'), ttf('Hwp80'), join(x86, 'Hnc', 'Office 2022', 'HOffice120', 'Bin')]) mkdirSync(d, { recursive: true });
+    assert.deepEqual(await hancomFontDirs([x86, join(dir, 'missing')]), [ttf('Office 2022', 'HOffice120'), ttf('Office 2018', 'HOffice100'), ttf('Hwp80')]);
+
+    // the same face in Hancom's folder (Hangul draws with it) and in the Windows folder: the first file wins
+    mkdirSync(join(ttf('Office 2022', 'HOffice120'), 'All'));
+    const hancom = join(ttf('Office 2022', 'HOffice120'), 'All', 'HYWULM.TTF');
+    const windows = join(dir, 'Fonts', 'hywulm.ttf');
+    mkdirSync(join(dir, 'Fonts'));
+    writeFileSync(hancom, face(tables, 0));
+    writeFileSync(windows, face(tables, 0));
+    const other = join(dir, 'Fonts', 'other.ttf');
+    writeFileSync(other, face({ head: tables.head, name: nameTable([[0x409, 1, 'Other'], [0x409, 6, 'Other-Regular']]) }, 0));
+    const faces = await collectFaces([hancom, windows, other, join(dir, 'Fonts', 'broken.ttf')]);
+    assert.deepEqual(faces.map((f) => [f.id, f.postscriptName, f.file]), [[0, 'HYwulM', hancom], [1, 'Other-Regular', other]]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
