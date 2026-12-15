@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { createServer as netServer, type AddressInfo } from 'node:net';
+import { connect as netConnect, createServer as netServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -115,6 +115,52 @@ async function fakeVllm() {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return { st, url, close: () => new Promise<void>((r) => server.close(() => r())) };
+}
+
+/**
+ * WebSocket message payloads in one direction of a recorded connection (after the HTTP upgrade),
+ * unmasked: a client's frames are XOR-masked, which hides text from a plain byte search.
+ */
+function wsPayloads(stream: Buffer): Buffer[] {
+  const out: Buffer[] = [];
+  let i = stream.indexOf('\r\n\r\n') + 4;
+  while (i > 3 && i + 2 <= stream.length) {
+    let len = stream[i + 1]! & 0x7f;
+    const masked = (stream[i + 1]! & 0x80) !== 0;
+    let at = i + 2;
+    if (len === 126) (len = stream.readUInt16BE(at)), (at += 2);
+    else if (len === 127) (len = Number(stream.readBigUInt64BE(at))), (at += 8);
+    const mask = masked ? stream.subarray(at, at + 4) : null;
+    if (masked) at += 4;
+    if (at + len > stream.length) break;
+    const p = Buffer.from(stream.subarray(at, at + len));
+    if (mask) for (let k = 0; k < p.length; k++) p[k]! ^= mask[k & 3]!;
+    out.push(p);
+    i = at + len;
+  }
+  return out;
+}
+
+/** A TCP proxy in front of `port` that keeps every byte passing (an eavesdropper on the tunnel). */
+async function tap(port: number) {
+  const up: Buffer[] = [];
+  const down: Buffer[] = [];
+  const server = netServer((c) => {
+    const relay = netConnect(port, '127.0.0.1');
+    c.on('data', (d) => (up.push(d), relay.write(d)));
+    relay.on('data', (d) => (down.push(d), c.write(d)));
+    c.on('close', () => relay.destroy());
+    relay.on('close', () => c.destroy());
+    c.on('error', () => relay.destroy());
+    relay.on('error', () => c.destroy());
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  return {
+    port: (server.address() as AddressInfo).port,
+    /** Everything seen, raw and as unmasked WebSocket payloads. */
+    bytes: () => Buffer.concat([...up, ...down, ...wsPayloads(Buffer.concat(up)), ...wsPayloads(Buffer.concat(down))]),
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  };
 }
 
 const nodeFetch: LlmFetch = (url, init) => fetch(url, init);
@@ -242,7 +288,7 @@ test('model server gateway: stream, key, cancel, timeout, limits; the log has no
   }
 });
 
-test('autocomplete end to end: editor -> host -> relay -> model server; cancel reaches the model', async () => {
+test('autocomplete end to end: editor -> host -> relay -> model server; cancel reaches the model; the tunnel is not readable', async () => {
   const v = await fakeVllm();
   const root = mkdtempSync(join(tmpdir(), 'cowork-ac-'));
   const relayLog: string[] = [];
@@ -257,6 +303,7 @@ test('autocomplete end to end: editor -> host -> relay -> model server; cancel r
     llm: g,
   });
   let host: Awaited<ReturnType<typeof startHost>> | null = null;
+  let wire: Awaited<ReturnType<typeof tap>> | null = null;
   const sockets: Array<{ ws: { terminate(): void } }> = [];
   try {
     mkdirSync(join(root, 'edit'));
@@ -282,8 +329,9 @@ test('autocomplete end to end: editor -> host -> relay -> model server; cancel r
     const e0 = await within('message', s.until(() => of('completeEnd', 'c0')[0]));
     assert.deepEqual(e0, { t: 'completeEnd', id: 'c0', ok: false, reason: 'unavailable' });
 
-    // the host connects to the relay, which has a model: editors are told
-    h.relay.connect(`127.0.0.1:${relayBase}`);
+    // the host connects to the relay (through an eavesdropper), which has a model: editors are told
+    wire = await tap(relayBase);
+    h.relay.connect(`127.0.0.1:${wire.port}`);
     await within('message', s.until(() => of('llm').find((m) => m.available)));
     await sleep(200); // the next request is not "too fast" for the host
 
@@ -292,6 +340,13 @@ test('autocomplete end to end: editor -> host -> relay -> model server; cancel r
     assert.equal(e1.ok, true);
     assert.equal(of('completeChunk', 'c1').map((m) => m.text).join(''), '회의 결과를 보고드립니다.');
     assert.ok(String((v.st.bodies.at(-1)!.messages as Array<{ content: string }>)[0]!.content).includes(`2026년 정기 회의${CURSOR_MARK}`));
+    // the text and the answer reached the model and the editor, but the wire between host and relay
+    // never carried them (nor the version or cookie name of the registration) readably
+    const seen = wire.bytes();
+    assert.ok(seen.length > 200, 'the tunnel went through the tap');
+    for (const plain of ['2026년 정기 회의', '정기', '보고드립니다', h.http.cookieName, '"app"']) {
+      assert.ok(!seen.includes(Buffer.from(plain)), `not on the wire: ${plain}`);
+    }
 
     // a cancel from the editor stops the model's stream
     v.st.mode = 'hang';
@@ -324,6 +379,7 @@ test('autocomplete end to end: editor -> host -> relay -> model server; cancel r
     for (const x of sockets) x.ws.terminate();
     await host?.close();
     await relay.close();
+    await wire?.close();
     await v.close();
     rmSync(root, { recursive: true, force: true });
   }

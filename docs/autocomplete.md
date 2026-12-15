@@ -96,7 +96,7 @@
 
 ```
 rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
-    --vllm-url http://<모델 서버>:8000   (/v1은 붙여도 되고 안 붙여도 됨)
+    --vllm-url https://<모델 서버>:8000  (http도 됨. 다른 PC면 https 권장, 6절. /v1은 붙여도 되고 안 붙여도 됨)
     [--vllm-key <키> | 환경 변수 RHWP_VLLM_KEY] [--vllm-model <이름>]  (없으면 /v1/models의 첫 모델)
     [--vllm-timeout 8] [--vllm-max-concurrency 8]
     [--log-file <경로>] [--log-level error|info|debug]
@@ -114,7 +114,17 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
 
 ## 6. 보안
 
-- **결정 필요(남은 일)**: `/tunnel`은 평문 `ws://`다. 그래서 호스트와 중계 서버 사이에서 커서 주변 글(앞 2000자, 뒤 600자)과 추천 글이 평문으로 지난다. 모델 서버 연결(보통 `http://`)도 마찬가지다. 편집 내용은 여전히 종단 간 암호다. 사내망에서만 쓰고 `--allow-hosts`로 호스트 대역을 좁히는 것을 권한다. 터널의 LLM 프레임 암호화는 별도로 검토한다.
+- 커서 주변 글(앞 2000자, 뒤 600자)과 추천 글이 지나는 구간(사용자 결정 2026-12-16)
+
+  | 구간 | 보호 |
+  |---|---|
+  | 편집기 ↔ 호스트 | 링크 키 종단 간 암호(`docs/lan-encryption.md`) |
+  | 호스트 ↔ 중계 서버 터널 | 연결마다 X25519 키 교환 + ChaCha20-Poly1305(`docs/relay-server.md` 3.3). 망 도청은 막고, 중계 서버인 척하는 공격은 막지 못함(키 고정 없음, A안) |
+  | 중계 서버 ↔ 모델 서버 | 코드 변경 없음. 모델 서버를 https로 열고 `--vllm-url https://<모델 서버>:<포트>`로 준다. 같은 PC면 망을 지나지 않는다 |
+
+  - 중계 서버는 프롬프트를 직접 만들기 때문에 글을 평문으로 다룬다. 끝에서 끝 암호화는 아니다.
+  - https 모델 서버는 설정 검사가 받는 것만 코드로 확인했다. 실제 TLS 연결(사내 인증서를 Windows 저장소가 믿는지)은 미확인이다.
+- 사내망에서만 쓰고 `--allow-hosts`로 호스트 대역을 좁히는 것을 권한다.
 - 중계 서버와 모델 서버는 그 글을 본다. 보안(DRM) 문서를 편집할 때는 공유 패널에서 자동완성을 끄도록 안내한다.
 - 호스트는 프롬프트를 고를 수 없다. 글자 수 제한, 동시 요청 수, 시간 제한은 중계 서버가 정한다.
 
@@ -130,6 +140,7 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
 | `packages/server/src/relay-config.ts`, `relay-cli.ts` | `--vllm-*`, `--log-file`, `--log-level`, `RHWP_VLLM_KEY` |
 | `packages/desktop/src/main.ts`, `relay/rhwp-cowork-relay.bat` | 중계 모드의 게이트웨이(`net.fetch`), 로그 파일, 트레이 표시, bat 안내 |
 | `packages/client/src/autocomplete.ts` (새), `rhwp-adapter.ts`, `hwp-keymap.ts`, `session.ts`, `share-panel.ts`, `main.ts`, `cowork.css` | 상태 기계, 상자, 키, 캐럿 문맥, 넣기, WebSocket 제공자, 켜고 끄기 |
+| `packages/protocol/src/relay.ts`, `packages/server/src/tunnel-cipher.ts` (새, 2026-12-16) | 터널 암호(키 교환 hello, 봉인), 터널 버전 2 |
 | `scripts/electron-crypto-check.ts` | 패키징된 Electron의 Node에서 게이트웨이 스트리밍과 취소 확인 |
 | `tests/unit/complete.test.ts`, `autocomplete.test.ts` (새), `tests/e2e/coedit.e2e.ts` | 아래 검증 |
 
@@ -153,7 +164,9 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
   - 그 뒤 저장한 HWPX를 다시 열어도 내용이 같음
   - `--relay`: 호스트 편집기 → hub → 중계 서버 → 가짜 모델(키 헤더 확인) → 추천 → Tab → 모두에게 반영
 - `scripts/electron-crypto-check.sh`(패키징된 Electron 45, BoringSSL, Node 24.23): "OK … autocomplete stream and cancel work"
+- 터널 암호(2026-12-16): 끝에서 끝 시험에 호스트↔중계 서버 사이 TCP 기록 프록시를 넣었다. WebSocket 마스크를 벗겨도 문맥 글·추천 글이 보이지 않고, 가짜 모델 서버에는 그대로 도착한다. 암호화 전 코드로는 이 확인이 실패했다.
 - 미확인
+  - https 모델 서버와의 실제 TLS 연결
   - 사내 vLLM(Gemma) 실기: 첫 토큰 지연, 추천 품질(표본 20건), 되풀이 제거 실패율, 모델 서버가 멈췄을 때 편집기가 조용히 꺼지는지
   - Windows의 `net.fetch` 경로(프록시, 인증서)와 트레이 표시
   - 실제 Windows IME(MS 한글 입력기)에서의 조합 이벤트 순서

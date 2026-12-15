@@ -25,6 +25,7 @@ import {
   TUN_API,
   TUN_API_RESULT,
   TUN_ASSIGNED,
+  TUN_REFUSED,
   TUN_REGISTER,
   TUNNEL_VERSION,
 } from '../../packages/protocol/src/index.ts';
@@ -35,6 +36,7 @@ import { ManifestSource, manifestUrlOf, type FetchedText } from '../../packages/
 import { parseRelayAddress, RelayLink } from '../../packages/server/src/relay-client.ts';
 import { batArguments, relayConfig } from '../../packages/server/src/relay-config.ts';
 import { RelayServer, type RelayServerOptions } from '../../packages/server/src/relay-server.ts';
+import { TunnelHandshake, type TunnelCipher } from '../../packages/server/src/tunnel-cipher.ts';
 import { secureSocket } from './helpers/secure-socket.ts';
 
 const repo = resolve(import.meta.dirname, '../..');
@@ -464,15 +466,32 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
     const dl = await fetch(`http://127.0.0.1:${base}/relay/app`);
     assert.equal(await dl.text(), 'MZ fake exe');
 
-    // a fake host answers the invite call outside the schema
+    // a host of tunnel version 1 (plain registration) is told to update
+    const old = new WebSocket(`ws://127.0.0.1:${base}/tunnel`);
+    await new Promise((ok) => old.on('open', ok));
+    old.send(encodeTunnel(TUN_REGISTER, 0, jsonBytes({ v: 1, app: APP, cookie: 'rc_sid_0123abcd' })));
+    const oldAnswer = await new Promise<Uint8Array>((ok) => old.once('message', (d) => ok(new Uint8Array(d as Buffer))));
+    const refusedOld = decodeTunnel(oldAnswer)!;
+    assert.equal(refusedOld.type, TUN_REFUSED);
+    assert.deepEqual(parseJsonObject(refusedOld.payload), { reason: 'version', relay: APP });
+
+    // a fake host (after the key exchange) answers the invite call outside the schema
     const tunnel = new WebSocket(`ws://127.0.0.1:${base}/tunnel`);
     await new Promise((ok) => tunnel.on('open', ok));
-    tunnel.send(encodeTunnel(TUN_REGISTER, 0, jsonBytes({ v: TUNNEL_VERSION, app: APP, cookie: 'rc_sid_0123abcd' })));
+    const hs = new TunnelHandshake('host');
+    tunnel.send(hs.hello);
+    let keys: TunnelCipher | null = null;
     let port = 0;
     tunnel.on('message', (data) => {
-      const f = decodeTunnel(new Uint8Array(data as Buffer))!;
+      const bytes = new Uint8Array(data as Buffer);
+      if (!keys) {
+        keys = hs.finish(bytes)!;
+        tunnel.send(keys.seal(encodeTunnel(TUN_REGISTER, 0, jsonBytes({ v: TUNNEL_VERSION, app: APP, cookie: 'rc_sid_0123abcd' }))));
+        return;
+      }
+      const f = decodeTunnel(keys.open(bytes))!;
       if (f.type === TUN_ASSIGNED) port = (parseJsonObject(f.payload) as { port: number }).port;
-      if (f.type === TUN_API) tunnel.send(encodeTunnel(TUN_API_RESULT, f.id, jsonBytes({ status: 200, body: { status: 'ok', doc: '<img src=x onerror=alert(1)>'.repeat(20), expiresAt: 1 } })));
+      if (f.type === TUN_API) tunnel.send(keys.seal(encodeTunnel(TUN_API_RESULT, f.id, jsonBytes({ status: 200, body: { status: 'ok', doc: '<img src=x onerror=alert(1)>'.repeat(20), expiresAt: 1 } }))));
     });
     const tunnelClosed = new Promise((ok) => tunnel.on('close', ok));
     await waitFor('assigned', () => port);

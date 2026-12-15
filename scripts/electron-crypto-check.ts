@@ -1,6 +1,6 @@
 // Runs inside the packaged app's Electron (ELECTRON_RUN_AS_NODE, see scripts/electron-crypto-check.sh):
 // starts a real host and joins it over the encrypted WebSocket, directly and through a relay server
-// (docs/relay-server.md, its tunnel and hash checks). Unit tests use plain Node (OpenSSL); Electron's
+// (docs/relay-server.md, its encrypted tunnel: X25519 + HKDF from node:crypto, and hash checks). Unit tests use plain Node (OpenSSL); Electron's
 // Node uses BoringSSL, which lacks some ciphers (0.7.0: 'chacha20-poly1305').
 // Also streams an autocomplete answer from a stand-in model server through the relay's gateway
 // (docs/autocomplete.md: SSE reading, AbortSignal.any / timeout, cancel) in Electron's Node.
@@ -119,7 +119,7 @@ async function main(): Promise<string> {
     if (!port) return 'FAIL the host did not register on the relay';
     const relayed = await joinAndReceive(host, `http://127.0.0.1:${port}`);
     if (Buffer.compare(Buffer.from(relayed), Buffer.from(HWP)) !== 0) return 'FAIL document differs through the relay';
-    return `OK encrypted join works, directly and through the relay; autocomplete stream and cancel work (node ${process.versions.node}, openssl ${process.versions.openssl})`;
+    return `OK encrypted join works, directly and through the relay (encrypted tunnel); autocomplete stream and cancel work (node ${process.versions.node}, openssl ${process.versions.openssl})`;
   } finally {
     await host.close();
     await relay.close();

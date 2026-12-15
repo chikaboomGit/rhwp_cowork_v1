@@ -66,7 +66,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   (`complete`/`completeCancel`, one per user). The relay builds the prompt itself (`complete.ts`): hosts send only
   prefix/suffix within limits. Suggestions show in a box under the caret (no ghost text), are inserted only through
   `insertAtCaret` (the editor's typing path: locks, capture, one undo step), never while the IME composes, after a 400 ms
-  pause, and any key cancels the request up to the model. This context crosses the tunnel in clear (documented exception).
+  pause, and any key cancels the request up to the model. The relay reads this context (not end to end); the tunnel itself
+  is encrypted (user decision 2026-12-16, tunnel v2, `tunnel-cipher.ts`: per-connection X25519 + HKDF from `node:crypto`,
+  ChaCha20-Poly1305 from `@noble/ciphers` over whole tunnel frames, no pinned relay key), and the model server is reached
+  over https (`--vllm-url https://...`).
   Relay logging: `--log-file`, `--log-level error|info|debug`; never log document text, suggestions or keys.
 - Trust server for hash lists (manifests): `https://otmgt.fss.or.kr/rhwp/manifests/<version>.json` (user decision 2026-12-15;
   default in `site-defaults.json`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
@@ -78,7 +81,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.
 - `packages/server/` — HTTP/WebSocket hub (runs inside Electron main; also standalone Node for dev/tests); relay server
   `relay-server.ts` + host side `relay-client.ts` + `relay-config.ts`, hash lists `asset-manifest.ts`, trust server `manifest-source.ts`,
-  model server `llm-gateway.ts`, relay log `log-file.ts`.
+  model server `llm-gateway.ts`, relay log `log-file.ts`, tunnel encryption `tunnel-cipher.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
   `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc).

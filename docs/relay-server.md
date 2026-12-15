@@ -5,7 +5,7 @@
 어떻게:
 - 호스트가 중계 서버로 나가는 WebSocket 터널 하나를 연다. 중계 서버는 세션마다 포트 하나를 열고, 참여자 요청 가운데 **정해진 것만** 형식을 검사해 터널로 넘긴다.
 - 편집기와 참여 페이지는 중계 서버가 **자기 exe 안의, 해시로 확인한 파일**로 내려 준다. 그래서 호스트는 중계 서버와 같은 버전이어야 한다.
-- 실시간 통신은 지금의 링크 키 종단 간 암호화(`docs/lan-encryption.md`) 그대로다.
+- 실시간 통신은 지금의 링크 키 종단 간 암호화(`docs/lan-encryption.md`) 그대로다. 호스트↔중계 서버 터널도 연결마다 키를 맞춰 암호화한다(3.3, 2026-12-16).
 
 ## 1. 배경
 
@@ -52,9 +52,18 @@
 - 호스트가 규칙을 어기면(스키마 밖 답, hello·암호 프레임이 아닌 메시지, 모르는 터널 프레임) 그 세션을 끝내고 호스트 IP를 30분 막는다.
 - 참여자가 규칙을 어기면(잘못된 hello, 평문 프레임, 요청 상한 초과) 경고를 하나씩 쌓는다. 10분 안에 10번이면 30분 막는다.
 
-### 3.3 터널 (`relay.ts`, `relay-client.ts`)
+### 3.3 터널 (`relay.ts`, `relay-client.ts`, `tunnel-cipher.ts`)
 
+- 터널은 암호화한다(사용자 결정 2026-12-16, 터널 버전 2).
+  1. 연결마다 양쪽이 새 X25519 키 쌍을 만들고, 평문 `hello{v, k}`(공개키 32B)를 하나씩 보낸다.
+  2. 공유 비밀 → HKDF-SHA256(salt = 호스트 공개키 ‖ 중계 공개키, info `rhwp-cowork tunnel v2 h2r`/`r2h`)으로 방향마다 키 하나.
+  3. 그 뒤 메시지는 모두 **터널 프레임 전체**를 ChaCha20-Poly1305로 봉인한 것이다. nonce는 `0 4B ‖ 프레임 번호 8B`(랜 암호와 같은 모양). 등록(`register`)부터 봉인된다.
+  - 풀리지 않는 메시지(위조, 손상, 반복, 순서 바뀜)가 오면 호스트는 연결을 끊고 다시 붙는다. 중계 서버는 3.2의 "규칙 위반"으로 다룬다.
+  - 키 교환과 HKDF는 `node:crypto`(Electron의 BoringSSL에서 동작, 실측), 암호는 `@noble/ciphers`다.
+  - 막는 것: 호스트와 중계 서버 사이 망에서 엿보기(자동완성 글, 참여 요청, 등록 정보). 막지 못하는 것: 중간에서 중계 서버인 척하는 공격(중계 서버 키를 고정하지 않음, 사용자가 고른 A안). 중계 서버 자신은 지금처럼 모두 본다.
+  - 버전 1 호스트(평문 `register`)에는 평문 `refused{version}`을 보내 업데이트를 안내한다.
 - 프레임 모양은 `종류 1B ‖ 흐름 id 4B ‖ 내용`이다. 종류는 다음과 같다.
+  - 키 교환(평문, 양쪽 첫 프레임): `hello{v, k}`
   - 등록: `register{v, app, cookie, resume?}`, `assigned{port, resume, relay, policy}`, `refused{reason, relay?}`
   - API: `api{method, path, cookie?, ip, body?}`, `apiResult{status, body, setCookie?}`
   - WebSocket: `wsOpen{cookie, ip}`, `wsAccept`, `wsRefuse`, `wsMsg(종류 1B ‖ 데이터)`, `wsClose{code}`
@@ -106,7 +115,8 @@
 
 ### 3.8 남는 위험
 
-- 자동완성을 켜면(`--vllm-url`) 커서 주변 글과 추천 글이 평문 터널(`ws://`)과 모델 서버 연결로 지나간다. 편집 내용과 달리 종단 간 암호가 아니다(`docs/autocomplete.md` 6절).
+- 자동완성을 켜면(`--vllm-url`) 커서 주변 글과 추천 글을 중계 서버와 모델 서버가 읽는다. 편집 내용과 달리 종단 간 암호가 아니다. 터널은 암호화되고, 모델 서버 연결은 `--vllm-url https://…`로 주면 TLS가 된다(`docs/autocomplete.md` 6절).
+- 터널 암호는 중계 서버가 누구인지 확인하지 않는다. 망 중간에서 중계 서버인 척하는 공격은 막지 못한다(3.3).
 
 - WebSocket 안의 내용(문서, 편집)은 종단 간 암호라서 중계 서버가 검사할 수 없다. 악의적인 호스트는 자기 세션 참여자에게 이상한 문서를 보낼 수 있다. 다만 그 문서를 여는 편집기는 중계 서버의 확인된 코드다. 메일로 받은 HWP와 같은 수준의 위험이다.
 - 중계 서버는 문서 이름, 참여자 이름·색, 참여자 IP, 초대 토큰·쿠키를 본다(랜 평문과 같은 수준, 사용자 결정).
@@ -129,8 +139,9 @@
 | `packages/desktop/relay/rhwp-cowork-relay.bat` (새), `.gitattributes` | 중계 서버 실행 bat(ASCII, CRLF) |
 | `packages/client/src/share-panel.ts` | "같은 망(직접 연결)"과 "다른 망(중계 서버)": 주소, 연결/끊기, 상태, 중계 링크, 버전 안내 |
 | `scripts/build-manifest.mjs`, `site-defaults.mjs`(옛 `trust.mjs`)·`site-defaults.json` (새), `build-desktop.mjs`, `build-exe.sh`, `build-exe.ps1`, `dev-version.mjs` | manifest, 신뢰 서버 기본값, bat 복사, `release/<버전>.json` |
-| `scripts/electron-crypto-check.ts` | 패키징된 Electron에서 직접 연결과 중계 경유 암호 참여를 모두 확인 |
-| `tests/unit/relay.test.ts`, `updater.test.ts` (새), `helpers/secure-socket.ts` (새), `http.test.ts` | 아래 검증 |
+| `packages/server/src/tunnel-cipher.ts` (새, 2026-12-16) | 터널 키 교환(X25519)과 봉인(`TunnelHandshake`, `TunnelCipher`) |
+| `scripts/electron-crypto-check.ts` | 패키징된 Electron에서 직접 연결과 중계 경유 암호 참여를 모두 확인(암호 터널 포함) |
+| `tests/unit/relay.test.ts`, `updater.test.ts` (새), `tunnel-cipher.test.ts` (새), `helpers/secure-socket.ts` (새), `http.test.ts` | 아래 검증 |
 | `tests/e2e/coedit.e2e.ts` | `--relay`: 김민수·박지훈은 중계로, 이영희는 직접 연결로 |
 
 ## 5. 검증
@@ -156,6 +167,11 @@
 - e2e: 직접 연결, `--relay`, `--relay --blank` 각 1회 모두 전 단계 통과. 중계 경유로 큰 붙여넣기(2000문단), 표, 확인본, 저장까지 확인했다.
 - `electron-crypto-check`(Node에서 먼저 실행): 직접 연결과 중계 경유 모두 OK. 패키징된 Electron 안의 결과는 빌드 기록에 있다.
 
+터널 암호(2026-12-16, 실측):
+- `tunnel-cipher.test.ts` 3건: 양쪽 키가 맞음, 방향이 다르면 안 풀림, 위조·손상·반복·순서 바뀜·짧은 메시지 거절, 다른 버전·잘못된 키·0 키 hello 거절.
+- `relay.test.ts`: 버전 1 호스트는 평문 `refused{version}`을 받음. 가짜 호스트도 키 교환 뒤 봉인해서 말해야 등록됨.
+- `autocomplete.test.ts` 끝에서 끝 시험: 호스트와 중계 서버 사이에 TCP 기록 프록시를 두고, WebSocket 마스크까지 벗겨 봐도 문맥 글·추천 글·쿠키 이름·`"app"`이 없음. 같은 글이 가짜 모델 서버와 편집기에는 도착함. 암호화 전 코드로는 이 시험이 실패함(먼저 확인).
+
 미확인:
 - Windows 실기
   - bat 실행 → 트레이 표시 → 다른 망 참여, bat의 포트 숫자 바꾸기
@@ -180,3 +196,4 @@
 - 2026-12-15: "중계 서버 계획 우선 기록만" 요청. 용도를 "다른 망 연결 중계"로 정함.
 - 2026-12-15: 포트 지정, 공격 방어, 정해진 형식만 전달, 해시 검사(신뢰 서버 URL `https://otmgt.fss.or.kr/rhwp/manifests/`), 자동 업데이트(중간안), 검증 서버 중단 시 경고 후 승인, P2P 유지, 같은 버전만 허용, bat 실행을 차례로 정하고 계획 승인.
 - 2026-12-15: `same` 정책까지 구현·시험. `verified` 정책은 미구현으로 남김.
+- 2026-12-16: 터널 암호화(A안: 연결마다 X25519 + ChaCha20, 키 고정 없음)를 정하고 구현. 터널 버전 2. 검증은 `docs/autocomplete.md` 6절과 아래 "터널 암호" 참고.

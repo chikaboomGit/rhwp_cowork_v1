@@ -6,6 +6,13 @@
 // on it is a binary frame:  1 byte type || 4-byte big-endian stream id || payload.
 // Control payloads are UTF-8 JSON; TUN_WS_MSG carries 1 kind byte (0 text, 1 binary) || data.
 //
+// The tunnel is encrypted (docs/relay-server.md 3.3): each side first sends a plain TUN_HELLO with a
+// fresh X25519 public key; both derive two keys with HKDF-SHA256(ikm = shared secret,
+// salt = host key || relay key, info = TUNNEL_INFO_*), and every later message is a whole tunnel
+// frame sealed with ChaCha20-Poly1305 (nonce = 4 zero bytes || 8-byte frame counter, like secure.ts).
+// This keeps the network between host and relay from reading the tunnel; it does not prove who the
+// relay is (no pinned key), and the relay itself reads everything it forwards.
+//
 // The relay only forwards a fixed set of requests (RELAY_ROUTES below), rebuilds every response from
 // validated fields and serves the editor and join page from its own, hash-checked files. WebSocket
 // contents stay end-to-end encrypted between editor and host (secure.ts); the relay only checks
@@ -13,13 +20,13 @@
 //
 // Autocomplete (docs/autocomplete.md): when the relay was started with a model server (--vllm-url),
 // a host may ask it for completions (TUN_LLM_*). The host sends only the text around a caret; the
-// relay builds the prompt itself and streams the model's text back. This text crosses the tunnel
-// unencrypted (the tunnel is plain ws://, like the model server's own connection).
+// relay builds the prompt itself and streams the model's text back. The relay reads this text; the
+// model server should be reached over https (--vllm-url https://...).
 
-import { parseHello, TAG_BYTES } from './secure.ts';
+import { fromBase64Url, parseHello, TAG_BYTES, toBase64Url } from './secure.ts';
 
-/** Version of the tunnel protocol (not the app version). */
-export const TUNNEL_VERSION = 1;
+/** Version of the tunnel protocol (not the app version). 2: encrypted tunnel. */
+export const TUNNEL_VERSION = 2;
 
 export const TUN_REGISTER = 1; // host -> relay   RegisterMsg
 export const TUN_ASSIGNED = 2; // relay -> host   AssignedMsg
@@ -35,10 +42,16 @@ export const TUN_LLM_REQ = 30; // host -> relay  CompletionContext     (id = req
 export const TUN_LLM_CHUNK = 31; // relay -> host UTF-8 text (new model output)
 export const TUN_LLM_END = 32; // relay -> host  LlmEndMsg
 export const TUN_LLM_CANCEL = 33; // host -> relay {}
+export const TUN_HELLO = 40; // both, plain     TunnelHello            (first frame of each side)
+
+/** X25519 public keys and the derived keys are 32 bytes. */
+export const TUNNEL_KEY_BYTES = 32;
+export const TUNNEL_INFO_H2R = 'rhwp-cowork tunnel v2 h2r';
+export const TUNNEL_INFO_R2H = 'rhwp-cowork tunnel v2 r2h';
 
 /** Largest WebSocket message the relay passes on (either direction). */
 export const RELAY_MAX_WS_MESSAGE = 256 * 1024 * 1024; // same as the host (http.ts maxPayloadBytes)
-/** Largest tunnel frame: a WebSocket message plus headers. */
+/** Largest tunnel frame: a WebSocket message plus headers and the AEAD tag. */
 export const RELAY_MAX_TUNNEL_FRAME = RELAY_MAX_WS_MESSAGE + 64;
 /** A sealed frame is at least the kind byte plus the AEAD tag. */
 export const MIN_SEALED_FRAME = 1 + TAG_BYTES;
@@ -102,6 +115,21 @@ export function encodeWsMsg(binary: boolean, data: Uint8Array): Uint8Array {
 export function decodeWsMsg(payload: Uint8Array): { binary: boolean; data: Uint8Array } | null {
   if (payload.length < 1 || payload[0]! > 1) return null;
   return { binary: payload[0] === 1, data: payload.subarray(1) };
+}
+
+/** The plain hello frame: {v, k: X25519 public key (base64url)}. */
+export function tunnelHello(publicKey: Uint8Array): Uint8Array {
+  return encodeTunnel(TUN_HELLO, 0, jsonBytes({ v: TUNNEL_VERSION, k: toBase64Url(publicKey) }));
+}
+
+/** The peer's public key from its hello frame; null for anything else (other versions included). */
+export function parseTunnelHello(bytes: Uint8Array): Uint8Array | null {
+  const f = decodeTunnel(bytes);
+  if (!f || f.type !== TUN_HELLO) return null;
+  const o = parseJsonObject(f.payload, 256);
+  if (!o || o.v !== TUNNEL_VERSION || typeof o.k !== 'string') return null;
+  const k = fromBase64Url(o.k);
+  return k && k.length === TUNNEL_KEY_BYTES ? k : null;
 }
 
 // ----------------------------------------------------------------- versions

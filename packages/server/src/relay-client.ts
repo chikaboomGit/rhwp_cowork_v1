@@ -1,4 +1,5 @@
-// Host side of the relay (docs/relay-server.md): one outgoing WebSocket to ws://<relay>/tunnel.
+// Host side of the relay (docs/relay-server.md): one outgoing WebSocket to ws://<relay>/tunnel,
+// encrypted after a key exchange (tunnel-cipher.ts).
 // The relay passes on the join page's two JSON calls and the participants' WebSockets; they are
 // handed to CoworkHttp directly (relayApi, attachRelayed). No socket is faked and nothing connects
 // to 127.0.0.1, so relayed requests can never reach /host or the admin API.
@@ -40,6 +41,7 @@ import {
   type VersionPolicy,
 } from '../../protocol/src/index.ts';
 import type { CoworkHttp, RelayControl, WsLike } from './http.ts';
+import { TunnelHandshake, type TunnelCipher } from './tunnel-cipher.ts';
 
 /** "10.0.0.5", "10.0.0.5:7800", "relay.example:7800" or "http://10.0.0.5:7800/" -> host and port. */
 export function parseRelayAddress(s: string): { host: string; port: number } | null {
@@ -143,6 +145,8 @@ export class RelayClient {
   private opts: RelayClientOptions;
   private target: { host: string; port: number } | null;
   private ws: WebSocket | null = null;
+  /** Keys of the current tunnel connection (null until the relay's hello arrived). */
+  private cipher: TunnelCipher | null = null;
   private resume: string | undefined;
   private st: RelayState;
   private retry: ReturnType<typeof setTimeout> | null = null;
@@ -190,11 +194,12 @@ export class RelayClient {
     this.dropSockets();
     this.ws?.close(1000, 'host stopped');
     this.ws = null;
+    this.cipher = null;
     this.set({ status: 'stopped' }, ['port']);
   }
 
   sendFrame(type: number, id: number, payload: Uint8Array): void {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(encodeTunnel(type, id, payload), { binary: true });
+    if (this.ws?.readyState === WebSocket.OPEN && this.cipher) this.ws.send(this.cipher.seal(encodeTunnel(type, id, payload)), { binary: true });
   }
 
   forget(id: number): void {
@@ -235,13 +240,38 @@ export class RelayClient {
     const ws = new WebSocket(`ws://${host}:${port}/tunnel`, { maxPayload: RELAY_MAX_TUNNEL_FRAME, perMessageDeflate: false, handshakeTimeout: 10_000 });
     this.ws = ws;
     this.set({ status: this.st.status === 'connected' ? 'retrying' : this.st.status === 'refused' ? 'connecting' : this.st.status }, ['reason']);
+    this.cipher = null;
+    const hs = new TunnelHandshake('host');
     ws.on('open', () => {
-      ws.send(encodeTunnel(TUN_REGISTER, 0, jsonBytes({ v: TUNNEL_VERSION, app: this.opts.app, cookie: this.opts.http.cookieName, ...(this.resume ? { resume: this.resume } : {}) })), { binary: true });
+      ws.send(hs.hello, { binary: true });
     });
     ws.on('message', (data: RawData, isBinary: boolean) => {
+      if (this.ws !== ws) return;
       const bytes = Array.isArray(data) ? new Uint8Array(Buffer.concat(data)) : new Uint8Array(data as Buffer);
-      const f = isBinary ? decodeTunnel(bytes) : null;
-      if (f) this.frame(f.type, f.id, f.payload);
+      if (!isBinary) return ws.terminate();
+      if (!this.cipher) {
+        // first message: the relay's plain hello, or a plain refusal (another tunnel version)
+        const refused = decodeTunnel(bytes);
+        if (refused?.type === TUN_REFUSED) return this.frame(refused.type, refused.id, refused.payload);
+        this.cipher = hs.finish(bytes);
+        if (!this.cipher) {
+          this.set({ error: '중계 서버와 암호 연결을 맺지 못했습니다.' });
+          return ws.terminate();
+        }
+        this.sendFrame(TUN_REGISTER, 0, jsonBytes({ v: TUNNEL_VERSION, app: this.opts.app, cookie: this.opts.http.cookieName, ...(this.resume ? { resume: this.resume } : {}) }));
+        return;
+      }
+      let f: ReturnType<typeof decodeTunnel>;
+      try {
+        f = decodeTunnel(this.cipher.open(bytes));
+      } catch {
+        f = null;
+      }
+      if (!f) {
+        this.set({ error: '중계 서버에서 온 내용이 손상되었습니다.' });
+        return ws.terminate();
+      }
+      this.frame(f.type, f.id, f.payload);
     });
     ws.on('error', (err) => {
       this.set({ error: err.message });
@@ -249,6 +279,7 @@ export class RelayClient {
     ws.on('close', () => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this.cipher = null;
       this.dropSockets();
       if (this.stopped || this.st.status === 'refused') return;
       this.set({ status: 'retrying' }, ['port']);

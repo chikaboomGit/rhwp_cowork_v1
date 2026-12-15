@@ -14,6 +14,9 @@
 //
 // With a model server (--vllm-url, llm-gateway.ts) a registered host may also ask for autocomplete
 // over its tunnel (TUN_LLM_*, docs/autocomplete.md).
+//
+// Tunnels are encrypted after a key exchange (tunnel-cipher.ts): a host's first message is a plain
+// hello, everything after it is sealed in both directions.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
@@ -71,6 +74,7 @@ import { manifestPath, verifyFiles, type Manifest, type ManifestRoots } from './
 import { EDITOR_CSP, JOIN_CSP, safeJoin, TYPES } from './http.ts';
 import type { LlmGateway } from './llm-gateway.ts';
 import type { ManifestSource } from './manifest-source.ts';
+import { TunnelHandshake, type TunnelCipher } from './tunnel-cipher.ts';
 
 export interface RelayServerOptions {
   /** Control port: hosts register here (default 7800). */
@@ -150,6 +154,27 @@ function rejectUpgrade(socket: Duplex, code: number, text: string): void {
 function toBytes(data: RawData): Uint8Array {
   if (Array.isArray(data)) return new Uint8Array(Buffer.concat(data));
   return data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+}
+
+/** Keys of each tunnel whose handshake is done (tunnelOpen). */
+const tunnelKeys = new WeakMap<WebSocket, TunnelCipher>();
+
+/** Send one tunnel frame: sealed once the handshake is done, plain before (only refusals). */
+function sendTunnel(ws: WebSocket, type: number, id: number, payload?: Uint8Array): void {
+  const frame = encodeTunnel(type, id, payload);
+  const keys = tunnelKeys.get(ws);
+  ws.send(keys ? keys.seal(frame) : frame, { binary: true });
+}
+
+/** The tunnel frame in a message from a host; null when it does not open (forged, damaged, out of order). */
+function openTunnel(ws: WebSocket, data: RawData, isBinary: boolean): ReturnType<typeof decodeTunnel> {
+  const keys = tunnelKeys.get(ws);
+  if (!keys || !isBinary) return null;
+  try {
+    return decodeTunnel(keys.open(toBytes(data)));
+  } catch {
+    return null;
+  }
 }
 
 /** Sliding one-minute counter per key. */
@@ -261,7 +286,7 @@ class RelaySession {
     this.tunnel = ws;
     ws.on('message', (data: RawData, isBinary: boolean) => {
       if (this.tunnel !== ws) return;
-      const f = isBinary ? decodeTunnel(toBytes(data)) : null;
+      const f = openTunnel(ws, data, isBinary);
       if (!f) return this.misbehaved('bad tunnel frame');
       this.fromHost(f.type, f.id, f.payload);
     });
@@ -288,7 +313,7 @@ class RelaySession {
 
   private toHost(type: number, id: number, payload?: Uint8Array): boolean {
     if (!this.tunnel || this.tunnel.readyState !== this.tunnel.OPEN) return false;
-    this.tunnel.send(encodeTunnel(type, id, payload), { binary: true });
+    sendTunnel(this.tunnel, type, id, payload);
     return true;
   }
 
@@ -852,7 +877,7 @@ export class RelayServer {
 
   private refuse(ws: WebSocket, msg: RefusedMsg, why: string, ip: string): void {
     this.log(`refused host ${ip}: ${why}`);
-    ws.send(encodeTunnel(TUN_REFUSED, 0, jsonBytes(msg)), { binary: true });
+    sendTunnel(ws, TUN_REFUSED, 0, jsonBytes(msg));
     ws.close(1000, msg.reason);
   }
 
@@ -873,17 +898,33 @@ export class RelayServer {
     }, 10_000);
     timer.unref?.();
     ws.once('message', (data: RawData, isBinary: boolean) => {
-      clearTimeout(timer);
-      const f = isBinary ? decodeTunnel(toBytes(data)) : null;
-      const reg = f?.type === TUN_REGISTER ? parseRegister(parseJsonObject(f.payload, 4096)) : null;
-      if (!reg) return this.refuse(ws, { reason: 'bad-request' }, 'bad registration', ip);
-      if (reg.app !== this.opts.app) {
-        // "verified" accepts other versions only once their files can be served checked; the
-        // relay serves its own files, so for now both policies need the relay's version.
-        return this.refuse(ws, { reason: 'version', relay: this.opts.app }, `version ${reg.app} (relay ${this.opts.app})`, ip);
+      // first the host's plain hello; a plain registration is a host of tunnel version 1
+      const bytes = isBinary ? toBytes(data) : new Uint8Array(0);
+      if (decodeTunnel(bytes)?.type === TUN_REGISTER) {
+        clearTimeout(timer);
+        return this.refuse(ws, { reason: 'version', relay: this.opts.app }, 'tunnel version 1', ip);
       }
-      void this.register(ws, ip, reg.app, reg.cookie, reg.resume).then((ok) => {
-        registered = ok;
+      const hs = new TunnelHandshake('relay');
+      const keys = hs.finish(bytes);
+      if (!keys) {
+        clearTimeout(timer);
+        return this.refuse(ws, { reason: 'bad-request' }, 'bad tunnel hello', ip);
+      }
+      ws.send(hs.hello, { binary: true });
+      tunnelKeys.set(ws, keys);
+      ws.once('message', (data2: RawData, isBinary2: boolean) => {
+        clearTimeout(timer);
+        const f = openTunnel(ws, data2, isBinary2);
+        const reg = f?.type === TUN_REGISTER ? parseRegister(parseJsonObject(f.payload, 4096)) : null;
+        if (!reg) return this.refuse(ws, { reason: 'bad-request' }, 'bad registration', ip);
+        if (reg.app !== this.opts.app) {
+          // "verified" accepts other versions only once their files can be served checked; the
+          // relay serves its own files, so for now both policies need the relay's version.
+          return this.refuse(ws, { reason: 'version', relay: this.opts.app }, `version ${reg.app} (relay ${this.opts.app})`, ip);
+        }
+        void this.register(ws, ip, reg.app, reg.cookie, reg.resume).then((ok) => {
+          registered = ok;
+        });
       });
     });
   }
@@ -932,7 +973,7 @@ export class RelayServer {
 
   private assigned(ws: WebSocket, s: RelaySession): void {
     const msg: AssignedMsg = { port: s.port, resume: s.resume, relay: this.opts.app, policy: this.policy, ...(this.opts.llm ? { llm: true } : {}) };
-    ws.send(encodeTunnel(TUN_ASSIGNED, 0, jsonBytes(msg)), { binary: true });
+    sendTunnel(ws, TUN_ASSIGNED, 0, jsonBytes(msg));
   }
 
   endSession(s: RelaySession, why: string): void {
