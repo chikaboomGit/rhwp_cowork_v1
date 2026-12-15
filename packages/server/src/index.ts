@@ -60,6 +60,8 @@ export interface HostOptions {
   appVersion?: string;
   /** Relay server to connect to at start (`host[:port]`, docs/relay-server.md). */
   relay?: string;
+  /** Relay address put in the share panel's empty address box (the host still presses [연결]). */
+  relaySuggest?: string;
   /** Relay connection changes (status, link, the relay's version). */
   onRelay?: (state: RelayState) => void;
   /** The relay address chosen in the share panel (null = disconnected), to remember it. */
@@ -196,6 +198,7 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
     log: opts.log,
     onChange: (state) => opts.onRelay?.(state),
     onAddress: (address) => opts.onRelayAddress?.(address),
+    suggest: opts.relaySuggest,
   });
   http.setRelay(relay);
   if (opts.relay) relay.connect(opts.relay);

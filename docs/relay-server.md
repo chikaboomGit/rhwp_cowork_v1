@@ -79,7 +79,7 @@
 - **manifest**: `{app, files: {"edit/…"|"join/…": {sha256, size}}, exe?}`. `scripts/build-manifest.mjs`가 만든다.
   - exe 안(`dist/asset-manifest.json`)에는 편집기와 참여 페이지 파일만 있다. 중계 서버는 시작할 때 자기 파일을 이 목록으로 확인하고, 하나라도 다르면 시작하지 않는다.
   - `release/<버전>.json`에는 exe 해시까지 들어 있다. 담당자가 반입해 신뢰 서버에 올린다.
-- **신뢰 서버**: 기본값은 `scripts/trust.mjs`에 있고, 빌드 때 `build-exe.sh --manifest-url`이나 `RHWP_MANIFEST_URL`로 바꾼다. https만 받는다(`RHWP_MANIFEST_ALLOW_HTTP=1`일 때만 http).
+- **신뢰 서버·기본 중계 서버**: 기본값은 저장소 맨 위 `site-defaults.json`(`manifestUrl`, `relayDefault`)에 있고 `scripts/site-defaults.mjs`가 읽는다. 빌드 한 번만 바꿀 때는 `build-exe.sh --manifest-url`/`--relay-default`(또는 `RHWP_MANIFEST_URL`/`RHWP_RELAY_DEFAULT`)를 쓴다. 신뢰 서버는 https만 받는다(`manifestAllowHttp`나 `RHWP_MANIFEST_ALLOW_HTTP=1`일 때만 http). 기본 중계 서버는 공유 패널 주소 칸을 채우기만 한다(연결은 [연결]).
   - 받을 때는 Electron `net.fetch`를 쓴다. Windows 인증서 저장소와 프록시를 그대로 쓴다는 뜻이다.
   - 시간 제한 10초, 1MB 이하, 리다이렉트 없음이다. 버전 문자열은 `x.y.z[-dev]`만 받는다.
   - 받은 manifest는 `userData/relay-manifests/`에 캐시한다. 실패하면 5분 동안 다시 묻지 않고, exe 옆 `manifests/` 폴더로 넘어간다.
@@ -125,7 +125,7 @@
 | `packages/desktop/src/updater.ts` (새) | 버전 비교, 받기·해시 검사·저장 위치·재사용, 새 exe 실행, `update.json` |
 | `packages/desktop/relay/rhwp-cowork-relay.bat` (새), `.gitattributes` | 중계 서버 실행 bat(ASCII, CRLF) |
 | `packages/client/src/share-panel.ts` | "같은 망(직접 연결)"과 "다른 망(중계 서버)": 주소, 연결/끊기, 상태, 중계 링크, 버전 안내 |
-| `scripts/build-manifest.mjs`, `trust.mjs` (새), `build-desktop.mjs`, `build-exe.sh`, `build-exe.ps1`, `dev-version.mjs` | manifest, 신뢰 서버 기본값, bat 복사, `release/<버전>.json` |
+| `scripts/build-manifest.mjs`, `site-defaults.mjs`(옛 `trust.mjs`)·`site-defaults.json` (새), `build-desktop.mjs`, `build-exe.sh`, `build-exe.ps1`, `dev-version.mjs` | manifest, 신뢰 서버 기본값, bat 복사, `release/<버전>.json` |
 | `scripts/electron-crypto-check.ts` | 패키징된 Electron에서 직접 연결과 중계 경유 암호 참여를 모두 확인 |
 | `tests/unit/relay.test.ts`, `updater.test.ts` (새), `helpers/secure-socket.ts` (새), `http.test.ts` | 아래 검증 |
 | `tests/e2e/coedit.e2e.ts` | `--relay`: 김민수·박지훈은 중계로, 이영희는 직접 연결로 |

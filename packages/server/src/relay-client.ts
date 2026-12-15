@@ -277,14 +277,16 @@ export class RelayClient {
 /** Relay connection of a host session, switchable from the share panel (RelayControl). */
 export class RelayLink implements RelayControl {
   private client: RelayClient | null = null;
-  private opts: Omit<RelayClientOptions, 'address'> & { onAddress?: (address: string | null) => void };
+  private opts: Omit<RelayClientOptions, 'address'> & { onAddress?: (address: string | null) => void; suggest?: string };
 
-  constructor(opts: Omit<RelayClientOptions, 'address'> & { onAddress?: (address: string | null) => void }) {
+  /** `suggest`: address offered in the share panel's empty address box (not connected to by itself). */
+  constructor(opts: Omit<RelayClientOptions, 'address'> & { onAddress?: (address: string | null) => void; suggest?: string }) {
     this.opts = opts;
   }
 
   state(): Record<string, unknown> {
-    return this.client ? { ...this.client.state(), app: this.opts.app } : { status: 'off', app: this.opts.app };
+    const extra = { app: this.opts.app, ...(this.opts.suggest ? { suggest: this.opts.suggest } : {}) };
+    return this.client ? { ...this.client.state(), ...extra } : { status: 'off', ...extra };
   }
 
   connect(address: string): void {

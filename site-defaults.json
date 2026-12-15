@@ -1,0 +1,6 @@
+{
+  "about": "Defaults of this organisation, baked into the exe at build time (docs/윈도우-빌드.md). Change the values below before building; rhwp-cowork.json next to the exe can still override relayDefault on a PC.",
+  "relayDefault": "otmgt.fss.or.kr",
+  "manifestUrl": "https://otmgt.fss.or.kr/rhwp/manifests/",
+  "manifestAllowHttp": false
+}

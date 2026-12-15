@@ -32,7 +32,7 @@ import { ClientChannel } from '../../packages/client/src/secure-channel.ts';
 import { buildManifest, parseManifest, sha256Hex } from '../../packages/server/src/asset-manifest.ts';
 import { startHost, type HostSession } from '../../packages/server/src/index.ts';
 import { ManifestSource, manifestUrlOf, type FetchedText } from '../../packages/server/src/manifest-source.ts';
-import { parseRelayAddress } from '../../packages/server/src/relay-client.ts';
+import { parseRelayAddress, RelayLink } from '../../packages/server/src/relay-client.ts';
 import { batArguments, relayConfig } from '../../packages/server/src/relay-config.ts';
 import { RelayServer, type RelayServerOptions } from '../../packages/server/src/relay-server.ts';
 import { secureSocket } from './helpers/secure-socket.ts';
@@ -529,4 +529,12 @@ test('relay refuses to start when its own files differ from its hash list', asyn
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('relay link: the default address is only offered to the share panel, never connected to by itself', () => {
+  const link = new RelayLink({ app: APP, http: {} as never, suggest: 'otmgt.fss.or.kr' });
+  assert.deepEqual(link.state(), { status: 'off', app: APP, suggest: 'otmgt.fss.or.kr' });
+  const none = new RelayLink({ app: APP, http: {} as never });
+  assert.deepEqual(none.state(), { status: 'off', app: APP });
+  assert.deepEqual(parseRelayAddress('otmgt.fss.or.kr'), { host: 'otmgt.fss.or.kr', port: 7800 });
 });

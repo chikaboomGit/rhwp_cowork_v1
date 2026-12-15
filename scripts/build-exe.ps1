@@ -5,7 +5,8 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Wasm -DevWasm # quicker WASM, for testing
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Dev          # reuse pkg, version <next>-dev
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1               # reuse vendor\rhwp\pkg
-#   ... -ManifestUrl https://host/path/   another trust server ('' = none); default in scripts\trust.mjs
+#   ... -RelayDefault host[:port] -ManifestUrl https://host/path/   override this build's organisation
+#       defaults ('' = none); the defaults live in site-defaults.json (scripts\site-defaults.mjs)
 #
 # Steps: (optional) rhwp WASM -> editor bundle -> desktop bundle (+ trust server default) -> hash list
 # of the served files -> electron-builder (portable, x64) -> trust server file release\<version>.json
@@ -29,7 +30,10 @@ param(
     [switch]$Dev,
     # Trust server for manifests (docs/relay-server.md); '' builds without one.
     [AllowEmptyString()]
-    [string]$ManifestUrl
+    [string]$ManifestUrl,
+    # Relay offered in the share panel (host[:port]); '' builds without one.
+    [AllowEmptyString()]
+    [string]$RelayDefault
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,6 +111,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $root 'node_modules\electron-builder
 # ---------------------------------------------------------------- bundles and exe
 $builderArgs = @()
 if ($PSBoundParameters.ContainsKey('ManifestUrl')) { $env:RHWP_MANIFEST_URL = $ManifestUrl }
+if ($PSBoundParameters.ContainsKey('RelayDefault')) { $env:RHWP_RELAY_DEFAULT = $RelayDefault }
 if ($Dev -or $DevWasm) {
     $version = (& node (Join-Path $root 'scripts\dev-version.mjs')).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'scripts\dev-version.mjs failed' }
@@ -134,5 +139,6 @@ if (-not (Test-Path -LiteralPath $exe)) { throw "the build finished but $exe is 
 $size = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB)
 Copy-Item -LiteralPath (Join-Path $desktop 'relay\rhwp-cowork-relay.bat') -Destination (Join-Path $desktop 'release') -Force
 Invoke-Checked 'trust server file' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version --exe $exe }
+Invoke-Checked 'site defaults' { & node (Join-Path $root 'scripts\site-defaults.mjs') }
 Write-Host "done: $exe ($size MB)"
 Write-Host "give packages\desktop\release\$version.json to the administrator to take in and upload to the trust server"

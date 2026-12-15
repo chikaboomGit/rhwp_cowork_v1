@@ -29,6 +29,8 @@ interface RelayInfo {
   app?: string;
   reason?: string;
   error?: string;
+  /** Address offered in the empty address box (rhwp-cowork.json relayDefault). */
+  suggest?: string;
 }
 
 const RELAY_REASONS: Record<string, string> = {
@@ -354,7 +356,7 @@ export class SharePanel {
     const out: HTMLElement[] = [h('p', { cls: 'rc-muted' }, '다른 망(중계 서버)')];
     const on = r.status !== 'off' && r.status !== 'stopped';
     if (!on) {
-      const addr = h('input', { placeholder: '중계 서버 주소 (예: 10.0.0.5:7800)', value: r.address ?? '', cls: 'rc-link' });
+      const addr = h('input', { placeholder: '중계 서버 주소 (예: 10.0.0.5:7800)', value: r.address || r.suggest || '', cls: 'rc-link' });
       const connect = h('button', { type: 'button', textContent: '연결' });
       connect.addEventListener('click', () => {
         if (!addr.value.trim()) return;

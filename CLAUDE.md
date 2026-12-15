@@ -18,6 +18,9 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - `packages/protocol` is pure TypeScript shared by server and client: no DOM, no Node APIs, no rhwp imports.
   Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
 - Target runtime: Windows 10 LTSC 2019/2021 (offline, standard user, no Edge/WebView2 on 2019). No external CDN or network access at runtime.
+- The desktop app starts Chromium with `--disable-renderer-accessibility` in every mode (the institution's security agent
+  conflicts with renderer accessibility and slows everything down, user report 2026-12-15); `rendererAccessibility: true` in
+  `rhwp-cowork.json` keeps it for screen readers. Browser participants need the same flag on their Chrome/Edge shortcut (manual ch.3).
 - Never write session authorship/highlights into the HWP file; they live in the authorship layer only.
 - The WebSocket is encrypted end to end on the LAN (`docs/lan-encryption.md`): the session key travels only in the link
   fragment `#k=` (invite key per link, a separate host key), hello/hello + sealed `{"t":"auth"}` before `hub.attach`, then
@@ -26,6 +29,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `node:crypto` on the server and `@noble/hashes` in the editor (no `crypto.subtle` on plain http). Unit tests and e2e run
   the host in plain Node, so `scripts/electron-crypto-check.sh` (run by `build-exe.sh`) checks it inside the packaged Electron. Never send the key to the server or log it,
   and keep `#k=` intact wherever links are built or parsed (`http.ts`, `join.js`, `links.ts`).
+- Organisation defaults live in `site-defaults.json` at the repository root (`relayDefault`, `manifestUrl`, `manifestAllowHttp`),
+  read by `scripts/site-defaults.mjs` and baked in by `build-desktop.mjs` (`__RHWP_TRUST__`, `__RHWP_RELAY_DEFAULT__`); env
+  `RHWP_RELAY_DEFAULT` / `RHWP_MANIFEST_URL` (build-exe `--relay-default` / `--manifest-url`, `-RelayDefault` / `-ManifestUrl`)
+  override them for one build. Do not hard-code these values elsewhere.
 - The original document is never overwritten by default (`<name>_공동편집.hwpx`, confirmed versions under `확인본/`).
   Saved files are always HWPX (`SAVE_FORMAT`, user decision 2026-12-14): "저장" and confirmed versions ask an editor for an
   HWPX snapshot, while the session base (compaction, newcomers) stays in the original's format.
@@ -50,10 +57,11 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   join page, the two join-page JSON calls (answers rebuilt by `checkInviteBody`/`checkJoinBody`, the cookie header built by the
   relay) and `/ws` (hello, then sealed binary frames only). Never pass files, headers or executables from a host, never let a
   relayed request reach `/host` or `/api/admin` (the host side calls `CoworkHttp.relayApi`/`attachRelayed`, never 127.0.0.1),
-  and keep `#k=` out of the relay. Default version policy `same` (only hosts of the relay's version; others are told to update);
+  and keep `#k=` out of the relay. The share panel's relay box is prefilled with `otmgt.fss.or.kr` (`relayDefault`; prefill only, the host presses
+  [연결]; [끊기] sticks per PC). Default version policy `same` (only hosts of the relay's version; others are told to update);
   `verified` is not implemented and refused. Direct (P2P) links stay as they are. Session cookies are named `rc_sid_<8 hex>`.
 - Trust server for hash lists (manifests): `https://otmgt.fss.or.kr/rhwp/manifests/<version>.json` (user decision 2026-12-15;
-  default in `scripts/trust.mjs`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
+  default in `site-defaults.json`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
   exe hash) for the administrator to take in and upload. Desktop updates (`updater.ts`) download from the relay, check against the
   trust server's exe hash, save `rhwp-cowork-<version>.exe` next to the exe and offer [새 버전으로 열기]; an unconfirmed exe is
   never kept or started, and the running exe is never replaced.

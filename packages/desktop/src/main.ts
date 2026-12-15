@@ -85,6 +85,9 @@ interface Settings {
   maxParticipants: number;
   /** Turn off GPU acceleration (VDI / old graphics drivers). */
   disableGpu: boolean;
+  /** Keep Chromium's renderer accessibility (screen readers). Off by default: the institution's security agent
+   *  conflicts with it and slows the app down, so --disable-renderer-accessibility is set (user report 2026-12-15). */
+  rendererAccessibility: boolean;
   devTools: boolean;
   /** Where the saved document goes; default: next to the original. */
   outputDir?: string;
@@ -94,13 +97,18 @@ interface Settings {
   dismissDrmPopup: boolean;
   /** Relay server a host connects to (`host[:port]`), unless one was chosen in the share panel. */
   relay?: string;
+  /** Address put in the share panel's empty relay box ('' for none); connecting stays the host's choice. */
+  relayDefault: string;
   /** Offer updates from a relay that has a newer version (docs/relay-server.md). */
   autoUpdate: boolean;
   /** Relay mode settings (--relay): port, ports, bind, versionPolicy, allowHosts, ... (relay-config.ts). */
   relayServer?: Record<string, unknown>;
 }
 
-const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, devTools: false, hangulImport: true, dismissDrmPopup: true, autoUpdate: true };
+/** Relay offered in the share panel (site-defaults.json at build time, scripts/site-defaults.mjs); rhwp-cowork.json "relayDefault" changes it on a PC. */
+declare const __RHWP_RELAY_DEFAULT__: string;
+const DEFAULT_RELAY = typeof __RHWP_RELAY_DEFAULT__ === 'string' ? __RHWP_RELAY_DEFAULT__ : '';
+const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, rendererAccessibility: false, devTools: false, hangulImport: true, dismissDrmPopup: true, autoUpdate: true, relayDefault: DEFAULT_RELAY };
 
 /** Folder of the portable exe (settings file lives next to it), else the user data folder. */
 function settingsPath(): string {
@@ -119,7 +127,9 @@ function loadSettings(): Settings {
     s.hangulImport = s.hangulImport !== false;
     s.dismissDrmPopup = s.dismissDrmPopup !== false;
     s.autoUpdate = s.autoUpdate !== false;
+    s.rendererAccessibility = s.rendererAccessibility === true;
     if (typeof s.relay !== 'string') delete s.relay;
+    if (typeof s.relayDefault !== 'string') s.relayDefault = DEFAULT_RELAY;
     if (typeof s.relayServer !== 'object' || s.relayServer === null) delete s.relayServer;
     return s;
   } catch {
@@ -129,6 +139,8 @@ function loadSettings(): Settings {
 
 const settings = loadSettings();
 if (settings.disableGpu) app.disableHardwareAcceleration();
+// Every mode (host, participant, relay): with renderer accessibility on, the security agent slows the app down.
+if (!settings.rendererAccessibility) app.commandLine.appendSwitch('disable-renderer-accessibility');
 
 // ---------------------------------------------------------------- paths
 
@@ -153,7 +165,7 @@ const updateStateFile = () => join(app.getPath('userData'), 'update.json');
 
 // ------------------------------------------------- trust server, updates
 
-// Trust server default baked in at build time (scripts/trust.mjs, build-desktop.mjs).
+// Trust server default baked in at build time (site-defaults.json via scripts/site-defaults.mjs, build-desktop.mjs).
 declare const __RHWP_TRUST__: string;
 const TRUST: TrustConfig = (() => {
   try {
@@ -475,7 +487,8 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
       hostColor: loadProfile(profileFile()).color,
       log: (line) => console.log(`[host] ${line}`),
       appVersion: app.getVersion(),
-      relay: rememberedRelay() ?? settings.relay,
+      relay: startRelay(),
+      relaySuggest: settings.relayDefault || undefined,
       onRelay: (state) => hostRelayChanged(state),
       onRelayAddress: (address) => rememberRelay(address),
     });
@@ -706,13 +719,20 @@ async function endHosting(save: boolean): Promise<void> {
 let pendingUpdate: { origin: string; version: string } | null = null;
 const askedRelayVersions = new Set<string>();
 
-function rememberedRelay(): string | undefined {
+/** The relay chosen in the share panel: an address, null after [끊기], undefined when never chosen. */
+function rememberedRelay(): string | null | undefined {
   try {
     const v = (JSON.parse(readFileSync(relayAddressFile(), 'utf8')) as { address?: unknown }).address;
-    return typeof v === 'string' && v ? v : undefined;
+    return typeof v === 'string' ? v || null : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** The relay a new host session connects to: the share panel's last choice ([끊기] sticks), else rhwp-cowork.json "relay". */
+function startRelay(): string | undefined {
+  const r = rememberedRelay();
+  return r === undefined ? settings.relay : r ?? undefined;
 }
 
 function rememberRelay(address: string | null): void {
