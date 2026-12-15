@@ -465,7 +465,8 @@ export class CoworkSession {
 
   private async sendDigest(): Promise<void> {
     const sync = this.sync;
-    if (!sync || sync.pending || !crypto.subtle) return;
+    // secure contexts only, as before (insecure pages get a digest shim for the studio's fonts: rhwp-adapter.ts)
+    if (!sync || sync.pending || !window.isSecureContext || !crypto.subtle) return;
     const seq = sync.seq;
     const src = this.port.digestSource();
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(src));

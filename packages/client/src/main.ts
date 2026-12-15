@@ -15,6 +15,7 @@ import {
   exportDocumentBytes,
   installStudioHooks,
   detectInstalledFonts,
+  installDigestOnInsecurePages,
   type ShellFonts,
   loadDocumentBytes,
   onCaretMove,
@@ -172,6 +173,7 @@ async function boot(): Promise<void> {
     desktop: Boolean(window.rhwpCoworkShell),
     onShellKey: window.rhwpCoworkShell?.onShellKey?.bind(window.rhwpCoworkShell),
   });
+  installDigestOnInsecurePages(); // before the studio loads installed font programs
   if (window.rhwpCoworkShell) await detectInstalledFonts(window.rhwpCoworkShell.fonts);
   await import('@/main'); // rhwp-studio boots here (unmodified)
   await studioReady;

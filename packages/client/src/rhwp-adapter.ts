@@ -23,6 +23,7 @@ import {
 } from '@/core/local-fonts';
 import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { decodeRhwpPath, encodeRhwpPath, fromRhwpPath, toRhwpPath, type ContainerAddr, type ParaAddr } from '../../protocol/src/index.ts';
 
 export type { OperationDescriptor, DocumentPosition, SelectionRect };
@@ -68,6 +69,26 @@ function maybeReady(): void {
 let opDepth = 0;
 /** > 0 while loadDocumentBytes() replaces the document on purpose. */
 let ownLoad = 0;
+
+/**
+ * crypto.subtle exists only in secure contexts, and participants load the editor from http://<host LAN
+ * address> (also through the relay). The studio names every installed font program it loads by the
+ * SHA-256 of its bytes (core/declared-font-environment.ts, core/declared-host-font-programs.ts), so there
+ * the call threw, the failure was swallowed and installed faces the browser does not know by name (HY울릉도M
+ * from Hancom Office's own folder) were drawn with a thin substitute on participants only. Supply SHA-256
+ * digest only (pure JS, @noble/hashes); every other SubtleCrypto method stays missing and fails as before.
+ */
+export function installDigestOnInsecurePages(): void {
+  const c = globalThis.crypto as Crypto | undefined;
+  if (!c || c.subtle) return;
+  const digest = async (alg: AlgorithmIdentifier, data: BufferSource): Promise<ArrayBuffer> => {
+    const name = typeof alg === 'string' ? alg : alg?.name;
+    if (String(name).toUpperCase() !== 'SHA-256') throw new DOMException(`${String(name)} is not supported`, 'NotSupportedError');
+    const bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+    return sha256(bytes).slice().buffer;
+  };
+  Object.defineProperty(c, 'subtle', { value: Object.freeze({ digest }), configurable: true });
+}
 
 /** Installed fonts listed by the desktop app (packages/desktop/src/fonts.ts, exposed by its preload). */
 export interface ShellFonts {
