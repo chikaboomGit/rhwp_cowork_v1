@@ -229,7 +229,7 @@
     - studio는 감지 결과를 저장해 두고 다시 감지하지 않습니다. 그래서 어댑터가 전용 프로그램 글꼴 목록의 요약값(`rhwp-cowork-font-list`, PostScript 이름의 FNV-1a)을 저장해 둡니다. 값이 바뀌면 편집기를 띄운 뒤 뒤에서 다시 감지하고, studio의 [로컬 글꼴 재감지]와 같은 이벤트(`source: 'options-dialog'`)로 다시 그립니다.
     - 브라우저 참여자의 `local()` 확인으로는 한컴 폴더에만 있는 글꼴을 찾지 못합니다(**미확인**: Windows에서 실측하지 않음).
     - **검증(2026-12-15)**: 직원 PC(한컴오피스 2022)에서 0.6.1 전용 프로그램으로 HY울릉도M이 한글 2022처럼 굵게 보였습니다(0.6.0까지는 얇게 보임). 단위 테스트 `tests/unit/fonts.test.ts`(한컴 폴더 찾기 순서, 같은 이름이면 한컴 쪽).
-  - **추가(0.7.1)**: 다른 직원 PC(한컴오피스 2022, 같은 `…\Shared\TTF\All\HYWULM.TTF`)의 **참여자** 창에서 HY울릉도M이 다시 얇게 보였습니다(2026-12-15).
+  - **추가(0.8.0)**: 다른 직원 PC(한컴오피스 2022, 같은 `…\Shared\TTF\All\HYWULM.TTF`)의 **참여자** 창에서 HY울릉도M이 다시 얇게 보였습니다(2026-12-15).
     - 원인: studio는 감지한 글꼴 파일을 적재할 때 바이트의 SHA-256으로 이름을 붙입니다(`core/declared-font-environment.ts`, `core/declared-host-font-programs.ts`의 `crypto.subtle.digest`). 참여자는 편집기를 `http://<호스트 LAN 주소>`(중계 포함)에서 열므로 `crypto.subtle`이 없습니다. 그래서 예외가 나고, 예외가 삼켜져 글꼴이 적재되지 않았습니다. 감지는 되므로 목록에는 보였습니다. 호스트(`127.0.0.1`)는 보안 컨텍스트라 문제가 없었습니다. 0.6.1 확인은 호스트 창에서 한 것으로 보입니다.
     - 해결: 어댑터의 `installDigestOnInsecurePages()`가 studio보다 먼저 `crypto.subtle`에 SHA-256 `digest`만 채웁니다(`@noble/hashes`). 다른 SubtleCrypto 메서드는 그대로 없습니다. `session.ts`의 digest 보고는 예전처럼 보안 컨텍스트에서만 보냅니다.
     - 재현(Linux chrome-headless-shell, 2026-12-15): 시스템에 없는 이름의 시험 글꼴을 전용 프로그램 글꼴 목록처럼 넣고, `http://192.168.x.x`로 참여했습니다.

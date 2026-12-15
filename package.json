@@ -1,6 +1,6 @@
 {
   "name": "rhwp-cowork",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "description": "LAN real-time co-editing utility for HWP/HWPX documents, built on rhwp",
   "license": "MIT",
