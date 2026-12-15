@@ -1,0 +1,220 @@
+diff --git a/rhwp-studio/src/core/generated/font-rule-projections/webfont-supply.ts b/rhwp-studio/src/core/generated/font-rule-projections/webfont-supply.ts
+index 43ac51b1..c34944f8 100644
+--- a/rhwp-studio/src/core/generated/font-rule-projections/webfont-supply.ts
++++ b/rhwp-studio/src/core/generated/font-rule-projections/webfont-supply.ts
+@@ -28,7 +28,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_META = Object.freeze({
+   "inputSha256": "59bb65f77dc9a5de57db115c05ac56c7902af0be516a14839455e10e9ee33c6c",
+   "projectionId": "canvas2d-webfont",
+   "projectionSha256": "3a4759c7b701be8ee9552cf89ab7660abd6812df8990445a4548aa60bc87ad1c",
+-  "ruleCount": 159
++  "ruleCount": 164
+ });
+ 
+ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProjection[] = Object.freeze([
+@@ -236,7 +236,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+     "relationType": "supply-source",
+     "decisionPlane": "supply",
+     "sourceFace": "HY헤드라인M",
+-    "targetFaceOrPolicy": "'fonts/NotoSansKR-Bold.woff2'",
++    "targetFaceOrPolicy": "'fonts/NanumGothic-ExtraBold.woff2'",
+     "conditions": {
+       "profile": "canvas2d-css-unknown"
+     },
+@@ -248,7 +248,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+       "fontFamily": "HY헤드라인M",
+       "format": "woff2",
+       "kind": "canvas2d-webfont",
+-      "sourceUrl": "fonts/NotoSansKR-Bold.woff2",
++      "sourceUrl": "fonts/NanumGothic-ExtraBold.woff2",
+       "unicodeRange": null
+     }
+   },
+@@ -258,7 +258,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+     "relationType": "supply-source",
+     "decisionPlane": "supply",
+     "sourceFace": "HYHeadLine M",
+-    "targetFaceOrPolicy": "'fonts/NotoSansKR-Bold.woff2'",
++    "targetFaceOrPolicy": "'fonts/NanumGothic-ExtraBold.woff2'",
+     "conditions": {
+       "profile": "canvas2d-css-unknown"
+     },
+@@ -270,7 +270,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+       "fontFamily": "HYHeadLine M",
+       "format": "woff2",
+       "kind": "canvas2d-webfont",
+-      "sourceUrl": "fonts/NotoSansKR-Bold.woff2",
++      "sourceUrl": "fonts/NanumGothic-ExtraBold.woff2",
+       "unicodeRange": null
+     }
+   },
+@@ -280,7 +280,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+     "relationType": "supply-source",
+     "decisionPlane": "supply",
+     "sourceFace": "HYHeadLine Medium",
+-    "targetFaceOrPolicy": "'fonts/NotoSansKR-Bold.woff2'",
++    "targetFaceOrPolicy": "'fonts/NanumGothic-ExtraBold.woff2'",
+     "conditions": {
+       "profile": "canvas2d-css-unknown"
+     },
+@@ -292,7 +292,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+       "fontFamily": "HYHeadLine Medium",
+       "format": "woff2",
+       "kind": "canvas2d-webfont",
+-      "sourceUrl": "fonts/NotoSansKR-Bold.woff2",
++      "sourceUrl": "fonts/NanumGothic-ExtraBold.woff2",
+       "unicodeRange": null
+     }
+   },
+@@ -544,7 +544,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+     "relationType": "supply-source",
+     "decisionPlane": "supply",
+     "sourceFace": "Malgun Gothic",
+-    "targetFaceOrPolicy": "'fonts/Pretendard-Regular.woff2'",
++    "targetFaceOrPolicy": "'fonts/NotoSansKR-Regular.woff2'",
+     "conditions": {
+       "profile": "canvas2d-css-unknown"
+     },
+@@ -556,7 +556,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+       "fontFamily": "Malgun Gothic",
+       "format": "woff2",
+       "kind": "canvas2d-webfont",
+-      "sourceUrl": "fonts/Pretendard-Regular.woff2",
++      "sourceUrl": "fonts/NotoSansKR-Regular.woff2",
+       "unicodeRange": null
+     }
+   },
+@@ -566,7 +566,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+     "relationType": "supply-source",
+     "decisionPlane": "supply",
+     "sourceFace": "맑은 고딕",
+-    "targetFaceOrPolicy": "'fonts/Pretendard-Regular.woff2'",
++    "targetFaceOrPolicy": "'fonts/NotoSansKR-Regular.woff2'",
+     "conditions": {
+       "profile": "canvas2d-css-unknown"
+     },
+@@ -578,7 +578,7 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+       "fontFamily": "맑은 고딕",
+       "format": "woff2",
+       "kind": "canvas2d-webfont",
+-      "sourceUrl": "fonts/Pretendard-Regular.woff2",
++      "sourceUrl": "fonts/NotoSansKR-Regular.woff2",
+       "unicodeRange": null
+     }
+   },
+@@ -3529,5 +3529,116 @@ export const FONT_RULE_CANVAS2D_WEBFONT_RULES: readonly GeneratedFontRuleProject
+       "sourceUrl": "https://cdn.jsdelivr.net/npm/@noonnu/hankc@0.1.0/fonts/hankc-400.woff2",
+       "unicodeRange": null
+     }
++  },
++  // rhwp-cowork patch (patches/0002): substitutes chosen by the user for faces missing on the PC (2026-12-15)
++  {
++    "ruleId": "rule.rhwp-cowork-supply.1.canvas2d",
++    "sourceBoundaryId": "studio-supply.font-list",
++    "relationType": "supply-source",
++    "decisionPlane": "supply",
++    "sourceFace": "HY울릉도M",
++    "targetFaceOrPolicy": "'fonts/Cafe24Ssurround-v2.0.woff2'",
++    "conditions": {
++      "profile": "canvas2d-css-unknown"
++    },
++    "order": null,
++    "mode": "direct",
++    "metricEntryIds": [],
++    "supply": {
++      "external": false,
++      "fontFamily": "HY울릉도M",
++      "format": "woff2",
++      "kind": "canvas2d-webfont",
++      "sourceUrl": "fonts/Cafe24Ssurround-v2.0.woff2",
++      "unicodeRange": null
++    }
++  },
++  {
++    "ruleId": "rule.rhwp-cowork-supply.2.canvas2d",
++    "sourceBoundaryId": "studio-supply.font-list",
++    "relationType": "supply-source",
++    "decisionPlane": "supply",
++    "sourceFace": "HYwulM",
++    "targetFaceOrPolicy": "'fonts/Cafe24Ssurround-v2.0.woff2'",
++    "conditions": {
++      "profile": "canvas2d-css-unknown"
++    },
++    "order": null,
++    "mode": "direct",
++    "metricEntryIds": [],
++    "supply": {
++      "external": false,
++      "fontFamily": "HYwulM",
++      "format": "woff2",
++      "kind": "canvas2d-webfont",
++      "sourceUrl": "fonts/Cafe24Ssurround-v2.0.woff2",
++      "unicodeRange": null
++    }
++  },
++  {
++    "ruleId": "rule.rhwp-cowork-supply.3.canvas2d",
++    "sourceBoundaryId": "studio-supply.font-list",
++    "relationType": "supply-source",
++    "decisionPlane": "supply",
++    "sourceFace": "휴먼명조",
++    "targetFaceOrPolicy": "'fonts/RHWPPublicBatang-Regular.woff2'",
++    "conditions": {
++      "profile": "canvas2d-css-unknown"
++    },
++    "order": null,
++    "mode": "direct",
++    "metricEntryIds": [],
++    "supply": {
++      "external": false,
++      "fontFamily": "휴먼명조",
++      "format": "woff2",
++      "kind": "canvas2d-webfont",
++      "sourceUrl": "fonts/RHWPPublicBatang-Regular.woff2",
++      "unicodeRange": null
++    }
++  },
++  {
++    "ruleId": "rule.rhwp-cowork-supply.4.canvas2d",
++    "sourceBoundaryId": "studio-supply.font-list",
++    "relationType": "supply-source",
++    "decisionPlane": "supply",
++    "sourceFace": "HumanMyeongJo",
++    "targetFaceOrPolicy": "'fonts/RHWPPublicBatang-Regular.woff2'",
++    "conditions": {
++      "profile": "canvas2d-css-unknown"
++    },
++    "order": null,
++    "mode": "direct",
++    "metricEntryIds": [],
++    "supply": {
++      "external": false,
++      "fontFamily": "HumanMyeongJo",
++      "format": "woff2",
++      "kind": "canvas2d-webfont",
++      "sourceUrl": "fonts/RHWPPublicBatang-Regular.woff2",
++      "unicodeRange": null
++    }
++  },
++  {
++    "ruleId": "rule.rhwp-cowork-supply.5.canvas2d",
++    "sourceBoundaryId": "studio-supply.font-list",
++    "relationType": "supply-source",
++    "decisionPlane": "supply",
++    "sourceFace": "한컴 윤고딕 240",
++    "targetFaceOrPolicy": "'fonts/Pretendard-Medium.woff2'",
++    "conditions": {
++      "profile": "canvas2d-css-unknown"
++    },
++    "order": null,
++    "mode": "direct",
++    "metricEntryIds": [],
++    "supply": {
++      "external": false,
++      "fontFamily": "한컴 윤고딕 240",
++      "format": "woff2",
++      "kind": "canvas2d-webfont",
++      "sourceUrl": "fonts/Pretendard-Medium.woff2",
++      "unicodeRange": null
++    }
+   }
+ ]);

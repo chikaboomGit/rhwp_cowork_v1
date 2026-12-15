@@ -236,6 +236,11 @@
       - 수정 전: 감지 1개, `document.fonts`에 적재 없음, 조판도 달랐습니다.
       - 수정 후: `시험울릉도M:loaded`. 캔버스 글꼴 지정과 화면 픽셀이 `127.0.0.1`(보안 컨텍스트) 참여자와 같았습니다.
       - Windows 참여자 창에서 굵게 보이는지는 실기 확인이 필요합니다.
+  - **대체 글꼴(0.8.0, `patches/0002-substitute-fonts-for-missing-faces.patch`)**: 브라우저 참여자처럼 원래 글꼴이 없는 PC를 위해, 사용자가 비교 페이지로 고른 글꼴(2026-12-15)을 studio의 웹폰트 공급 목록(`core/generated/font-rule-projections/webfont-supply.ts`)에 넣었습니다.
+    - 매핑: HY울릉도M(`HYwulM`) → Cafe24Ssurround, HY헤드라인M → NanumGothic-ExtraBold(기존 NotoSansKR-Bold), 휴먼명조(`HumanMyeongJo`) → RHWPPublicBatang, 맑은 고딕 → NotoSansKR-Regular(기존 Pretendard), 한컴 윤고딕 240 → Pretendard-Medium. 모두 이미 번들된 파일이라 새 글꼴 파일은 없습니다.
+    - 원 규칙 장부(`assets/font-rules/font_rule_registry_v2.json`)는 해시와 검증 기록으로 묶여 있고 실행 중 목록은 `Object.freeze`라서, 어댑터가 아니라 생성 결과 파일을 패치합니다. rhwp를 올리면 생성 파일이 바뀌므로 패치를 다시 확인합니다.
+    - 글자 폭은 엔진의 글꼴 메트릭(`layout-metric`)을 쓰므로 줄바꿈은 바뀌지 않고 그리는 모양만 바뀝니다.
+    - 확인(Linux chrome-headless-shell): 참여자(`http://192.168.x.x`)에서 다섯 글꼴 모두 고른 파일이 적재되고 그 모양으로 그려졌습니다. 같은 이름의 설치 글꼴이 있으면(전용 프로그램 글꼴 목록에 넣어 흉내) studio가 "OS 폰트 감지"로 그것을 쓰고 대체 파일은 적재하지 않았습니다.
   - **검증**: 실제 Electron 45.7.0(Linux, `--ozone-platform=headless`)을 참여자(`http://192.168.x.x`)와 호스트(`127.0.0.1`)로 띄웠습니다. 두 경우 모두 설치 글꼴이 감지되었고(2711개) 본문에 그 글꼴로 그려졌습니다. 이름이 한글인 시험 글꼴(`시험울릉도M`/`SihumWulM`)도 같았습니다. 이전 방식은 참여자에서 감지 자체가 되지 않았습니다. 단위 테스트 `tests/unit/fonts.test.ts`.
   - 화면 없는 Electron에서는 창 크기가 0이라 첫 쪽을 그리지 못합니다. 자동화할 때는 CDP로 뷰포트를 지정합니다.
 

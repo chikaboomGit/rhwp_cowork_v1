@@ -9,8 +9,11 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   If runtime wrapping cannot reach something, add a minimal patch under `patches/` applied at build time, document it, and ask the user first.
   `scripts/fetch-rhwp.sh` / `.ps1` apply `patches/*.patch` (skipped when already applied). Current patches:
   `0001-typed-figure-space-is-fixed-width-blank.patch` (typed U+2007 = Hangul fixed-width blank, HWP code 31, 0.25em;
-  upstream marks it literal; contradicts upstream test `issue_7881 ... literal_space_origin_survives_scalar_edits_split_and_merge`).
-  After an rhwp upgrade, re-check each patch still applies and is still needed.
+  upstream marks it literal; contradicts upstream test `issue_7881 ... literal_space_origin_survives_scalar_edits_split_and_merge`);
+  `0002-substitute-fonts-for-missing-faces.patch` (bundled substitutes the user chose on 2026-12-15 for faces missing on the PC:
+  HY울릉도M → Cafe24 Ssurround, HY헤드라인M → NanumGothic ExtraBold, 휴먼명조 → RHWP Public Batang, 맑은 고딕 → Noto Sans KR,
+  한컴 윤고딕 240 → Pretendard Medium; edits the generated `webfont-supply.ts`, so regenerate-and-reapply on upgrades; installed
+  faces still win). After an rhwp upgrade, re-check each patch still applies and is still needed.
 - All access to rhwp-studio internals goes through `packages/client/src/rhwp-adapter.ts` (single place to re-check on rhwp upgrades).
 - `packages/protocol` is pure TypeScript shared by server and client: no DOM, no Node APIs, no rhwp imports.
   Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
