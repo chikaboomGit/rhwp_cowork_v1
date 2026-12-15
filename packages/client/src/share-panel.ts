@@ -74,6 +74,24 @@ async function admin(path: string, body?: Record<string, unknown>): Promise<Reco
 
 const ROLE: Record<string, string> = { host: '호스트', admin: '관리자', editor: '' };
 
+/** This PC's autocomplete switch (main.ts reads the same key). */
+export function autocompleteOn(): boolean {
+  try {
+    return localStorage.getItem('rc_autocomplete_off') !== '1';
+  } catch {
+    return true;
+  }
+}
+
+function setAutocompleteOn(on: boolean): void {
+  try {
+    if (on) localStorage.removeItem('rc_autocomplete_off');
+    else localStorage.setItem('rc_autocomplete_off', '1');
+  } catch {
+    /* private mode: the switch lasts for this page only */
+  }
+}
+
 const toast = (text: string) => window.dispatchEvent(new CustomEvent('cowork-toast', { detail: text }));
 
 export class SharePanel {
@@ -190,6 +208,16 @@ export class SharePanel {
     const hl = h('input', { type: 'checkbox', checked: this.highlights.enabled });
     hl.addEventListener('change', () => this.highlights.setEnabled(hl.checked));
     out.push(h('label', { cls: 'rc-row' }, hl, ' 작성자 하이라이트 보기'));
+
+    // autocomplete (docs/autocomplete.md): this PC's switch; offered while the host reaches a model
+    const acOn = autocompleteOn();
+    const ac = h('input', { type: 'checkbox', checked: acOn });
+    ac.addEventListener('change', () => {
+      setAutocompleteOn(ac.checked);
+      this.render();
+    });
+    const acNote = !acOn ? '' : this.session.autocompleteAvailable ? ' — 잠시 멈추면 추천, Tab 넣기 · Esc 닫기' : ' — 지금은 쓸 수 없음(호스트가 모델이 있는 중계 서버에 연결되어야 함)';
+    out.push(h('label', { cls: 'rc-row' }, ac, ` 자동완성 추천 보기`, h('small', {}, acNote)));
 
     // confirmed versions
     const cps = this.session.checkpoints;

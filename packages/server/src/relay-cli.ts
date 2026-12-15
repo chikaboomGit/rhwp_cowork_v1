@@ -3,10 +3,13 @@
 //   npm run relay -- [--port 7800] [--ports 7801-7899] [--bind 0.0.0.0] [--allow-hosts ...]
 //        [--allow-clients ...] [--max-sessions-per-host 3] [--version-policy same]
 //        [--manifest-url https://...] [--editor dir] [--join dir] [--app version]
+//        [--vllm-url http://h:8000 [--vllm-key k | env RHWP_VLLM_KEY] [--vllm-model m]] [--log-file f] [--log-level debug]
 // Serves packages/client/dist and packages/join-page without a hash list (development run).
 
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { LlmGateway, maskKey, type LevelLog, type LlmFetch } from './llm-gateway.ts';
+import { createLogFile } from './log-file.ts';
 import { makeFetchText, ManifestSource } from './manifest-source.ts';
 import { relayConfig, relayFlags } from './relay-config.ts';
 import { RelayServer } from './relay-server.ts';
@@ -17,14 +20,30 @@ const value = (name: string) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
 };
-const r = relayConfig(args);
+const r = relayConfig(args, {}, process.env);
 if (!r.ok || relayFlags(args).error) {
   console.error(r.ok ? relayFlags(args).error : r.error);
   process.exit(2);
 }
 const app = value('--app') ?? (JSON.parse(readFileSync(join(repo, 'packages/desktop/package.json'), 'utf8')) as { version: string }).version;
-const log = (line: string) => console.log(`[${new Date().toLocaleTimeString()}] ${line}`);
 const c = r.config;
+const RANK = { error: 0, info: 1, debug: 2 };
+const llog: LevelLog = c.logFile
+  ? createLogFile(resolve(c.logFile), { level: c.logLevel, echo: (l) => console.log(l) })
+  : (level, line) => {
+      if (RANK[level] <= RANK[c.logLevel]) console.log(`[${new Date().toLocaleTimeString()}] ${level} ${line}`);
+    };
+const log = (line: string) => llog('info', line);
+let llm: LlmGateway | null = null;
+if (c.llm) {
+  llm = new LlmGateway(c.llm, ((url, init) => fetch(url, init)) as LlmFetch, llog);
+  log(`llm ${llm.base}, model ${c.llm.model ?? '(first one the server lists)'}, key ${maskKey(c.llm.key)}, timeout ${c.llm.timeoutMs! / 1000} s, ${c.llm.maxConcurrency} at once`);
+  await llm.check();
+  setInterval(() => {
+    const line = llm?.summary();
+    if (line) log(line);
+  }, 60_000).unref();
+}
 const relay = new RelayServer({
   port: c.port,
   ports: c.ports,
@@ -35,6 +54,7 @@ const relay = new RelayServer({
   maxSessionsPerHost: c.maxSessionsPerHost,
   allowHosts: c.allowHosts,
   allowClients: c.allowClients,
+  llm,
   source: c.manifestUrl ? new ManifestSource({ trust: { manifestUrl: c.manifestUrl, allowHttp: false }, fetchText: makeFetchText(fetch), log }) : undefined,
   log,
 });

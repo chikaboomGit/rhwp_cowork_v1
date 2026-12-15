@@ -18,8 +18,8 @@
 //   ... --after-update <pid>             started by an update: wait for the old program to end first
 
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, extname, join } from 'node:path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import {
   app,
   BrowserWindow,
@@ -38,8 +38,11 @@ import {
   type WebContents,
 } from 'electron';
 import {
+  createLogFile,
   DocStore,
+  LlmGateway,
   makeFetchText,
+  maskKey,
   ManifestSource,
   manifestUrlOf,
   parseManifest,
@@ -48,6 +51,7 @@ import {
   RelayServer,
   startHost,
   type HostSession,
+  type LlmFetch,
   type RelayState,
   type TrustConfig,
 } from '../../server/src/index.ts';
@@ -178,6 +182,9 @@ const TRUST: TrustConfig = (() => {
 
 /** Chromium's network stack: Windows certificate store and proxy settings (net.fetch). */
 const electronFetch = (url: string, init: { signal: AbortSignal; redirect?: 'error' }) => net.fetch(url, { signal: init.signal, redirect: init.redirect });
+
+/** The relay's model server requests (autocomplete, docs/autocomplete.md): POST with a streamed answer. */
+const llmFetch: LlmFetch = (url, init) => net.fetch(url, { method: init.method, headers: init.headers, body: init.body, signal: init.signal, redirect: 'error' });
 
 function manifestSource(trust: TrustConfig = TRUST): ManifestSource {
   const exeDir = appExeDir();
@@ -1026,23 +1033,23 @@ function registerIpc(): void {
 async function runRelay(args: string[]): Promise<void> {
   await app.whenReady();
   const title = 'rhwp 공동편집 중계 서버';
-  const r = relayConfig(args, settings.relayServer ?? {});
+  const r = relayConfig(args, settings.relayServer ?? {}, process.env);
   if (!r.ok) {
     dialog.showMessageBoxSync({ type: 'error', title, message: '중계 서버 설정이 올바르지 않습니다.', detail: `${r.error}\n\nrhwp-cowork-relay.bat의 숫자나 rhwp-cowork.json의 relayServer를 확인하세요.` });
     app.exit(2);
     return;
   }
   const c = r.config;
-  const logFile = join(app.getPath('userData'), 'relay.log');
-  const log = (line: string) => {
-    const l = `[${new Date().toISOString()}] ${line}`;
-    console.log(l);
-    try {
-      appendFileSync(logFile, `${l}\n`);
-    } catch {
-      /* not important */
-    }
-  };
+  // --log-file: relative to the exe's folder; default relay.log in the app data folder
+  const logPath = c.logFile ? (isAbsolute(c.logFile) ? c.logFile : join(appExeDir() ?? process.cwd(), c.logFile)) : join(app.getPath('userData'), 'relay.log');
+  const llog = createLogFile(logPath, { level: c.logLevel, echo: (l) => console.log(l) });
+  const log = (line: string) => llog('info', line);
+  // autocomplete: the relay asks the model server for hosts (--vllm-url); the key is never logged
+  const llm = c.llm ? new LlmGateway(c.llm, llmFetch, llog) : null;
+  let llmState = c.llm ? '확인 중' : '꺼짐';
+  if (llm && c.llm) {
+    log(`llm ${llm.base}, model ${c.llm.model ?? '(first one the server lists)'}, key ${maskKey(c.llm.key)}, timeout ${(c.llm.timeoutMs ?? 0) / 1000} s, ${c.llm.maxConcurrency} at once`);
+  }
   let manifest = null;
   if (app.isPackaged) {
     try {
@@ -1070,6 +1077,7 @@ async function runRelay(args: string[]): Promise<void> {
     allowHosts: c.allowHosts,
     allowClients: c.allowClients,
     maxSessionsPerHost: c.maxSessionsPerHost,
+    llm,
     log,
   });
   try {
@@ -1087,6 +1095,21 @@ async function runRelay(args: string[]): Promise<void> {
     return;
   }
   const tray = new Tray(ICON.isEmpty() ? nativeImage.createEmpty() : ICON.resize({ width: 16, height: 16 }));
+  if (llm) {
+    const check = () =>
+      void llm.check().then((r) => {
+        llmState = r.ok ? `켜짐(${llm.modelName})` : `모델 서버 확인 실패: ${r.detail}`;
+        refresh();
+      });
+    check();
+    setInterval(() => {
+      const line = llm.summary();
+      if (line) log(line);
+    }, 60_000).unref?.();
+    setInterval(() => {
+      if (!llmState.startsWith('켜짐')) check(); // the model server may come up later
+    }, 5 * 60_000).unref?.();
+  }
   const refresh = () => {
     const list = relay.list();
     tray.setToolTip(`${title} (포트 ${c.port}, 세션 ${list.length}개)`);
@@ -1095,12 +1118,13 @@ async function runRelay(args: string[]): Promise<void> {
         { label: `${title} ${app.getVersion()}`, enabled: false },
         { label: `등록 포트 ${c.port}, 세션 포트 ${c.ports.from}-${c.ports.to}`, enabled: false },
         { label: `업데이트 제공: ${relay.exeOffered ? '예(검증됨)' : '아니요(검증 서버 확인 전)'}`, enabled: false },
+        { label: `자동완성(모델 서버): ${llmState}`, enabled: false },
         { type: 'separator' },
         ...(list.length
           ? list.map((s) => ({ label: `포트 ${s.port} — 호스트 ${s.hostIp}${s.connected ? '' : ' (연결 끊김)'}, 참여자 ${s.participants}명`, enabled: false }))
           : [{ label: '진행 중인 공동편집 없음', enabled: false }]),
         { type: 'separator' },
-        { label: '로그 폴더 열기', click: () => void shell.openPath(app.getPath('userData')) },
+        { label: '로그 폴더 열기', click: () => void shell.openPath(dirname(logPath)) },
         {
           label: '중계 서버 끄기',
           click: () => {

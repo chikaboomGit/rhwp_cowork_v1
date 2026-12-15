@@ -12,3 +12,4 @@ export * from './rhwp-path.ts';
 export * from './capture-rules.ts';
 export * from './secure.ts';
 export * from './relay.ts';
+export * from './complete.ts';

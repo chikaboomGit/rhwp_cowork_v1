@@ -30,6 +30,7 @@ import {
   type Step,
   type UserInfo,
 } from '../../protocol/src/index.ts';
+import type { CompletionProvider } from './autocomplete.ts';
 import { ClientChannel } from './secure-channel.ts';
 
 export interface EditorPort {
@@ -57,12 +58,24 @@ export type SessionEvent =
   | { t: 'unfreeze' }
   | { t: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
   /** A large remote edit (e.g. a long paste) is about to be applied / has been applied. */
-  | { t: 'remoteBusy'; phase: 'start' | 'end'; author: string; bytes: number };
+  | { t: 'remoteBusy'; phase: 'start' | 'end'; author: string; bytes: number }
+  /** Autocomplete became available / unavailable (the host reaches a relay with a model). */
+  | { t: 'llm'; available: boolean };
 
 const utf8 = new TextEncoder();
 const utf8d = new TextDecoder();
 const KEY_MISSING = '이 창에는 연결에 필요한 보안 키가 없습니다. 받은 참여 링크로 다시 들어오세요.';
 const KEY_REFUSED = '보안 키가 맞지 않아 호스트가 연결을 거절했습니다. 새 참여 링크를 받아 다시 들어오세요.';
+
+/** Longest model text kept per request (the editor shows far less). */
+const MAX_COMPLETION_TEXT = 4096;
+
+interface PendingCompletion {
+  id: string;
+  raw: string;
+  onText: (raw: string) => void;
+  onEnd: (ok: boolean, reason?: string) => void;
+}
 
 /** Remote edits larger than this (message length) are announced before the synchronous apply. */
 const BIG_REMOTE = 200_000;
@@ -99,6 +112,38 @@ export class CoworkSession {
   private loading = false;
   private backlog: Array<string | Uint8Array> = [];
   private timers: number[] = [];
+  private llmAvailable = false;
+  private completion: PendingCompletion | null = null;
+  private completionSeq = 0;
+
+  /** Autocomplete through the host and its relay (docs/autocomplete.md): one request at a time. */
+  readonly completions: CompletionProvider = {
+    available: () => this.llmAvailable && this.online,
+    request: (ctx, onText, onEnd) => {
+      this.dropCompletion(true);
+      const c: PendingCompletion = { id: `c${++this.completionSeq}`, raw: '', onText, onEnd };
+      this.completion = c;
+      this.send({ t: 'complete', id: c.id, prefix: ctx.prefix, suffix: ctx.suffix });
+      return () => {
+        if (this.completion !== c) return;
+        this.completion = null;
+        this.send({ t: 'completeCancel', id: c.id });
+      };
+    },
+  };
+
+  get autocompleteAvailable(): boolean {
+    return this.llmAvailable;
+  }
+
+  /** Forget the running request; `tell`: ask the host to cancel it, else report it as failed. */
+  private dropCompletion(tell: boolean): void {
+    const c = this.completion;
+    if (!c) return;
+    this.completion = null;
+    if (tell) this.send({ t: 'completeCancel', id: c.id });
+    else c.onEnd(false, 'offline');
+  }
 
   /** `key`: the session key of this tab (secure-channel.ts takeSessionKey), null when the link had none. */
   constructor(port: EditorPort, key: Uint8Array | null) {
@@ -173,6 +218,11 @@ export class CoworkSession {
       this.ws = null;
       this.channel = null;
       this.sync = null;
+      this.dropCompletion(false);
+      if (this.llmAvailable) {
+        this.llmAvailable = false;
+        this.emit({ t: 'llm', available: false });
+      }
       if (ev.code === CLOSE_BAD_KEY) {
         this.stopped = true;
         this.emit({ t: 'status', state: 'ended', detail: KEY_REFUSED });
@@ -384,6 +434,26 @@ export class CoworkSession {
         });
         if (msg.reason === 'replaced') this.stopped = true;
         return;
+      case 'llm':
+        if (this.llmAvailable === msg.available) return;
+        this.llmAvailable = msg.available;
+        if (!msg.available) this.dropCompletion(false);
+        this.emit({ t: 'llm', available: msg.available });
+        return;
+      case 'completeChunk': {
+        const c = this.completion;
+        if (!c || c.id !== msg.id || typeof msg.text !== 'string') return;
+        c.raw = (c.raw + msg.text).slice(0, MAX_COMPLETION_TEXT);
+        c.onText(c.raw);
+        return;
+      }
+      case 'completeEnd': {
+        const c = this.completion;
+        if (!c || c.id !== msg.id) return;
+        this.completion = null;
+        c.onEnd(msg.ok === true, msg.reason);
+        return;
+      }
       case 'pong':
       case 'welcome':
         return;

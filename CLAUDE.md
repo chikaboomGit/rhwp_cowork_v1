@@ -60,6 +60,14 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   and keep `#k=` out of the relay. The share panel's relay box is prefilled with `otmgt.fss.or.kr` (`relayDefault`; prefill only, the host presses
   [연결]; [끊기] sticks per PC). Default version policy `same` (only hosts of the relay's version; others are told to update);
   `verified` is not implemented and refused. Direct (P2P) links stay as they are. Session cookies are named `rc_sid_<8 hex>`.
+- Autocomplete (`docs/autocomplete.md`, user decisions 2026-12-15): the **relay** exe holds the model server (`--vllm-url`,
+  `--vllm-key` or env `RHWP_VLLM_KEY`, never from `rhwp-cowork.json`; `--vllm-model`) and answers hosts over the tunnel
+  (`TUN_LLM_*`, `llm-gateway.ts`, Electron `net.fetch`); editors ask their host hub over the encrypted WebSocket
+  (`complete`/`completeCancel`, one per user). The relay builds the prompt itself (`complete.ts`): hosts send only
+  prefix/suffix within limits. Suggestions show in a box under the caret (no ghost text), are inserted only through
+  `insertAtCaret` (the editor's typing path: locks, capture, one undo step), never while the IME composes, after a 400 ms
+  pause, and any key cancels the request up to the model. This context crosses the tunnel in clear (documented exception).
+  Relay logging: `--log-file`, `--log-level error|info|debug`; never log document text, suggestions or keys.
 - Trust server for hash lists (manifests): `https://otmgt.fss.or.kr/rhwp/manifests/<version>.json` (user decision 2026-12-15;
   default in `site-defaults.json`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
   exe hash) for the administrator to take in and upload. Desktop updates (`updater.ts`) download from the relay, check against the
@@ -69,10 +77,11 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 ## Layout
 - `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.
 - `packages/server/` — HTTP/WebSocket hub (runs inside Electron main; also standalone Node for dev/tests); relay server
-  `relay-server.ts` + host side `relay-client.ts` + `relay-config.ts`, hash lists `asset-manifest.ts`, trust server `manifest-source.ts`.
+  `relay-server.ts` + host side `relay-client.ts` + `relay-config.ts`, hash lists `asset-manifest.ts`, trust server `manifest-source.ts`,
+  model server `llm-gateway.ts`, relay log `log-file.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
-  `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`.
+  `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,
   Hangul import `hangul-import.ts`, relay mode `--relay`, updates `updater.ts`, `relay/rhwp-cowork-relay.bat`), bundled with esbuild
@@ -104,7 +113,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - New HwpDocument methods after an rhwp upgrade: classify them in `packages/client/src/op-catalog.ts` (unknown mutations fall back to
   class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
 - Dev host: `npm run host -- <doc.hwp> [--relay 127.0.0.1:7800]` (serves `packages/client/dist`, prints host and invite URLs).
-- Dev relay: `npm run relay -- [--port 7800] [--ports 7801-7899]` (serves `packages/client/dist` without a hash list).
+- Dev relay: `npm run relay -- [--port 7800] [--ports 7801-7899] [--vllm-url http://h:8000] [--log-level debug]` (serves `packages/client/dist` without a hash list).
 - `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json` and copies `rhwp-cowork-relay.bat`;
   its last step (`electron-crypto-check.sh`) checks direct and relayed encrypted joins inside the packaged Electron.
 - A local Node 24 may live in the git-ignored `.tools/node/bin` (survives reboots, unlike temp dirs).

@@ -11,6 +11,9 @@
 // Nothing else passes: /host, /api/admin, other paths and methods are refused here, without asking
 // the host. Under the default "same" version policy only hosts of the relay's own version register,
 // so the editor the relay serves speaks the host's protocol; the host never sends files.
+//
+// With a model server (--vllm-url, llm-gateway.ts) a registered host may also ask for autocomplete
+// over its tunnel (TUN_LLM_*, docs/autocomplete.md).
 
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
@@ -46,6 +49,10 @@ import {
   TUN_API,
   TUN_API_RESULT,
   TUN_ASSIGNED,
+  TUN_LLM_CANCEL,
+  TUN_LLM_CHUNK,
+  TUN_LLM_END,
+  TUN_LLM_REQ,
   TUN_REFUSED,
   TUN_REGISTER,
   TUN_WS_ACCEPT,
@@ -62,6 +69,7 @@ import {
 } from '../../protocol/src/index.ts';
 import { manifestPath, verifyFiles, type Manifest, type ManifestRoots } from './asset-manifest.ts';
 import { EDITOR_CSP, JOIN_CSP, safeJoin, TYPES } from './http.ts';
+import type { LlmGateway } from './llm-gateway.ts';
 import type { ManifestSource } from './manifest-source.ts';
 
 export interface RelayServerOptions {
@@ -102,6 +110,8 @@ export interface RelayServerOptions {
   heartbeatMs?: number;
   /** Time a host has to answer an API request or a WebSocket open. */
   answerMs?: number;
+  /** Model server for autocomplete (none: hosts are told it is not offered). */
+  llm?: LlmGateway | null;
   log?: (line: string) => void;
 }
 
@@ -188,6 +198,8 @@ class RelaySession {
   private nextId = 1;
   private apis = new Map<number, PendingApi>();
   private conns = new Map<number, RelayedWs>();
+  /** Running autocomplete requests of this host (tunnel id -> cancel). */
+  private llmReqs = new Map<number, () => void>();
   private sockets = new Set<Socket>();
   private perIp = new Map<string, number>();
   private apiRate: RateLimit;
@@ -261,6 +273,7 @@ class RelaySession {
   /** The tunnel dropped: keep the port for the grace period so the links stay valid. */
   private hostAway(): void {
     this.tunnel = null;
+    this.cancelCompletions();
     for (const [id, p] of this.apis) {
       clearTimeout(p.timer);
       json(p.res, 503, { ok: false, reason: 'host-away' });
@@ -354,9 +367,44 @@ class RelaySession {
         c.ws?.close(relayCloseCode(o?.code), 'host');
         return;
       }
+      case TUN_LLM_REQ:
+        return this.completion(id, payload);
+      case TUN_LLM_CANCEL: {
+        const cancel = this.llmReqs.get(id);
+        this.llmReqs.delete(id);
+        cancel?.();
+        return;
+      }
       default:
         this.misbehaved(`sent tunnel frame type ${type}`);
     }
+  }
+
+  /** Autocomplete for the host: the relay builds the prompt from the context and streams the answer back. */
+  private completion(id: number, payload: Uint8Array): void {
+    const llm = this.relay.opts.llm;
+    const end = (ok: boolean, reason?: string) => this.toHost(TUN_LLM_END, id, jsonBytes(reason ? { ok, reason } : { ok }));
+    if (!llm) return void end(false, 'unavailable');
+    this.llmReqs.get(id)?.(); // a reused id replaces the old request
+    const cancel = llm.complete(
+      `port ${this.port}`,
+      parseJsonObject(payload, 32 * 1024),
+      (text) => {
+        if (this.llmReqs.get(id) === cancel) this.toHost(TUN_LLM_CHUNK, id, new TextEncoder().encode(text));
+      },
+      (ok, reason) => {
+        if (this.llmReqs.get(id) !== cancel) return;
+        this.llmReqs.delete(id);
+        end(ok, reason);
+      },
+    );
+    this.llmReqs.set(id, cancel);
+  }
+
+  private cancelCompletions(): void {
+    const all = [...this.llmReqs.values()];
+    this.llmReqs.clear();
+    for (const cancel of all) cancel();
   }
 
   // -------------------------------------------------------- participant side
@@ -555,6 +603,7 @@ class RelaySession {
 
   close(): Promise<void> {
     this.closed = true;
+    this.cancelCompletions();
     clearInterval(this.heartbeat);
     if (this.graceTimer) clearTimeout(this.graceTimer);
     for (const id of [...this.conns.keys()]) this.dropConn(id, 1001, 'relay closing', false);
@@ -882,7 +931,7 @@ export class RelayServer {
   }
 
   private assigned(ws: WebSocket, s: RelaySession): void {
-    const msg: AssignedMsg = { port: s.port, resume: s.resume, relay: this.opts.app, policy: this.policy };
+    const msg: AssignedMsg = { port: s.port, resume: s.resume, relay: this.opts.app, policy: this.policy, ...(this.opts.llm ? { llm: true } : {}) };
     ws.send(encodeTunnel(TUN_ASSIGNED, 0, jsonBytes(msg)), { binary: true });
   }
 

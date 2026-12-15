@@ -2,8 +2,12 @@
 //   rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899] [--bind 0.0.0.0] [--version-policy same]
 //                   [--max-sessions-per-host 3] [--allow-hosts 10.1.0.0/16,...] [--allow-clients ...]
 //                   [--manifest-url https://...]
+//                   [--vllm-url http://10.0.0.5:8000] [--vllm-key <key>] [--vllm-model <name>]
+//                   [--vllm-timeout 8] [--vllm-max-concurrency 8] [--log-file <path>] [--log-level info]
 // The same keys may sit in rhwp-cowork.json under "relayServer" (port, ports, bind, versionPolicy,
-// maxSessionsPerHost, allowHosts, allowClients, manifestUrl); the command line wins.
+// maxSessionsPerHost, allowHosts, allowClients, manifestUrl, vllmUrl, vllmModel, vllmTimeout,
+// vllmMaxConcurrency, logFile, logLevel); the command line wins. The model server's key is taken
+// from --vllm-key or the environment variable RHWP_VLLM_KEY, never from the settings file.
 // Shared by the desktop app (--relay), npm run relay (relay-cli.ts) and the tests (the .bat launcher).
 
 import {
@@ -16,6 +20,7 @@ import {
   type PortRange,
   type VersionPolicy,
 } from '../../protocol/src/index.ts';
+import { llmBaseUrl, type LlmConfig, type LogLevel } from './llm-gateway.ts';
 
 export interface RelayConfig {
   port: number;
@@ -27,9 +32,30 @@ export interface RelayConfig {
   allowClients: Cidr[];
   /** Trust server override ('' = none); undefined = the built-in default. */
   manifestUrl?: string;
+  /** Model server for autocomplete (docs/autocomplete.md); absent = not offered. */
+  llm?: LlmConfig;
+  /** Log file ('' = the default place) and how much goes into it. */
+  logFile: string;
+  logLevel: LogLevel;
 }
 
-const FLAGS = ['--port', '--ports', '--bind', '--version-policy', '--max-sessions-per-host', '--allow-hosts', '--allow-clients', '--manifest-url'] as const;
+const FLAGS = [
+  '--port',
+  '--ports',
+  '--bind',
+  '--version-policy',
+  '--max-sessions-per-host',
+  '--allow-hosts',
+  '--allow-clients',
+  '--manifest-url',
+  '--vllm-url',
+  '--vllm-key',
+  '--vllm-model',
+  '--vllm-timeout',
+  '--vllm-max-concurrency',
+  '--log-file',
+  '--log-level',
+] as const;
 type Flag = (typeof FLAGS)[number];
 
 /** Values of the relay flags in `args` (`--flag value` or `--flag=value`); other arguments are ignored. */
@@ -52,7 +78,11 @@ function str(v: unknown): string | undefined {
   return typeof v === 'string' ? v : typeof v === 'number' ? String(v) : Array.isArray(v) ? v.join(',') : undefined;
 }
 
-export function relayConfig(args: readonly string[], file: Record<string, unknown> = {}): { ok: true; config: RelayConfig } | { ok: false; error: string } {
+export function relayConfig(
+  args: readonly string[],
+  file: Record<string, unknown> = {},
+  env: Record<string, string | undefined> = {},
+): { ok: true; config: RelayConfig } | { ok: false; error: string } {
   const { values, error } = relayFlags(args);
   if (error) return { ok: false, error };
   const pick = (flag: Flag, key: string) => values[flag] ?? str(file[key]);
@@ -85,9 +115,44 @@ export function relayConfig(args: readonly string[], file: Record<string, unknow
   if (!allowClients) return { ok: false, error: `--allow-clients ${clientsText}: "10.1.0.0/16,10.2.3.4"처럼 IPv4 주소나 대역이어야 합니다.` };
 
   const manifestUrl = pick('--manifest-url', 'manifestUrl');
+
+  let llm: LlmConfig | undefined;
+  const vllmUrl = pick('--vllm-url', 'vllmUrl');
+  if (vllmUrl) {
+    if (!llmBaseUrl(vllmUrl)) return { ok: false, error: `--vllm-url ${vllmUrl}: "http://10.0.0.5:8000"처럼 http(s) 주소여야 합니다(아이디·비밀번호·?·# 없이).` };
+    const timeoutText = pick('--vllm-timeout', 'vllmTimeout') ?? '8';
+    const timeout = /^\d{1,2}$/.test(timeoutText) ? Number(timeoutText) : NaN;
+    if (!(timeout >= 1 && timeout <= 60)) return { ok: false, error: `--vllm-timeout ${timeoutText}: 1~60(초)이어야 합니다.` };
+    const concText = pick('--vllm-max-concurrency', 'vllmMaxConcurrency') ?? '8';
+    const conc = /^\d{1,2}$/.test(concText) ? Number(concText) : NaN;
+    if (!(conc >= 1 && conc <= 64)) return { ok: false, error: `--vllm-max-concurrency ${concText}: 1~64이어야 합니다.` };
+    const key = values['--vllm-key'] ?? env.RHWP_VLLM_KEY ?? '';
+    if (/\s/.test(key)) return { ok: false, error: '--vllm-key: 키에 빈칸이나 줄바꿈이 들어 있습니다.' };
+    const model = pick('--vllm-model', 'vllmModel');
+    llm = { url: vllmUrl, timeoutMs: timeout * 1000, maxConcurrency: conc, maxPerHost: Math.max(1, Math.min(4, conc)), ...(key ? { key } : {}), ...(model ? { model } : {}) };
+  } else if (values['--vllm-key'] || values['--vllm-model']) {
+    return { ok: false, error: '--vllm-key와 --vllm-model은 --vllm-url과 함께 써야 합니다.' };
+  }
+
+  const logLevel = pick('--log-level', 'logLevel') ?? 'info';
+  if (logLevel !== 'error' && logLevel !== 'info' && logLevel !== 'debug') return { ok: false, error: `--log-level ${logLevel}: error, info, debug 중 하나여야 합니다.` };
+  const logFile = pick('--log-file', 'logFile') ?? '';
+
   return {
     ok: true,
-    config: { port, ports, bind, policy: policyText, maxSessionsPerHost: max, allowHosts, allowClients, ...(manifestUrl !== undefined ? { manifestUrl } : {}) },
+    config: {
+      port,
+      ports,
+      bind,
+      policy: policyText,
+      maxSessionsPerHost: max,
+      allowHosts,
+      allowClients,
+      ...(manifestUrl !== undefined ? { manifestUrl } : {}),
+      ...(llm ? { llm } : {}),
+      logFile,
+      logLevel,
+    },
   };
 }
 

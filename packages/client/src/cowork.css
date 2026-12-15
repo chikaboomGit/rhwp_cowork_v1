@@ -340,3 +340,34 @@
   outline: 2px solid #111827;
   outline-offset: 1px;
 }
+
+/* autocomplete suggestion under the caret line (autocomplete.ts) */
+#rc-suggest {
+  position: absolute;
+  z-index: 40;
+  max-width: 520px;
+  padding: 4px 8px;
+  border: 1px solid #c7d2fe;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 2px 8px rgba(30, 41, 59, 0.18);
+  pointer-events: none;
+  font: 14px/20px system-ui, 'Malgun Gothic', sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#rc-suggest[hidden] {
+  display: none;
+}
+
+.rc-suggest-text {
+  color: #374151;
+}
+
+.rc-suggest-hint {
+  margin-left: 10px;
+  color: #9ca3af;
+  font-size: 11px;
+}

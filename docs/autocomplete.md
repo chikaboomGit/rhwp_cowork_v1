@@ -1,0 +1,160 @@
+# 인라인 자동완성 (vLLM Gemma, 중계 서버 경유)
+
+상태: 구현 끝, 사내 vLLM 실기 확인 대기 (2026-12-15)
+
+## 1. 목표와 사용자 결정 (2026-12-15)
+
+- 커서 앞(prefix)·뒤(suffix) 글을 읽어 Gemma(`/v1/chat/completions`, 스트리밍)가 한국어 보고서 문체로 이어쓰기와 중간 채우기를 추천한다. **Tab은 넣기, Esc는 닫기**다.
+- 모델 서버 주소와 키는 **중계 서버 exe(`--relay`)가 인자로 받는다**(`--vllm-url`, `--vllm-key` 또는 환경 변수 `RHWP_VLLM_KEY`, `--vllm-model`). 호스트 exe에는 따로 설정하지 않는다.
+- 추천은 **모든 참여자**(브라우저, 전용 프로그램)가 받는다.
+- 표시는 고스트 텍스트가 아니라 **커서 기준 떠 있는 상자**다.
+- 필수 조건:
+  - 모델 호출, 스트리밍, 취소(AbortController)는 Electron main(중계 서버 프로세스)에서 한다.
+  - 한글 조합 중(compositionstart~end)에는 요청도 표시도 하지 않는다.
+  - 400ms 디바운스를 두고, 새 키를 누르면 진행 중 요청을 즉시 취소한다.
+  - 문서 구조, 서식, 표 셀, 되돌리기를 깨지 않는 경로로 넣는다.
+  - 모델이 앞뒤 문맥을 되풀이하면 겹친 부분을 잘라 낸다.
+  - 중계 서버 모드에는 로그 파일과 로그 수준 옵션을 둔다.
+
+## 2. 경로
+
+```
+편집기(호스트 창·참여자)  ─ 기존 암호 WebSocket ─▶  호스트 hub(Electron main)
+   { t:'complete', id, prefix, suffix }                   │ 참여자당 요청 1개, 새 요청·취소·나감이면 abort
+                                                          ▼
+                                   호스트 RelayLink ─ /tunnel TUN_LLM_REQ/CANCEL ─▶ 중계 서버(Electron main)
+                                                                                    │ 프롬프트를 스스로 만든다
+                                                                                    ▼
+                                                     net.fetch POST /v1/chat/completions (stream, AbortSignal)
+```
+
+- 편집기에서 호스트까지는 IPC가 아니라 기존 암호 WebSocket 하나로 간다. 브라우저 참여자는 IPC를 쓸 수 없고, 호스트 창의 WebSocket도 같은 main 프로세스로 들어가기 때문이다.
+- 호스트가 모델이 있는 중계 서버에 연결된 동안만 쓸 수 있다(`assigned.llm`). hub는 바뀔 때마다 `{t:'llm', available}`를 모두에게 알린다. 직접 링크로 들어온 참여자도 쓸 수 있다(중계 서버는 호스트가 모델에 닿는 길일 뿐이다).
+- 중계 서버의 허용 목록(`relayRoute`)은 바뀌지 않았다. 새 HTTP 경로가 없고, 터널에 프레임 4종이 늘었다.
+  - `TUN_LLM_REQ{prefix,suffix}`, `TUN_LLM_CHUNK`(UTF-8 글), `TUN_LLM_END{ok,reason?}`, `TUN_LLM_CANCEL`
+  - 중계 서버는 자유 형식 프롬프트를 받지 않는다. 글자 수를 확인하고(`checkCompletionContext`: 앞 2000자, 뒤 600자) 프롬프트를 스스로 만든다(`buildCompletionMessages`).
+- 취소는 끝까지 전파된다. 새 키 → `completeCancel` → hub가 upstream 취소 → `TUN_LLM_CANCEL` → `AbortController.abort()` → 모델 서버 연결이 끊긴다(시험이 모델 서버 쪽 소켓 닫힘까지 확인).
+- 제한:
+  - 편집기는 디바운스 400ms를 둔다.
+  - hub는 참여자당 1개, 150ms보다 빠른 연속 요청은 `busy`로 돌려보낸다.
+  - 중계 서버는 전체 8개(`--vllm-max-concurrency`), 호스트당 4개, 요청당 8초(`--vllm-timeout`), 응답 256KB까지다.
+
+## 3. 편집기 쪽 (`packages/client/src/autocomplete.ts`, `rhwp-adapter.ts`)
+
+### 3.1 화면 구조와 표시 방식
+
+- rhwp 본문은 canvas에 그려지고, 캐럿만 DOM `div.caret`이다(`engine/caret-renderer.ts`). 그래서 글자 사이에 고스트 글자를 끼워 뒤 글자를 밀어낼 수 없다. 문단 중간이나 셀 안에서는 겹치고, 줄바꿈, 양쪽 정렬, 원격 편집도 반영하지 못한다.
+- 그래서 캐럿 줄 바로 아래에 상자(`#rc-suggest`, z 40, `pointer-events:none`)를 띄운다.
+  - 위치는 `ih.cursor.getRect()` → `pageRectToScreen`이다(캐럿과 같은 좌표계라 스크롤과 배율을 따라간다).
+  - 보이는 영역 아래로 넘치면 캐럿 위에 띄운다.
+  - `onRelayout`과 `onCaretMove` 때마다 다시 확인한다.
+
+### 3.2 넣는 경로 (문서 구조·서식·되돌리기)
+
+`insertAtCaret`은 `typeSpecialSpace`와 같은 방법으로 넣는다. textarea에 글을 넣고 `InputEvent('input', {inputType:'insertText'})`를 보낸다. 그러면 rhwp의 조합이 아닌 `onInput` 경로를 그대로 탄다.
+
+- `executeOperation({kind:'command', InsertTextCommand})` 하나가 된다.
+  - 문단 잠금 게이트를 지나고, 캡처(A 연산)로 모두에게 전파된다.
+  - 커서 위치의 글자 모양(대기 중인 서식 포함)을 따른다.
+  - **되돌리기 한 단계**다. `InsertTextCommand.mergeWith`의 300ms 창보다 디바운스가 길어 앞 입력과 합쳐지지 않는다.
+- 본문은 `replaceBodyTextLocal` 또는 `insertText`, 셀은 `insertTextInCellByPath` 계열을 쓴다. 표 셀 안에서도 같은 셀 문단에 들어간다(e2e 확인).
+- rhwp는 조합 직후 같은 글의 `input`을 유령 이벤트로 버린다(`_lastComposedText`). 그래서 넣기 전에 이 값을 비운다.
+- 넣는 글은 한 줄로 정리한다: `\n`·`\t`·제어문자 제거, NFC, 최대 80자.
+- 추천을 쓰지 않는 곳:
+  - 머리말, 꼬리말, 각주
+  - 양식 모드, 수정(덮어쓰기) 모드
+  - 선택 영역이 있을 때, 표·그림 개체를 선택했을 때
+  - 남의 잠금(`gates.blockReason()`), textarea `readOnly`
+  - 단어 한가운데(`보|고서`)
+  - 문단 앞부분이 공백을 빼고 2자보다 짧을 때
+
+### 3.3 상태와 키
+
+- 요청은 조합이 아닌 `input`과 `compositionend` 뒤 400ms가 지나면 나간다. Backspace, 방향키, 클릭만으로는 요청하지 않는다.
+- 취소되는 경우:
+  - `compositionstart`와 keyCode 229
+  - 수정키가 아닌 모든 키(`hwp-keymap.ts`의 window capture 단계)
+  - mousedown, blur
+  - 원격 편집으로 캐럿 문단의 글이 바뀔 때
+- **한글 조합 제약의 결과**: 한글은 마지막 음절이 조합 중으로 남는다. 그래서 띄어쓰기, 문장부호, 방향키 등으로 조합이 확정된 뒤에만 추천이 뜬다.
+- Tab과 Esc는 상자가 보이고, 조합 중이 아니고, 수정키가 없을 때만 가로챈다(`preventDefault` + `stopImmediatePropagation`). 상자가 없으면 rhwp 기본 동작(탭 문자, 다음 셀, 마지막 셀에서 줄 추가, Esc의 개체 선택)이 그대로다.
+- Tab은 **보이는 글**을 넣는다(스트리밍 중이면 그때까지의 글). 상자가 뜬 뒤에도 조각이 올 때마다, 그리고 넣기 직전에, 캐럿 주소·오프셋·문단 글이 요청 때와 같은지 다시 확인한다.
+- 이 PC에서 켜고 끄기는 공유 패널의 "자동완성 추천 보기"다(`localStorage rc_autocomplete_off`). 시험용으로 `rc_autocomplete=dummy`이면 모델 대신 가짜 제공자를 쓴다.
+
+## 4. 후처리 (`packages/protocol/src/complete.ts` `cleanCompletion`)
+
+1. NFC로 맞추고, 모델 토큰(`<start_of_turn>model`, `<end_of_turn>`, `<|…|>`), 코드 펜스, 머리말("답:", "출력:" 등), 전체를 감싼 따옴표, 커서 표시(`⟨커서⟩`, 앞쪽 되풀이 포함)를 지운다. 첫 줄만 남긴다.
+2. **앞 문맥 되풀이**: 출력 앞부분과 prefix 끝이 겹치는 가장 긴 부분을 공백을 무시하고 비교해 지운다. 3자 이상 겹치면 지우고, 2자는 prefix의 온전한 단어일 때만 지운다("검토 결과" + "결과에 따라" → "에 따라"). 1자는 지우지 않는다(같은 음절로 시작하는 정상 출력이 많음). 겹친 단어 뒤의 공백은 새 글에 남긴다.
+3. **뒤 문맥 되풀이**: 출력 끝과 suffix 앞부분이 겹치는 부분을 같은 규칙으로 지운다. suffix 앞 4자 이상이 출력 안에 나오면 그 앞에서 자른다.
+4. 공백: 두 칸 이상은 한 칸으로 줄인다. prefix가 공백으로 끝나면 앞 공백을, suffix가 없거나 공백으로 시작하면 끝 공백을 지운다.
+5. 길이: 80자를 넘으면 뒤쪽 절반에서 문장 끝이나 공백을 찾아 자른다. 글자·숫자가 없으면 버린다.
+6. 스트리밍 중(`partial`)에는 지금까지의 출력이 prefix 안에 들어 있으면(되풀이가 진행 중일 수 있음) 아직 보여 주지 않는다.
+
+프롬프트(`buildCompletionMessages`): Gemma 채팅 템플릿에는 system 역할이 없으므로 규칙을 user 턴에 넣는다. 매개변수는 `temperature 0.2`, `top_p 0.9`, `max_tokens 64`, `stop ["\n"]`, `stream true`다.
+
+## 5. 중계 서버 설정과 로그
+
+```
+rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
+    --vllm-url http://<모델 서버>:8000   (/v1은 붙여도 되고 안 붙여도 됨)
+    [--vllm-key <키> | 환경 변수 RHWP_VLLM_KEY] [--vllm-model <이름>]  (없으면 /v1/models의 첫 모델)
+    [--vllm-timeout 8] [--vllm-max-concurrency 8]
+    [--log-file <경로>] [--log-level error|info|debug]
+```
+
+- `rhwp-cowork.json`의 `relayServer`에도 `vllmUrl`, `vllmModel`, `vllmTimeout`, `vllmMaxConcurrency`, `logFile`, `logLevel`을 둘 수 있다. **키는 설정 파일에서 읽지 않는다.**
+- 명령줄 인자는 같은 PC의 다른 프로세스가 볼 수 있다. 그래서 bat은 `set RHWP_VLLM_KEY=` 줄로 키를 넘기게 해 두었다(bat 파일 자체는 평문이다).
+- 로그 파일은 기본이 `userData/relay.log`다. `--log-file`이 상대 경로면 exe 폴더 기준이다. 5MB마다 `.1`~`.3`으로 돌린다. 줄 형식은 `[ISO 시각] LEVEL 내용`이다.
+  - `error`: 모델 서버 확인 실패, 요청의 HTTP 오류, 시간 초과, 실패
+  - `info`(기본): 위에 더해 기존 중계 기록(등록, 거절, 차단, 포트 반납), 시작 설정(주소, 모델, `key set (N chars)`), 모델 확인 결과, `busy` 거절, 1분 요약(요청 수, ok·취소·시간 초과·오류, 평균 첫 토큰 시간)
+  - `debug`: 위에 더해 요청마다 한 줄(id, 호스트 포트, 앞뒤 글자 수, 첫 토큰 시간, 전체 시간, 출력 글자 수, finish)
+  - **문서 글, 추천 글, 키 값은 어느 수준에서도 남기지 않는다**(시험이 확인).
+- 트레이에 "자동완성(모델 서버): 켜짐(모델) / 모델 서버 확인 실패 / 꺼짐"이 보인다. 확인에 실패하면 5분마다 다시 확인한다. [로그 폴더 열기]는 로그 파일이 있는 폴더를 연다.
+- 모델 서버 연결은 Electron `net.fetch`를 쓴다. Windows 인증서 저장소와 시스템 프록시를 따르므로, 사내 프록시가 모델 서버 주소를 예외로 두는지 확인해야 한다.
+
+## 6. 보안
+
+- **결정 필요(남은 일)**: `/tunnel`은 평문 `ws://`다. 그래서 호스트와 중계 서버 사이에서 커서 주변 글(앞 2000자, 뒤 600자)과 추천 글이 평문으로 지난다. 모델 서버 연결(보통 `http://`)도 마찬가지다. 편집 내용은 여전히 종단 간 암호다. 사내망에서만 쓰고 `--allow-hosts`로 호스트 대역을 좁히는 것을 권한다. 터널의 LLM 프레임 암호화는 별도로 검토한다.
+- 중계 서버와 모델 서버는 그 글을 본다. 보안(DRM) 문서를 편집할 때는 공유 패널에서 자동완성을 끄도록 안내한다.
+- 호스트는 프롬프트를 고를 수 없다. 글자 수 제한, 동시 요청 수, 시간 제한은 중계 서버가 정한다.
+
+## 7. 바꾼 파일
+
+| 파일 | 내용 |
+|---|---|
+| `packages/protocol/src/complete.ts` (새) | 문맥 한도, 프롬프트, 요청 본문, SSE 읽기, `cleanCompletion` |
+| `packages/protocol/src/messages.ts`, `relay.ts` | `complete`/`completeCancel`/`completeChunk`/`completeEnd`/`llm`, `TUN_LLM_*`, `assigned.llm` |
+| `packages/server/src/llm-gateway.ts` (새) | 모델 서버 확인, 스트리밍, 취소, 시간 초과, 동시 요청 제한, 수준별 로그, 1분 요약 |
+| `packages/server/src/log-file.ts` (새) | 수준별 로그 파일과 크기별 교체 |
+| `packages/server/src/relay-server.ts`, `relay-client.ts`, `hub.ts`, `index.ts` | 터널 LLM 프레임, `LlmUpstream`(`RelayLink`), hub의 참여자당 요청과 가용성 알림 |
+| `packages/server/src/relay-config.ts`, `relay-cli.ts` | `--vllm-*`, `--log-file`, `--log-level`, `RHWP_VLLM_KEY` |
+| `packages/desktop/src/main.ts`, `relay/rhwp-cowork-relay.bat` | 중계 모드의 게이트웨이(`net.fetch`), 로그 파일, 트레이 표시, bat 안내 |
+| `packages/client/src/autocomplete.ts` (새), `rhwp-adapter.ts`, `hwp-keymap.ts`, `session.ts`, `share-panel.ts`, `main.ts`, `cowork.css` | 상태 기계, 상자, 키, 캐럿 문맥, 넣기, WebSocket 제공자, 켜고 끄기 |
+| `scripts/electron-crypto-check.ts` | 패키징된 Electron의 Node에서 게이트웨이 스트리밍과 취소 확인 |
+| `tests/unit/complete.test.ts`, `autocomplete.test.ts` (새), `tests/e2e/coedit.e2e.ts` | 아래 검증 |
+
+## 8. 검증 (2026-12-15, Linux 개발 PC, Node 24.24)
+
+- `npm test` 110건 통과. 루트, desktop, client typecheck 오류 없음.
+  - `complete.test.ts`: 앞 되풀이(문장 전체, 단어, 공백 차이, 1자 비삭제, 공백 보존), 뒤 되풀이(넘쳐 씀 포함), 토큰·머리말·따옴표·펜스·여러 줄, 공백·길이, 스트리밍 중 보류, 문맥 검사, 프롬프트, SSE(조각난 줄, CRLF, `[DONE]`, finish)
+  - `autocomplete.test.ts`
+    - 설정: URL 정규화, 키는 인자·환경 변수에서만, 잘못된 값 거절, bat
+    - 로그 파일: 수준, 교체
+    - 가짜 vLLM과 게이트웨이: 스트림, Bearer 키, 취소하면 모델 서버 소켓이 닫힘, 호스트당 `busy`, 시간 초과, 너무 긴 문맥, HTTP 500, 요약, 로그에 키와 글 없음
+    - 끝에서 끝: 직접 링크 참여자 → 호스트 → 중계 터널 → 가짜 vLLM. 중계 서버 전에는 `unavailable`, 연결하면 `llm` 알림, 스트림, 편집기의 취소·대체 요청·나가기가 모두 모델 서버 연결을 끊음, 중계 서버를 끊으면 `llm false`
+- e2e(실제 Chrome, 직접 연결과 `--relay` 각 1회 전 단계 통과). 1단계는 가짜 제공자, 2단계는 중계 서버의 가짜 모델로 확인했다.
+  - 본문: 상자가 캐럿 아래에 뜸, 앞 단어 되풀이 제거, Tab으로 넣으면 모든 참여자에게 같게 반영되고 탭 문자는 들어가지 않음
+  - Ctrl+Z 한 번에 추천 글 전체가 사라지고 Ctrl+Y로 돌아옴
+  - Esc는 문서를 바꾸지 않음. 상자가 없을 때 Tab은 탭 문자
+  - 연속 입력에는 요청 1번. 요청 중 새 키는 취소
+  - CDP `imeSetComposition`으로 조합을 900ms 유지하는 동안 요청 0번·표시 없음. 확정 뒤에만 추천
+  - 굵게 쓰던 곳에 넣은 글도 굵게
+  - 표 셀: Tab이 다음 칸으로 가지 않고 같은 셀에 넣음, 되돌리기 한 단계, 상자가 없으면 Tab은 다음 칸
+  - 그 뒤 저장한 HWPX를 다시 열어도 내용이 같음
+  - `--relay`: 호스트 편집기 → hub → 중계 서버 → 가짜 모델(키 헤더 확인) → 추천 → Tab → 모두에게 반영
+- `scripts/electron-crypto-check.sh`(패키징된 Electron 45, BoringSSL, Node 24.23): "OK … autocomplete stream and cancel work"
+- 미확인
+  - 사내 vLLM(Gemma) 실기: 첫 토큰 지연, 추천 품질(표본 20건), 되풀이 제거 실패율, 모델 서버가 멈췄을 때 편집기가 조용히 꺼지는지
+  - Windows의 `net.fetch` 경로(프록시, 인증서)와 트레이 표시
+  - 실제 Windows IME(MS 한글 입력기)에서의 조합 이벤트 순서
+  - 중첩 셀, 글상자, 배율·스크롤 중 상자 위치(코드로는 처리했고 시험은 없음)

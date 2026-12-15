@@ -15,6 +15,7 @@ import {
   parseApiRequest,
   parseAssigned,
   parseJsonObject,
+  parseLlmEnd,
   parsePort,
   parseRefused,
   RELAY_MAX_TUNNEL_FRAME,
@@ -22,6 +23,10 @@ import {
   TUN_API,
   TUN_API_RESULT,
   TUN_ASSIGNED,
+  TUN_LLM_CANCEL,
+  TUN_LLM_CHUNK,
+  TUN_LLM_END,
+  TUN_LLM_REQ,
   TUN_REFUSED,
   TUN_REGISTER,
   TUN_WS_ACCEPT,
@@ -30,6 +35,7 @@ import {
   TUN_WS_OPEN,
   TUN_WS_REFUSE,
   TUNNEL_VERSION,
+  type CompletionContext,
   type RefusedReason,
   type VersionPolicy,
 } from '../../protocol/src/index.ts';
@@ -51,6 +57,15 @@ export function parseRelayAddress(s: string): { host: string; port: number } | n
   return { host: t, port };
 }
 
+/**
+ * Where the hub sends autocomplete requests (docs/autocomplete.md): the relay, when it has a model.
+ * `onDelta` gets each new piece of text, `onEnd` comes once unless cancelled.
+ */
+export interface LlmUpstream {
+  available(): boolean;
+  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string) => void): () => void;
+}
+
 export type RelayStatus = 'connecting' | 'connected' | 'retrying' | 'refused' | 'stopped';
 
 export interface RelayState {
@@ -67,6 +82,8 @@ export interface RelayState {
   reason?: RefusedReason;
   /** Last connection problem, for the share panel. */
   error?: string;
+  /** The relay offers autocomplete. */
+  llm?: boolean;
 }
 
 export interface RelayClientOptions {
@@ -132,6 +149,8 @@ export class RelayClient {
   private delay: number;
   private stopped = false;
   private sockets = new Map<number, RelayedSocket>();
+  private llmReqs = new Map<number, { onDelta: (text: string) => void; onEnd: (ok: boolean, reason?: string) => void }>();
+  private nextLlm = 1;
 
   constructor(opts: RelayClientOptions) {
     this.opts = opts;
@@ -185,6 +204,29 @@ export class RelayClient {
   private dropSockets(): void {
     for (const s of [...this.sockets.values()]) s.closed();
     this.sockets.clear();
+    const reqs = [...this.llmReqs.values()];
+    this.llmReqs.clear();
+    for (const r of reqs) r.onEnd(false, 'unavailable');
+  }
+
+  /** The relay is connected and answers autocomplete requests. */
+  llmAvailable(): boolean {
+    return this.st.status === 'connected' && this.st.llm === true && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /** Ask the relay for a completion (LlmUpstream.complete). */
+  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string) => void): () => void {
+    if (!this.llmAvailable()) {
+      queueMicrotask(() => onEnd(false, 'unavailable'));
+      return () => {};
+    }
+    const id = this.nextLlm++;
+    if (this.nextLlm > 0x7fffffff) this.nextLlm = 1;
+    this.llmReqs.set(id, { onDelta, onEnd });
+    this.sendFrame(TUN_LLM_REQ, id, jsonBytes({ prefix: ctx.prefix, suffix: ctx.suffix }));
+    return () => {
+      if (this.llmReqs.delete(id)) this.sendFrame(TUN_LLM_CANCEL, id, new Uint8Array(0));
+    };
   }
 
   private connect(): void {
@@ -223,7 +265,7 @@ export class RelayClient {
         if (!a) return;
         this.resume = a.resume;
         this.delay = this.opts.retryMs?.[0] ?? 1000;
-        this.set({ status: 'connected', port: a.port, relay: a.relay, policy: a.policy }, ['error', 'reason']);
+        this.set({ status: 'connected', port: a.port, relay: a.relay, policy: a.policy, llm: a.llm === true }, ['error', 'reason']);
         this.opts.log?.(`relay ${this.opts.address}: session port ${a.port}`);
         return;
       }
@@ -268,6 +310,19 @@ export class RelayClient {
       case TUN_WS_CLOSE:
         this.sockets.get(id)?.closed();
         return;
+      case TUN_LLM_CHUNK: {
+        const r = this.llmReqs.get(id);
+        if (r && payload.length) r.onDelta(new TextDecoder().decode(payload));
+        return;
+      }
+      case TUN_LLM_END: {
+        const r = this.llmReqs.get(id);
+        if (!r) return;
+        this.llmReqs.delete(id);
+        const e = parseLlmEnd(parseJsonObject(payload));
+        r.onEnd(e?.ok ?? false, e?.reason ?? (e ? undefined : 'error'));
+        return;
+      }
       default:
         return;
     }
@@ -275,7 +330,7 @@ export class RelayClient {
 }
 
 /** Relay connection of a host session, switchable from the share panel (RelayControl). */
-export class RelayLink implements RelayControl {
+export class RelayLink implements RelayControl, LlmUpstream {
   private client: RelayClient | null = null;
   private opts: Omit<RelayClientOptions, 'address'> & { onAddress?: (address: string | null) => void; suggest?: string };
 
@@ -306,5 +361,17 @@ export class RelayLink implements RelayControl {
   close(): void {
     this.client?.stop();
     this.client = null;
+  }
+
+  available(): boolean {
+    return this.client?.llmAvailable() ?? false;
+  }
+
+  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string) => void): () => void {
+    if (!this.client) {
+      queueMicrotask(() => onEnd(false, 'unavailable'));
+      return () => {};
+    }
+    return this.client.complete(ctx, onDelta, onEnd);
   }
 }

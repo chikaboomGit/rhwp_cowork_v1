@@ -58,6 +58,7 @@
   - 등록: `register{v, app, cookie, resume?}`, `assigned{port, resume, relay, policy}`, `refused{reason, relay?}`
   - API: `api{method, path, cookie?, ip, body?}`, `apiResult{status, body, setCookie?}`
   - WebSocket: `wsOpen{cookie, ip}`, `wsAccept`, `wsRefuse`, `wsMsg(종류 1B ‖ 데이터)`, `wsClose{code}`
+  - 자동완성(중계 서버에 모델 서버가 있을 때, `docs/autocomplete.md`): `llmReq{prefix, suffix}`, `llmChunk`(UTF-8 글), `llmEnd{ok, reason?}`, `llmCancel`. `assigned.llm`으로 제공 여부를 알린다.
 - 호스트 쪽은 받은 요청을 `CoworkHttp.relayApi()`와 `attachRelayed()`에 직접 넘긴다. 가짜 소켓이나 127.0.0.1 재접속이 없으므로 `/host`와 관리 API에 닿을 길이 없다.
 - 끊기면 1초에서 30초까지 늘려 가며 다시 연결한다. 등록 때 받은 128비트 재연결 토큰으로 2분 안에는 같은 포트를 다시 받는다. 그동안 참여자 요청에는 503, WebSocket에는 1013을 준다.
 - 흐름별 크레딧은 두지 않았다(계획과 다름). `same` 정책에서는 파일이 터널을 지나지 않고, WebSocket 메시지 크기는 256MB(호스트와 같음)로 막혀 있다. 대신 참여자 쪽 송신 버퍼가 128MB를 넘으면 그 연결을 닫고, 터널 버퍼가 256MB를 넘으면 그때 메시지를 보낸 참여자 연결을 1013으로 닫는다(편집기가 다시 연결함).
@@ -72,7 +73,7 @@
 - **명령줄**: `--relay [--port 7800] [--ports 7801-7899] [--bind] [--max-sessions-per-host 3] [--allow-hosts CIDR,…] [--allow-clients CIDR,…] [--manifest-url]`. `rhwp-cowork.json`의 `relayServer`에도 같은 항목을 둘 수 있고, 명령줄이 우선한다.
 - **등록 포트**: `/tunnel` WebSocket만 받는다. 등록은 10초 안에 해야 하고, IP별 분당 5회, IP별 세션 3개, 전체는 범위 크기까지다. 터널 메시지는 256MB가 상한이고, 20초 ping으로 끊긴 터널을 정리한다.
 - **세션 포트**: 헤더 8KB(넘으면 431), 헤더 시간 10초, 요청 30초, keep-alive 5초, GET·POST만 받는다. IP별 동시 연결 20개, 포트별 200개, API는 IP별 분당 120회이고, 30초 ping으로 끊긴 연결을 정리한다.
-- **로그**: `userData/relay.log`에 등록, 거절, 차단, 포트 반납만 남긴다. 내용·쿠키·키는 남기지 않는다.
+- **로그**: 기본 `userData/relay.log`(`--log-file`로 바꿈, 5MB마다 3개까지 교체, `--log-level error|info|debug`)에 등록, 거절, 차단, 포트 반납과 자동완성 요청 기록(크기·시간·결과)만 남긴다. 내용·쿠키·키·문서 글·추천 글은 남기지 않는다.
 
 ### 3.6 해시 목록과 신뢰 서버 (`asset-manifest.ts`, `manifest-source.ts`)
 
@@ -104,6 +105,8 @@
 - **진단**: `rhwp-cowork.exe --check-trust`는 지금 버전의 manifest를 신뢰 서버에서 받아 자기 exe 해시와 맞춰 보고, 결과를 창으로 보인다.
 
 ### 3.8 남는 위험
+
+- 자동완성을 켜면(`--vllm-url`) 커서 주변 글과 추천 글이 평문 터널(`ws://`)과 모델 서버 연결로 지나간다. 편집 내용과 달리 종단 간 암호가 아니다(`docs/autocomplete.md` 6절).
 
 - WebSocket 안의 내용(문서, 편집)은 종단 간 암호라서 중계 서버가 검사할 수 없다. 악의적인 호스트는 자기 세션 참여자에게 이상한 문서를 보낼 수 있다. 다만 그 문서를 여는 편집기는 중계 서버의 확인된 코드다. 메일로 받은 HWP와 같은 수준의 위험이다.
 - 중계 서버는 문서 이름, 참여자 이름·색, 참여자 IP, 초대 토큰·쿠키를 본다(랜 평문과 같은 수준, 사용자 결정).

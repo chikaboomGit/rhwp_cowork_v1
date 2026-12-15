@@ -2,15 +2,19 @@
 // starts a real host and joins it over the encrypted WebSocket, directly and through a relay server
 // (docs/relay-server.md, its tunnel and hash checks). Unit tests use plain Node (OpenSSL); Electron's
 // Node uses BoringSSL, which lacks some ciphers (0.7.0: 'chacha20-poly1305').
+// Also streams an autocomplete answer from a stand-in model server through the relay's gateway
+// (docs/autocomplete.md: SSE reading, AbortSignal.any / timeout, cancel) in Electron's Node.
 // Writes "OK ..." or "FAIL ..." to the file given as the first argument.
 
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { ClientChannel } from '../packages/client/src/secure-channel.ts';
 import { AUTH_TEXT, decodeFrame, fromBase64Url, helloText, KIND_BINARY, KIND_TEXT, parseHello } from '../packages/protocol/src/index.ts';
-import { buildManifest, RelayServer, startHost, type HostSession } from '../packages/server/src/index.ts';
+import { buildManifest, LlmGateway, RelayServer, startHost, type HostSession, type LlmFetch } from '../packages/server/src/index.ts';
 
 const out = process.argv[2]!;
 const HWP = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 7, 7, 7]);
@@ -48,7 +52,53 @@ async function joinAndReceive(host: HostSession, base: string): Promise<Uint8Arr
   });
 }
 
+/** The relay's model gateway against a local stand-in: a streamed answer, then a cancelled one. */
+async function checkLlm(): Promise<string | null> {
+  let closedEarly = 0;
+  const server = createServer((req, res) => {
+    if (req.url === '/v1/models') return void res.end(JSON.stringify({ data: [{ id: 'm' }] }));
+    req.resume();
+    req.on('end', () => {
+      res.on('close', () => {
+        if (!res.writableFinished) closedEarly++;
+      });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '결과를' } }] })}\n\n`);
+      if (!String(req.headers.authorization).endsWith('hang')) {
+        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: ' 보고함' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const nodeFetch: LlmFetch = (u, init) => fetch(u, init);
+  try {
+    const g = new LlmGateway({ url, key: 'k' }, nodeFetch);
+    if (!(await g.check()).ok) return 'FAIL model list';
+    const text = await new Promise<string>((done, fail) => {
+      let t = '';
+      g.complete('check', { prefix: '회의', suffix: '' }, (d) => (t += d), (ok, reason) => (ok ? done(t) : fail(new Error(`llm ${reason}`))));
+    });
+    if (text !== '결과를 보고함') return `FAIL llm text ${JSON.stringify(text)}`;
+    const hanging = new LlmGateway({ url, key: 'hang' }, nodeFetch);
+    await hanging.check();
+    await new Promise<void>((done) => {
+      const cancel = hanging.complete('check', { prefix: '회의', suffix: '' }, () => {
+        cancel();
+        done();
+      }, () => done());
+    });
+    const end = Date.now() + 5000;
+    while (!closedEarly && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    return closedEarly ? null : 'FAIL llm cancel did not close the model stream';
+  } finally {
+    server.close();
+  }
+}
+
 async function main(): Promise<string> {
+  const llm = await checkLlm();
+  if (llm) return llm;
   const root = mkdtempSync(join(tmpdir(), 'cowork-echeck-'));
   mkdirSync(join(root, 'editor'));
   writeFileSync(join(root, 'editor', 'index.html'), 'x');
@@ -69,7 +119,7 @@ async function main(): Promise<string> {
     if (!port) return 'FAIL the host did not register on the relay';
     const relayed = await joinAndReceive(host, `http://127.0.0.1:${port}`);
     if (Buffer.compare(Buffer.from(relayed), Buffer.from(HWP)) !== 0) return 'FAIL document differs through the relay';
-    return `OK encrypted join works, directly and through the relay (node ${process.versions.node}, openssl ${process.versions.openssl})`;
+    return `OK encrypted join works, directly and through the relay; autocomplete stream and cancel work (node ${process.versions.node}, openssl ${process.versions.openssl})`;
   } finally {
     await host.close();
     await relay.close();

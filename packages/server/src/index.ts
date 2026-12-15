@@ -17,7 +17,9 @@ export { CoworkHttp } from './http.ts';
 export { CoworkHub } from './hub.ts';
 export { DocStore } from './store.ts';
 export { listLanAddresses, primaryLanAddress } from './lan.ts';
-export { RelayClient, RelayLink, parseRelayAddress, type RelayState } from './relay-client.ts';
+export { RelayClient, RelayLink, parseRelayAddress, type LlmUpstream, type RelayState } from './relay-client.ts';
+export { LlmGateway, llmBaseUrl, maskKey, type LevelLog, type LlmConfig, type LlmFetch, type LogLevel } from './llm-gateway.ts';
+export { createLogFile } from './log-file.ts';
 export { RelayServer } from './relay-server.ts';
 export { relayConfig, type RelayConfig } from './relay-config.ts';
 export { ManifestSource, makeFetchText, manifestUrlOf, type TrustConfig } from './manifest-source.ts';
@@ -196,11 +198,15 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
     app: opts.appVersion ?? '0.0.0-dev',
     http,
     log: opts.log,
-    onChange: (state) => opts.onRelay?.(state),
+    onChange: (state) => {
+      hub.llmChanged();
+      opts.onRelay?.(state);
+    },
     onAddress: (address) => opts.onRelayAddress?.(address),
     suggest: opts.relaySuggest,
   });
   http.setRelay(relay);
+  hub.setLlm(relay); // autocomplete goes through the relay when it has a model (docs/autocomplete.md)
   if (opts.relay) relay.connect(opts.relay);
   return {
     hub,

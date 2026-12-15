@@ -10,6 +10,11 @@
 // validated fields and serves the editor and join page from its own, hash-checked files. WebSocket
 // contents stay end-to-end encrypted between editor and host (secure.ts); the relay only checks
 // their shape: a hello text first, then sealed binary frames.
+//
+// Autocomplete (docs/autocomplete.md): when the relay was started with a model server (--vllm-url),
+// a host may ask it for completions (TUN_LLM_*). The host sends only the text around a caret; the
+// relay builds the prompt itself and streams the model's text back. This text crosses the tunnel
+// unencrypted (the tunnel is plain ws://, like the model server's own connection).
 
 import { parseHello, TAG_BYTES } from './secure.ts';
 
@@ -26,6 +31,10 @@ export const TUN_WS_ACCEPT = 21; // host -> relay {}
 export const TUN_WS_REFUSE = 22; // host -> relay {status}
 export const TUN_WS_MSG = 23; // both            kind byte || data
 export const TUN_WS_CLOSE = 24; // both          {code}
+export const TUN_LLM_REQ = 30; // host -> relay  CompletionContext     (id = request)
+export const TUN_LLM_CHUNK = 31; // relay -> host UTF-8 text (new model output)
+export const TUN_LLM_END = 32; // relay -> host  LlmEndMsg
+export const TUN_LLM_CANCEL = 33; // host -> relay {}
 
 /** Largest WebSocket message the relay passes on (either direction). */
 export const RELAY_MAX_WS_MESSAGE = 256 * 1024 * 1024; // same as the host (http.ts maxPayloadBytes)
@@ -154,6 +163,8 @@ export interface AssignedMsg {
   /** The relay's own app version (the update check compares against it). */
   relay: string;
   policy: VersionPolicy;
+  /** The relay answers autocomplete requests (TUN_LLM_REQ). */
+  llm?: boolean;
 }
 
 export type RefusedReason = 'version' | 'unknown-version' | 'full' | 'busy' | 'blocked' | 'bad-request';
@@ -175,7 +186,22 @@ export function parseRegister(o: Record<string, unknown> | null): RegisterMsg | 
 export function parseAssigned(o: Record<string, unknown> | null): AssignedMsg | null {
   if (!o || !isPort(o.port) || typeof o.resume !== 'string' || typeof o.relay !== 'string' || !APP_VERSION_RE.test(o.relay)) return null;
   if (o.policy !== 'same' && o.policy !== 'verified') return null;
-  return { port: o.port, resume: o.resume, relay: o.relay, policy: o.policy };
+  return { port: o.port, resume: o.resume, relay: o.relay, policy: o.policy, ...(o.llm === true ? { llm: true } : {}) };
+}
+
+/** Why a completion ended without text. */
+export type LlmEndReason = 'unavailable' | 'busy' | 'timeout' | 'error' | 'bad-request';
+const LLM_END_REASONS: readonly string[] = ['unavailable', 'busy', 'timeout', 'error', 'bad-request'];
+
+export interface LlmEndMsg {
+  ok: boolean;
+  reason?: LlmEndReason;
+}
+
+export function parseLlmEnd(o: Record<string, unknown> | null): LlmEndMsg | null {
+  if (!o || typeof o.ok !== 'boolean') return null;
+  const reason = typeof o.reason === 'string' && LLM_END_REASONS.includes(o.reason) ? (o.reason as LlmEndReason) : undefined;
+  return { ok: o.ok, ...(reason ? { reason } : {}) };
 }
 
 const REFUSED: readonly string[] = ['version', 'unknown-version', 'full', 'busy', 'blocked', 'bad-request'];

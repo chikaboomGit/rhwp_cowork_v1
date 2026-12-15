@@ -52,6 +52,9 @@ export type ClientMsg =
   | { t: 'snapshotError'; reqId: string; error: string }
   /** Change my display name and / or author colour (#rrggbb: a palette colour or one mixed in the picker). */
   | { t: 'profile'; name?: string; color?: string }
+  /** Autocomplete at my caret (docs/autocomplete.md): one at a time, a new one replaces the last. */
+  | { t: 'complete'; id: string; prefix: string; suffix: string }
+  | { t: 'completeCancel'; id: string }
   | { t: 'ping' };
 
 export type ServerMsg =
@@ -89,6 +92,11 @@ export type ServerMsg =
   /** Your document digest differs from the reference: send {t:'resync'}. */
   | { t: 'desync'; seq: number }
   | { t: 'pong' }
+  /** Whether autocomplete can be asked for (the host reaches a relay with a model). */
+  | { t: 'llm'; available: boolean }
+  /** New model text for request `id` (append it). */
+  | { t: 'completeChunk'; id: string; text: string }
+  | { t: 'completeEnd'; id: string; ok: boolean; reason?: string }
   | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' };
 
 export interface FrameHeader {

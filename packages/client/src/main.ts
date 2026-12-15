@@ -6,10 +6,13 @@ import type { DocInfo, SequencedBatch, Step } from '../../protocol/src/index.ts'
 import { BusyDialog, installPasteProgress, showRemoteBusy } from './busy.ts';
 import { flush, installCapture, localBlob, setCaptureSuspended } from './capture.ts';
 import { Gates } from './gates.ts';
-import { installHwpKeymap } from './hwp-keymap.ts';
+import { Autocomplete, DummyProvider, type CompletionProvider } from './autocomplete.ts';
+import { installHwpKeymap, setSuggestionKeys } from './hwp-keymap.ts';
 import { HighlightOverlay, LockOverlay } from './overlays.ts';
 import { RemoteApplier } from './remote-apply.ts';
 import {
+  bodyCharProps,
+  caretContext,
   digestSource,
   dispatchCommand,
   exportDocumentBytes,
@@ -27,7 +30,7 @@ import {
 import { CoworkSession, type EditorPort } from './session.ts';
 import { takeSessionKey } from './secure-channel.ts';
 import { loadSavedProfile, saveProfile, type ShellProfile } from './profile-store.ts';
-import { SharePanel } from './share-panel.ts';
+import { autocompleteOn, SharePanel } from './share-panel.ts';
 
 declare global {
   interface Window {
@@ -76,10 +79,41 @@ const session = new CoworkSession(port, takeSessionKey());
 const applier = new RemoteApplier({ blob: (id) => session.blob(id), notice: toast });
 const gates = new Gates(session, applier);
 
+// Autocomplete (docs/autocomplete.md). localStorage rc_autocomplete: "off" turns it off on this PC,
+// "dummy" uses a local test provider instead of the host's model. The share panel has the user's
+// switch (autocompleteOn).
+const acMode = (() => {
+  try {
+    return localStorage.getItem('rc_autocomplete') ?? '';
+  } catch {
+    return '';
+  }
+})();
+let dummyProvider: DummyProvider | null = acMode === 'dummy' ? new DummyProvider() : null;
+const autocomplete = new Autocomplete({
+  provider: (): CompletionProvider | null => dummyProvider ?? session.completions,
+  blocked: () => (started ? gates.blockReason() : 'not started'),
+  enabled: () => started && acMode !== 'off' && autocompleteOn(),
+});
+
 // Read-only handle for diagnostics and end-to-end tests (tests/e2e).
 (window as unknown as { __rhwpCowork: unknown }).__rhwpCowork = {
   session,
   gates,
+  autocomplete,
+  /** Tests: use the local test provider from now on (false: back to the host's model). */
+  useDummyAutocomplete(on = true) {
+    dummyProvider = on ? (dummyProvider ?? new DummyProvider()) : null;
+    return dummyProvider;
+  },
+  get dummyProvider() {
+    return dummyProvider;
+  },
+  /** Caret paragraph and offset (and the body character format there), for tests. */
+  caret() {
+    const c = caretContext(0, 0);
+    return c ? { addr: c.addr, offset: c.offset, para: c.para, bold: bodyCharProps(c.addr, Math.max(0, c.offset - 1))?.bold ?? null } : null;
+  },
   get started() {
     return started;
   },
@@ -178,6 +212,9 @@ async function boot(): Promise<void> {
   await import('@/main'); // rhwp-studio boots here (unmodified)
   await studioReady;
 
+  autocomplete.install();
+  setSuggestionKeys((e) => autocomplete.handleKey(e));
+
   const locks = new LockOverlay(session);
   const highlights = new HighlightOverlay(session);
   const panel = new SharePanel(session, highlights);
@@ -262,6 +299,10 @@ async function boot(): Promise<void> {
         break;
       case 'notice':
         toast(e.text);
+        break;
+      case 'llm':
+        if (!e.available) autocomplete.reset();
+        panel.render();
         break;
       case 'remoteBusy':
         showRemoteBusy(busy, e.phase, session.userName(e.author), e.bytes);

@@ -24,7 +24,17 @@ import {
 import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { decodeRhwpPath, encodeRhwpPath, fromRhwpPath, toRhwpPath, type ContainerAddr, type ParaAddr } from '../../protocol/src/index.ts';
+import {
+  containerOf,
+  decodeRhwpPath,
+  encodeRhwpPath,
+  fromRhwpPath,
+  headChars,
+  tailChars,
+  toRhwpPath,
+  type ContainerAddr,
+  type ParaAddr,
+} from '../../protocol/src/index.ts';
 
 export type { OperationDescriptor, DocumentPosition, SelectionRect };
 export { HwpDocument };
@@ -522,6 +532,86 @@ export function isComposing(): boolean {
 
 export function textarea(): HTMLTextAreaElement | null {
   return (studio?.ih.textarea as HTMLTextAreaElement | undefined) ?? null;
+}
+
+/** Where the caret is and the text around it, for autocomplete. */
+export interface CaretContext {
+  addr: ParaAddr;
+  /** Caret offset in the paragraph (code points). */
+  offset: number;
+  /** The caret paragraph's text (to notice later changes). */
+  para: string;
+  /** Text before / after the caret, neighbouring paragraphs of the same container joined with "\n". */
+  prefix: string;
+  suffix: string;
+}
+
+/**
+ * The caret's context when plain text may be suggested there: the editor has focus, nothing is
+ * being composed or selected, insert (not overwrite) mode, a body / cell / text box paragraph.
+ * Null otherwise (headers, footers, footnotes, forms, selected objects).
+ */
+export function caretContext(maxBefore: number, maxAfter: number): CaretContext | null {
+  if (!studio) return null;
+  const ih = studio.ih;
+  const cur = ih.cursor as Any;
+  const ta = textarea();
+  if (!ta || document.activeElement !== ta || ta.readOnly) return null;
+  if (ih.isComposing || ih.insertMode === false || ih.isFormMode?.()) return null;
+  if (cur?.isInHeaderFooter?.() || cur?.isInFootnote?.() || cur?.hasSelection?.()) return null;
+  if (ih.isInTableObjectSelection?.() || ih.isInPictureObjectSelection?.()) return null;
+  const doc = mainDoc();
+  if (!doc) return null;
+  try {
+    const pos = ih.getCursorPosition() as DocumentPosition;
+    const addr = positionToAddr(pos);
+    const para = paraText(doc, addr);
+    const chars = [...para];
+    const offset = pos.charOffset;
+    if (!(offset >= 0 && offset <= chars.length)) return null;
+    let prefix = chars.slice(0, offset).join('');
+    let suffix = chars.slice(offset).join('');
+    for (let p = addr.para - 1; p >= 0 && prefix.length < maxBefore; p--) prefix = paraText(doc, { ...addr, para: p }) + '\n' + prefix;
+    const n = paraCount(doc, containerOf(addr));
+    for (let p = addr.para + 1; p < n && suffix.length < maxAfter; p++) suffix += '\n' + paraText(doc, { ...addr, para: p });
+    return { addr, offset, para, prefix: tailChars(prefix, maxBefore), suffix: headChars(suffix, maxAfter) };
+  } catch {
+    return null;
+  }
+}
+
+/** Character properties of a body paragraph at `off` (diagnostics; cells use a mutating getter). */
+export function bodyCharProps(a: ParaAddr, off: number): Record<string, unknown> | null {
+  const doc = mainDoc();
+  if (!doc || a.path.length || isHfAddr(a)) return null;
+  try {
+    return parseMaybe(doc.getCharPropertiesAt(a.sec, a.para, off));
+  } catch {
+    return null;
+  }
+}
+
+/** The caret as a box in #scroll-content pixels (scrolls with the pages), or null. */
+export function caretScreenRect(): { left: number; top: number; height: number } | null {
+  const r = (studio?.ih.cursor as Any)?.getRect?.() as { pageIndex: number; x: number; y: number; height: number } | null;
+  if (!r) return null;
+  const b = pageRectToScreen({ pageIndex: r.pageIndex, x: r.x, y: r.y, width: 0, height: r.height } as SelectionRect);
+  return b ? { left: b.left, top: b.top, height: b.height } : null;
+}
+
+/**
+ * Type `text` at the caret through the editor's own (non-IME) input path: one InsertTextCommand,
+ * so it is gated by paragraph locks, recorded for the other editors, takes the caret's character
+ * format and is undone in one step. False when the editor is not focused or read-only.
+ */
+export function insertAtCaret(text: string): boolean {
+  const ta = textarea();
+  if (!studio || !ta || !text || document.activeElement !== ta || ta.readOnly || studio.ih.isComposing) return false;
+  // rhwp drops an input equal to the syllable just composed (a ghost event after compositionend)
+  (studio.ih as Any)._lastComposedText = '';
+  ta.value = text;
+  ta.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: text, bubbles: true }));
+  return true;
 }
 
 /** Move the caret (and IME / selection anchors) after remote structure changes. */

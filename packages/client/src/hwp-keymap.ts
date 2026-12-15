@@ -55,6 +55,13 @@ export const HANCOM_CTRL_N: Record<string, { cmd: string; label: string }> = {
 };
 
 const CHORD_TIMEOUT_MS = 2000;
+
+/** Autocomplete's keys (Tab accepts, Esc closes, anything else cancels); true = the key was used. */
+let suggestionKeys: ((e: KeyboardEvent) => boolean) | null = null;
+
+export function setSuggestionKeys(fn: (e: KeyboardEvent) => boolean): void {
+  suggestionKeys = fn;
+}
 const MODIFIERS = ['Control', 'Shift', 'Alt', 'Meta', 'Process'];
 
 export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (key: string) => void) => void }): void {
@@ -64,6 +71,12 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
   window.addEventListener(
     'keydown',
     (e) => {
+      // a visible suggestion owns Tab and Esc (before rhwp: tab character, next cell, object selection)
+      if (suggestionKeys?.(e)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
       if (pending && !MODIFIERS.includes(e.key)) {
         window.clearTimeout(pending);
         pending = 0;

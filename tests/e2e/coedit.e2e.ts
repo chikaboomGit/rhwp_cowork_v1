@@ -2,7 +2,8 @@
 //
 //   node tests/e2e/coedit.e2e.ts [--headful] [--doc path.hwp] [--blank] [--relay]
 //   --relay: a relay server in the middle (docs/relay-server.md); 김민수 and 박지훈 join through it,
-//            이영희 directly (P2P), all in one session
+//            이영희 directly (P2P), all in one session. The relay gets a stand-in model server, so
+//            autocomplete also runs the real way (editor -> host -> relay -> model).
 //
 // Needs: packages/client/dist (npm run build:client) and a Chrome binary:
 //   CHROME=/path/to/chrome, or the chrome-headless-shell installed under .tools/browsers.
@@ -10,10 +11,13 @@
 
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { RelayServer, startHost, type HostSession } from '../../packages/server/src/index.ts';
+import { CURSOR_MARK } from '../../packages/protocol/src/index.ts';
+import { LlmGateway, RelayServer, startHost, type HostSession, type LlmFetch } from '../../packages/server/src/index.ts';
 
 const repo = resolve(import.meta.dirname, '..', '..');
 const { values } = parseArgs({
@@ -177,6 +181,192 @@ async function converge(peers: Peer[]): Promise<string> {
   }
 }
 
+const ac = (p: Peer) =>
+  p.page.evaluate(() => {
+    const c = (window as Any).__rhwpCowork;
+    const box = document.getElementById('rc-suggest');
+    return {
+      suggestion: String(c.autocomplete.suggestion),
+      stats: { ...c.autocomplete.stats },
+      visible: Boolean(box && !box.hidden),
+      dummy: c.dummyProvider ? { requests: c.dummyProvider.requests, cancels: c.dummyProvider.cancels } : null,
+    };
+  });
+
+async function ctrlKey(p: Peer, code: string): Promise<void> {
+  await p.page.keyboard.down('Control');
+  await p.page.keyboard.press(code);
+  await p.page.keyboard.up('Control');
+}
+
+async function autocompleteChecks(h: Peer, peers: Peer[]): Promise<void> {
+  await h.page.evaluate(() => (window as Any).__rhwpCowork.useDummyAutocomplete());
+  await h.page.keyboard.press('Enter');
+  const line = '2026년 정기 회의';
+  await h.page.keyboard.type(line);
+  // the test provider answers "<last word> 검토 결과를 보고드립니다." and the repeated word is cut
+  const shown = await waitFor('suggestion', async () => {
+    const a = await ac(h);
+    return a.visible && a.suggestion.endsWith('보고드립니다.') ? a : false;
+  });
+  assert.equal(shown.suggestion, ' 검토 결과를 보고드립니다.', 'the repeated word before the caret is removed');
+  const placed = await h.page.evaluate(() => {
+    const b = document.getElementById('rc-suggest')!.getBoundingClientRect();
+    const c = document.querySelector('#scroll-content .caret') as HTMLElement | null;
+    const r = c?.getBoundingClientRect();
+    return r ? { below: b.top >= r.bottom - 1 || b.bottom <= r.top + 1, dx: Math.abs(b.left - r.left) } : null;
+  });
+  assert.ok(placed && placed.below && placed.dx < 40, `the box sits under (or over) the caret: ${JSON.stringify(placed)}`);
+  await h.page.keyboard.press('Tab');
+  let text = await waitFor('accepted suggestion everywhere', async () => {
+    const t = await converge(peers);
+    return t.includes(`${line} 검토 결과를 보고드립니다.`) ? t : false;
+  });
+  assert.ok(!text.includes(`${line} 검토 결과를 보고드립니다.\t`), 'Tab did not also insert a tab character');
+  assert.equal((await ac(h)).visible, false, 'the box closes after Tab');
+  console.log('✔ autocomplete: suggestion under the caret, Tab put it in for everyone');
+
+  // one undo step removes exactly the suggestion, redo brings it back
+  await ctrlKey(h, 'KeyZ');
+  text = await waitFor('undo of the suggestion', async () => {
+    const t = await converge(peers);
+    return t.includes(line) && !t.includes('검토 결과를 보고드립니다') ? t : false;
+  });
+  await ctrlKey(h, 'KeyY');
+  await waitFor('redo of the suggestion', async () => (await converge(peers)).includes(`${line} 검토 결과를 보고드립니다.`));
+  console.log('✔ autocomplete: one Ctrl+Z removes the suggestion, Ctrl+Y restores it');
+
+  // Esc closes without touching the document; a following Tab is the editor's again (tab character)
+  await h.page.keyboard.type(' 세부');
+  await waitFor('second suggestion', async () => (await ac(h)).visible);
+  const before = await converge(peers);
+  await h.page.keyboard.press('Escape');
+  assert.equal((await ac(h)).visible, false, 'Esc closes the box');
+  assert.equal(await converge(peers), before, 'Esc leaves the document alone');
+  await h.page.keyboard.press('Tab');
+  await waitFor('tab character', async () => (await converge(peers)) !== before);
+  await h.page.keyboard.press('Backspace');
+  await waitFor('tab removed', async () => (await converge(peers)) === before);
+  console.log('✔ autocomplete: Esc closes the box, Tab without a box keeps its own meaning');
+
+  // typing on before the pause ends: one request at the end; a key during a request cancels it
+  let a0 = await ac(h);
+  await h.page.keyboard.type(' 내용을 정리', { delay: 60 });
+  await waitFor('request after the pause', async () => (await ac(h)).stats.requests > a0.stats.requests);
+  await sleep(50); // provider delay is 250 ms: the request is still running
+  await h.page.keyboard.type('함');
+  let a1 = await ac(h);
+  assert.equal(a1.stats.requests - a0.stats.requests, 1, 'one request for a burst of typing');
+  assert.ok(a1.dummy!.cancels > a0.dummy!.cancels, 'a new key cancels the running request');
+  await waitFor('suggestion after the last key', async () => (await ac(h)).visible);
+  await h.page.keyboard.press('Escape');
+  console.log('✔ autocomplete: debounced, and a new key cancels the running request');
+
+  // Korean composition: no request and no box while a syllable is open, even past the pause
+  a0 = await ac(h);
+  const ime = await h.page.target().createCDPSession();
+  await ime.send('Input.imeSetComposition', { text: '보', selectionStart: 1, selectionEnd: 1 });
+  await sleep(150);
+  await ime.send('Input.imeSetComposition', { text: '보고', selectionStart: 2, selectionEnd: 2 });
+  await sleep(900);
+  a1 = await ac(h);
+  assert.equal(a1.stats.requests, a0.stats.requests, 'no request while composing');
+  assert.equal(a1.visible, false, 'no box while composing');
+  await ime.send('Input.insertText', { text: '보고' }); // the IME commits: compositionend
+  await ime.detach();
+  await waitFor('suggestion after composition', async () => (await ac(h)).visible);
+  assert.equal((await ac(h)).stats.duringComposition, 0);
+  await h.page.keyboard.press('Escape');
+  await converge(peers);
+  console.log('✔ autocomplete: nothing during Korean composition, a suggestion after it ends');
+
+  // the suggestion takes the caret's character format (bold here)
+  await h.page.keyboard.press('Enter');
+  await ctrlKey(h, 'KeyB');
+  await h.page.keyboard.type('굵은 글씨로');
+  await waitFor('bold suggestion', async () => (await ac(h)).suggestion.endsWith('보고드립니다.'));
+  await h.page.keyboard.press('Tab');
+  const bold = await waitFor('bold accepted', async () => {
+    const c = await caret(h);
+    return c?.para.endsWith('보고드립니다.') ? c : false;
+  });
+  assert.equal(bold.bold, true, `the accepted text is bold like the text before it: ${JSON.stringify(bold)}`);
+  await ctrlKey(h, 'KeyB');
+  await converge(peers);
+  console.log('✔ autocomplete: the inserted text keeps the character format at the caret');
+}
+
+const caret = (p: Peer) =>
+  p.page.evaluate(() => (window as Any).__rhwpCowork.caret()) as Promise<{ addr: { path: Array<{ cell: number }> }; offset: number; para: string; bold: boolean | null } | null>;
+
+/** In a table cell: Tab accepts instead of moving to the next cell, undo is one step, Tab without a box still moves. */
+async function autocompleteInCell(h: Peer, peers: Peer[]): Promise<void> {
+  await h.page.evaluate(() => (window as Any).__rhwpCowork.useDummyAutocomplete());
+  const c0 = await caret(h);
+  assert.ok(c0 && c0.addr.path.length === 1, `the caret is in the new table: ${JSON.stringify(c0)}`);
+  await h.page.keyboard.type('셀 내용');
+  await waitFor('suggestion in the cell', async () => (await ac(h)).suggestion.endsWith('보고드립니다.')).catch(async (err) => {
+    console.error('  autocomplete:', JSON.stringify(await ac(h)), 'caret:', JSON.stringify(await caret(h)));
+    throw err;
+  });
+  await h.page.keyboard.press('Tab');
+  const c1 = await waitFor('accepted in the cell', async () => {
+    const c = await caret(h);
+    return c?.para === '셀 내용 검토 결과를 보고드립니다.' ? c : false;
+  });
+  assert.equal(c1.addr.path[0]!.cell, c0.addr.path[0]!.cell, 'still in the same cell');
+  await converge(peers);
+  await ctrlKey(h, 'KeyZ');
+  await waitFor('cell undo', async () => (await caret(h))?.para === '셀 내용');
+  await converge(peers);
+  await h.page.keyboard.press('Tab');
+  const c2 = await waitFor('next cell', async () => {
+    const c = await caret(h);
+    return c && c.addr.path.length === 1 && c.addr.path[0]!.cell !== c0.addr.path[0]!.cell ? c : false;
+  });
+  assert.equal(c2.para, '', 'Tab without a box moved to the next (empty) cell');
+  console.log('✔ autocomplete in a table cell: Tab accepts in place, one undo step, Tab without a box moves to the next cell');
+}
+
+/** Stand-in for vLLM: repeats the last word before the caret, then " 확인 결과를 보고함." (streamed). */
+async function fakeModel() {
+  const seen = { requests: 0, auth: '' };
+  const server = createServer((req, res) => {
+    seen.auth = String(req.headers.authorization ?? '');
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'gemma-e2e' }] }));
+      return;
+    }
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      seen.requests++;
+      const content = String(JSON.parse(body).messages?.[0]?.content ?? '');
+      const before = content.slice(content.lastIndexOf('[문서]') + 5, content.lastIndexOf(CURSOR_MARK));
+      const last = /(\S+)$/.exec(before)?.[1] ?? '';
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const piece of [last, ' 확인 결과', '를 보고함.']) res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  return { seen, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => server.close() };
+}
+
+/** Autocomplete the real way: the host's editor asks its hub, which asks the relay's model. */
+async function autocompleteThroughRelay(h: Peer, peers: Peer[], model: Awaited<ReturnType<typeof fakeModel>>): Promise<void> {
+  await h.page.evaluate(() => (window as Any).__rhwpCowork.useDummyAutocomplete(false));
+  await waitFor('autocomplete offered', () => h.page.evaluate(() => (window as Any).__rhwpCowork.session.autocompleteAvailable));
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('모델 연동 시험');
+  await waitFor('model suggestion', async () => (await ac(h)).suggestion.endsWith('보고함.'));
+  assert.equal((await ac(h)).suggestion, ' 확인 결과를 보고함.', 'the repeated word is cut');
+  await h.page.keyboard.press('Tab');
+  await waitFor('model suggestion everywhere', async () => (await converge(peers)).includes('모델 연동 시험 확인 결과를 보고함.'));
+  assert.equal(model.seen.auth, 'Bearer e2e-key', 'the relay sends the key to the model server');
+  console.log(`✔ autocomplete through the relay's model server (${model.seen.requests} request(s))`);
+}
+
 async function main(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
   const docPath = join(root, values.blank ? '공동문서.hwpx' : '공동문서.hwp');
@@ -195,11 +385,16 @@ async function main(): Promise<void> {
   });
   const base = `http://127.0.0.1:${host.port}`;
   let relay: RelayServer | null = null;
+  let model: Awaited<ReturnType<typeof fakeModel>> | null = null;
   /** Where 김민수 and 박지훈 join: the relay's session port with --relay, else the host. */
   let viaBase = base;
   if (values.relay) {
     const relayPort = 17800 + Math.floor(Math.random() * 1000) * 3;
+    model = await fakeModel();
+    const llm = new LlmGateway({ url: model.url, key: 'e2e-key' }, ((url, init) => fetch(url, init)) as LlmFetch, (_level, line) => console.log(`  [relay] ${line}`));
+    await llm.check();
     relay = new RelayServer({
+      llm,
       port: relayPort,
       ports: { from: relayPort + 1, to: relayPort + 2 },
       bind: '127.0.0.1',
@@ -411,6 +606,12 @@ async function main(): Promise<void> {
     assert.ok(text.includes('imesp x y'), `special spaces: ${JSON.stringify(text)}`);
     console.log('✔ Alt+Space / Ctrl+Alt+Space typed a fixed-width / non-breaking space');
 
+    // autocomplete with the local test provider (docs/autocomplete.md, phase 1): a suggestion after a
+    // pause, Tab puts it in through the typing path (shared, one undo step), Esc closes it, and nothing
+    // is asked or shown while a Korean syllable is being composed
+    await autocompleteChecks(h, peers);
+    if (model) await autocompleteThroughRelay(h, peers, model);
+
     // a large paste shows the progress dialog and reaches everyone (one batch with many paragraphs)
     await h.page.keyboard.press('Enter');
     const PASTE_PARAS = 2000; // > 100k characters of HTML: the size that gets the progress dialog
@@ -469,6 +670,7 @@ async function main(): Promise<void> {
       return c !== controlsBefore ? c : false;
     });
     console.log('✔ table created in place on every client');
+    await autocompleteInCell(h, peers);
 
     // "현재 버전 확인": confirmed copy written, highlights reset everywhere, new typing highlighted again
     await h.page.evaluate(() => (window as Any).__rhwpCowork.session.checkpoint('e2e'));
@@ -570,6 +772,7 @@ async function main(): Promise<void> {
     await browser.close();
     await host.close();
     await relay?.close();
+    model?.close();
     if (!failed) rmSync(root, { recursive: true, force: true });
   }
   process.exit(failed ? 1 : 0);

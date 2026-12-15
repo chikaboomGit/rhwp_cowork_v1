@@ -9,6 +9,7 @@
 import {
   AttributionLayer,
   blobRefs,
+  checkCompletionContext,
   decodeFrame,
   encodeFrame,
   isLockTarget,
@@ -26,6 +27,7 @@ import {
   type UserInfo,
 } from '../../protocol/src/index.ts';
 import { Auth, newSecret, type Participant, type ProfileResult } from './auth.ts';
+import type { LlmUpstream } from './relay-client.ts';
 import { SAVE_FORMAT, type DocStore, type LoadedSession } from './store.ts';
 
 export interface HubConn {
@@ -118,6 +120,11 @@ export class CoworkHub {
   private baseBytes: Uint8Array;
   private checkpoints: CheckpointInfo[];
   private conns = new Map<string, HubConn>();
+  /** Autocomplete (docs/autocomplete.md): where requests go, what editors were told, one request per user. */
+  private llm: LlmUpstream | null = null;
+  private llmShown = false;
+  private completions = new Map<string, { id: string; cancel: () => void }>();
+  private completionAt = new Map<string, number>();
   private freeze: FreezeState | null = null;
   /** A checkpoint asked for while a short document lock was running; started when it ends. */
   private queuedCheckpoint: { by: string; memo?: string } | null = null;
@@ -263,6 +270,8 @@ export class CoworkHub {
   }
 
   private dropUserState(userId: string): void {
+    this.cancelCompletion(userId);
+    this.completionAt.delete(userId);
     const hadLocks = this.seqr.locks.held(userId).length > 0;
     this.seqr.locks.release(userId);
     if (this.freeze) {
@@ -309,6 +318,7 @@ export class CoworkHub {
       settings: { idleLockMs: this.opts.idleLockMs },
     });
     conn.sendBinary(encodeFrame({ kind: 'doc', id: 'base', seq: this.seqr.baseSeq }, this.baseBytes));
+    if (this.llmShown) this.sendTo(conn, { t: 'llm', available: true });
   }
 
   private sendTo(conn: HubConn, msg: ServerMsg): void {
@@ -413,10 +423,68 @@ export class CoworkHub {
         this.emit({ t: 'users' });
         return;
       }
+      case 'complete':
+        this.onComplete(userId, msg);
+        return;
+      case 'completeCancel': {
+        const c = this.completions.get(userId);
+        if (c && c.id === msg.id) this.cancelCompletion(userId);
+        return;
+      }
       case 'ping':
         this.send(userId, { t: 'pong' });
         return;
     }
+  }
+
+  // ---------------------------------------------------------- autocomplete
+
+  /** Where autocomplete requests go (the relay link); editors hear when it comes and goes. */
+  setLlm(upstream: LlmUpstream | null): void {
+    this.llm = upstream;
+    this.llmChanged();
+  }
+
+  /** Re-read the upstream's availability and tell the editors when it changed. */
+  llmChanged(): void {
+    const available = Boolean(this.llm?.available());
+    if (available === this.llmShown) return;
+    this.llmShown = available;
+    this.broadcast({ t: 'llm', available });
+  }
+
+  private onComplete(userId: string, msg: Extract<ClientMsg, { t: 'complete' }>): void {
+    if (typeof msg.id !== 'string' || !/^[\w-]{1,32}$/.test(msg.id)) return;
+    const id = msg.id;
+    this.cancelCompletion(userId);
+    const end = (ok: boolean, reason?: string) => this.send(userId, { t: 'completeEnd', id, ok, ...(reason ? { reason } : {}) });
+    const ctx = checkCompletionContext(msg);
+    if (!ctx) return end(false, 'bad-request');
+    if (!this.llm?.available()) return end(false, 'unavailable');
+    const now = this.now();
+    // editors wait for a pause in typing; anything faster is not a person typing
+    if (now - (this.completionAt.get(userId) ?? -Infinity) < 150) return end(false, 'busy');
+    this.completionAt.set(userId, now);
+    const entry = { id, cancel: () => {} };
+    this.completions.set(userId, entry);
+    entry.cancel = this.llm.complete(
+      ctx,
+      (text) => {
+        if (this.completions.get(userId) === entry) this.send(userId, { t: 'completeChunk', id, text });
+      },
+      (ok, reason) => {
+        if (this.completions.get(userId) !== entry) return;
+        this.completions.delete(userId);
+        end(ok, reason);
+      },
+    );
+  }
+
+  private cancelCompletion(userId: string): void {
+    const c = this.completions.get(userId);
+    if (!c) return;
+    this.completions.delete(userId);
+    c.cancel();
   }
 
   handleBinary(userId: string, conn: HubConn, data: Uint8Array): void {
@@ -910,6 +978,7 @@ export class CoworkHub {
   }
 
   dispose(): void {
+    for (const id of [...this.completions.keys()]) this.cancelCompletion(id);
     if (this.idleTimer) clearInterval(this.idleTimer);
     if (this.compactTimer) clearTimeout(this.compactTimer);
     if (this.freeze?.timer) clearTimeout(this.freeze.timer);
