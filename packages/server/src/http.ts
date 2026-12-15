@@ -10,12 +10,16 @@
 //   GET  /download/app          the desktop program (valid invite or session)
 //   GET  /api/me                current participant
 //   *    /api/admin/...         loopback + (host session or X-Admin-Key)
+//
+// The session cookie is named rc_sid_<8 hex> per session: the ports of one relay server share cookies.
+// A relay (docs/relay-server.md) reaches only relayApi() and attachRelayed(), never the routes above.
 
+import { randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import type { Duplex } from 'node:stream';
-import { WebSocketServer, type RawData, type WebSocket } from 'ws';
+import { WebSocketServer, type RawData } from 'ws';
 import {
   AUTH_TEXT,
   CLOSE_BAD_HELLO,
@@ -26,13 +30,37 @@ import {
   KIND_BINARY,
   KIND_TEXT,
   parseHello,
+  sessionCookieHeader,
+  type ApiRequest,
+  type ApiResult,
 } from '../../protocol/src/index.ts';
 import { safeEqual, type Participant } from './auth.ts';
 import type { CoworkHub, HubConn } from './hub.ts';
 import { listLanAddresses, primaryLanAddress } from './lan.ts';
 import { ServerChannel } from './secure-channel.ts';
 
-export const SESSION_COOKIE = 'rc_sid';
+/** Prefix of the per-session cookie name (rc_sid_<8 hex>). */
+export const SESSION_COOKIE_PREFIX = 'rc_sid_';
+
+/** What connected() needs from a WebSocket: the `ws` package's socket or a relayed one (relay-client.ts). */
+export interface WsLike {
+  readonly readyState: number;
+  readonly OPEN: number;
+  readonly bufferedAmount: number;
+  send(data: string | Uint8Array, opts?: { binary?: boolean }): void;
+  close(code?: number, reason?: string): void;
+  terminate(): void;
+  on(event: 'message', fn: (data: RawData, isBinary: boolean) => void): unknown;
+  on(event: 'close' | 'pong', fn: () => void): unknown;
+  on(event: 'error', fn: (err: Error) => void): unknown;
+}
+
+/** Relay connection state shown in the share panel (set by startHost, relay-client.ts). */
+export interface RelayControl {
+  state(): Record<string, unknown>;
+  connect(address: string): void;
+  disconnect(): void;
+}
 
 export interface HttpOptions {
   /** Built editor (packages/client build output). */
@@ -56,7 +84,7 @@ export interface HttpOptions {
   log?: (line: string) => void;
 }
 
-const TYPES: Record<string, string> = {
+export const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
@@ -79,7 +107,7 @@ const TYPES: Record<string, string> = {
 
 // The editor needs WebAssembly compilation, inline styles (canvas layout) and blob/data images.
 // Checked against the real build in phase 0 (docs/rhwp-internals.md).
-const EDITOR_CSP = [
+export const EDITOR_CSP = [
   "default-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
@@ -93,7 +121,7 @@ const EDITOR_CSP = [
   "form-action 'self'",
 ].join('; ');
 
-const JOIN_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+export const JOIN_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 export function parseCookies(header: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -170,7 +198,7 @@ async function readJson(req: IncomingMessage, limit = 16 * 1024): Promise<Record
   return v as Record<string, unknown>;
 }
 
-function serveFile(res: ServerResponse, path: string, csp?: string, cache = 'no-cache'): boolean {
+export function serveFile(res: ServerResponse, path: string, csp?: string, cache = 'no-cache'): boolean {
   let st;
   try {
     st = statSync(path);
@@ -190,17 +218,18 @@ function serveFile(res: ServerResponse, path: string, csp?: string, cache = 'no-
   return true;
 }
 
-const sessionCookie = (sid: string) => `${SESSION_COOKIE}=${encodeURIComponent(sid)}; HttpOnly; SameSite=Strict; Path=/`;
-
 export class CoworkHttp {
   readonly server: Server;
+  /** This session's cookie name: rc_sid_<8 hex>. */
+  readonly cookieName = `${SESSION_COOKIE_PREFIX}${randomBytes(4).toString('hex')}`;
+  private relay: RelayControl | null = null;
   private wss: WebSocketServer;
   private hub: CoworkHub;
   private opts: HttpOptions;
   private port = 0;
   private lan: string | undefined;
   private heartbeat: ReturnType<typeof setInterval>;
-  private alive = new WeakMap<WebSocket, boolean>();
+  private alive = new WeakMap<WsLike, boolean>();
 
   constructor(hub: CoworkHub, opts: HttpOptions) {
     this.hub = hub;
@@ -267,6 +296,12 @@ export class CoworkHttp {
     return `http://${primaryLanAddress(this.lan)}:${this.port}/j/${inv.token}#k=${inv.key}`;
   }
 
+  /** The invite link through another address (the relay's session port, `host:port`). */
+  inviteUrlAt(hostPort: string): string {
+    const inv = this.hub.auth.inviteInfo();
+    return `http://${hostPort}/j/${inv.token}#k=${inv.key}`;
+  }
+
   /** The host editor's sign-in (the 302 to /edit/ keeps the fragment). */
   hostUrl(): string {
     return `http://127.0.0.1:${this.port}/host?key=${encodeURIComponent(this.hub.auth.adminKey)}#k=${this.hub.auth.hostKey}`;
@@ -283,7 +318,64 @@ export class CoworkHttp {
   }
 
   private participantOf(req: IncomingMessage): Participant | undefined {
-    return this.hub.auth.bySessionId(parseCookies(req.headers.cookie)[SESSION_COOKIE]);
+    return this.hub.auth.bySessionId(parseCookies(req.headers.cookie)[this.cookieName]);
+  }
+
+  private sessionCookie(sid: string): string {
+    return sessionCookieHeader(this.cookieName, sid);
+  }
+
+  setRelay(relay: RelayControl | null): void {
+    this.relay = relay;
+  }
+
+  // ------------------------------------------------- shared with the relay
+
+  private inviteBody(token: string): Record<string, unknown> {
+    const status = this.hub.auth.inviteValid(token);
+    const inv = this.hub.auth.inviteInfo();
+    return {
+      status,
+      ...(status === 'invalid-token' ? {} : { doc: this.hub.doc.name, expiresAt: inv.expiresAt }),
+      app: Boolean(this.opts.appExePath && existsSync(this.opts.appExePath)),
+    };
+  }
+
+  private joinWith(body: Record<string, unknown>, ip: string, via: string): { status: number; body: Record<string, unknown>; sessionId?: string } {
+    const token = typeof body.token === 'string' ? body.token : '';
+    const r = this.hub.auth.join(token, body.name, ip, body.color);
+    if (!r.ok) return { status: r.reason === 'rate-limited' ? 429 : 403, body: { ok: false, reason: r.reason } };
+    this.log(`join ${r.participant.name} (${r.participant.ip}${via})`);
+    return { status: 200, body: { ok: true, redirect: '/edit/' }, sessionId: r.participant.sessionId };
+  }
+
+  /**
+   * A request passed on by the relay: only the join page's two JSON calls. The relay checks the answer
+   * against a schema and builds the response (and the cookie header) itself.
+   */
+  relayApi(req: ApiRequest): ApiResult {
+    if (req.method === 'GET') {
+      return { status: 200, body: this.inviteBody(req.path.slice('/api/invite/'.length)) };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(req.body ?? '');
+    } catch {
+      parsed = null;
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { status: 400, body: { ok: false, reason: 'bad-request' } };
+    const r = this.joinWith(parsed as Record<string, unknown>, req.ip, ', relay');
+    return { status: r.status, body: r.body, ...(r.sessionId ? { setCookie: r.sessionId } : {}) };
+  }
+
+  /** The participant a relayed WebSocket belongs to (by its session cookie value). */
+  relayedParticipant(cookie: string | undefined): Participant | undefined {
+    return cookie ? this.hub.auth.bySessionId(cookie) : undefined;
+  }
+
+  /** Run the encrypted handshake and the hub connection over a relayed WebSocket. */
+  attachRelayed(p: Participant, ws: WsLike): void {
+    this.connected(p, ws);
   }
 
   // ---------------------------------------------------------------- routes
@@ -302,15 +394,7 @@ export class CoworkHttp {
       if (f && serveFile(res, f, JOIN_CSP)) return;
       return send(res, 404, 'not found');
     }
-    if (method === 'GET' && path.startsWith('/api/invite/')) {
-      const status = this.hub.auth.inviteValid(path.slice('/api/invite/'.length));
-      const inv = this.hub.auth.inviteInfo();
-      return json(res, 200, {
-        status,
-        ...(status === 'invalid-token' ? {} : { doc: this.hub.doc.name, expiresAt: inv.expiresAt }),
-        app: Boolean(this.opts.appExePath && existsSync(this.opts.appExePath)),
-      });
-    }
+    if (method === 'GET' && path.startsWith('/api/invite/')) return json(res, 200, this.inviteBody(path.slice('/api/invite/'.length)));
     if (method === 'POST' && path === '/api/join') return this.join(req, res);
     if (method === 'GET' && path === '/host') return this.hostSignIn(req, res, url);
     if (method === 'GET' && path === '/api/me') {
@@ -351,18 +435,15 @@ export class CoworkHttp {
     } catch {
       return json(res, 400, { ok: false, reason: 'bad-request' });
     }
-    const token = typeof body.token === 'string' ? body.token : '';
-    const r = this.hub.auth.join(token, body.name, clientIp(req), body.color);
-    if (!r.ok) return json(res, r.reason === 'rate-limited' ? 429 : 403, { ok: false, reason: r.reason });
-    this.log(`join ${r.participant.name} (${r.participant.ip})`);
-    json(res, 200, { ok: true, redirect: '/edit/' }, { 'Set-Cookie': sessionCookie(r.participant.sessionId) });
+    const r = this.joinWith(body, clientIp(req), '');
+    json(res, r.status, r.body, r.sessionId ? { 'Set-Cookie': this.sessionCookie(r.sessionId) } : {});
   }
 
   private hostSignIn(req: IncomingMessage, res: ServerResponse, url: URL): void {
     const key = url.searchParams.get('key') ?? '';
     if (!isLoopback(req) || !safeEqual(key, this.hub.auth.adminKey)) return send(res, 403, 'forbidden');
     const p = this.hub.auth.joinHost(this.opts.hostName ?? '호스트', clientIp(req), this.opts.hostColor);
-    redirect(res, '/edit/', { 'Set-Cookie': sessionCookie(p.sessionId) });
+    redirect(res, '/edit/', { 'Set-Cookie': this.sessionCookie(p.sessionId) });
   }
 
   private download(req: IncomingMessage, res: ServerResponse, url: URL): void {
@@ -409,6 +490,7 @@ export class CoworkHttp {
       saved: this.hub.savedInfo(),
       dirty: this.hub.dirty,
       app: Boolean(this.opts.appExePath && existsSync(this.opts.appExePath)),
+      relay: this.relay?.state() ?? null,
     };
   }
 
@@ -444,6 +526,12 @@ export class CoworkHttp {
         return json(res, 200, { ok: this.hub.kick(id) });
       case 'role':
         return json(res, 200, { ok: body.role === 'admin' || body.role === 'editor' ? this.hub.setRole(id, body.role) : false });
+      case 'relay':
+        if (!this.relay) return json(res, 400, { ok: false });
+        if (body.address === null) this.relay.disconnect();
+        else if (typeof body.address === 'string' && body.address.length <= 256) this.relay.connect(body.address);
+        else return json(res, 400, { ok: false });
+        return json(res, 200, { ok: true, ...this.adminState() });
       case 'lan':
         if (typeof body.address === 'string' && listLanAddresses().some((a) => a.address === body.address)) {
           this.lan = body.address;
@@ -491,7 +579,7 @@ export class CoworkHttp {
    * client's sealed auth message proves the key. Only then does the hub see the user, so a
    * stolen cookie or invite token without the key reaches nothing.
    */
-  private connected(p: Participant, ws: WebSocket): void {
+  private connected(p: Participant, ws: WsLike): void {
     const maxBuffered = this.opts.maxBufferedBytes ?? 128 * 1024 * 1024;
     let channel: ServerChannel | null = null;
     let attached = false;

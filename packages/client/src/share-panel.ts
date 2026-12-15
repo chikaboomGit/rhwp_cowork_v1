@@ -3,7 +3,7 @@
 // for the host also the invite link, participant management, save and end (admin API,
 // loopback only).
 
-import { AUTHOR_COLORS, type UserInfo } from '../../protocol/src/index.ts';
+import { AUTHOR_COLORS, compareVersions, type UserInfo } from '../../protocol/src/index.ts';
 import type { HighlightOverlay } from './overlays.ts';
 import { saveProfile } from './profile-store.ts';
 import type { CoworkSession } from './session.ts';
@@ -15,7 +15,30 @@ interface AdminState {
   saved: { path: string; seq: number; ts: number } | null;
   /** Edits not yet saved to the Hangul file. */
   dirty: boolean;
+  /** Relay connection (docs/relay-server.md); status 'off' when not used. */
+  relay: RelayInfo | null;
 }
+
+interface RelayInfo {
+  status: 'off' | 'connecting' | 'connected' | 'retrying' | 'refused' | 'stopped';
+  address?: string;
+  port?: number;
+  url?: string;
+  /** The relay's version and this program's. */
+  relay?: string;
+  app?: string;
+  reason?: string;
+  error?: string;
+}
+
+const RELAY_REASONS: Record<string, string> = {
+  version: '중계 서버와 프로그램 버전이 다릅니다.',
+  'unknown-version': '중계 서버가 이 버전을 확인할 수 없습니다.',
+  full: '중계 서버에 남은 포트가 없습니다. 잠시 뒤 다시 연결합니다.',
+  busy: '이 PC에서 이미 여러 공동편집이 중계 서버를 쓰고 있습니다.',
+  blocked: '중계 서버가 이 PC를 막았습니다. 관리자에게 문의하세요.',
+  'bad-request': '중계 서버가 요청을 거절했습니다.',
+};
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> & { cls?: string } = {}, ...kids: Array<Node | string>): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
@@ -272,6 +295,7 @@ export class SharePanel {
       sec.appendChild(h('p', { cls: 'rc-muted' }, '불러오는 중…'));
       return sec;
     }
+    sec.append(h('p', { cls: 'rc-muted' }, '같은 망(직접 연결)'));
     const link = h('input', { readOnly: true, value: s.invite.revoked ? '(링크 중지됨)' : s.invite.url, cls: 'rc-link' });
     const copy = h('button', { type: 'button', textContent: '복사' });
     copy.addEventListener('click', () => {
@@ -292,6 +316,8 @@ export class SharePanel {
     const revoke = h('button', { type: 'button', textContent: '참여 중지' });
     revoke.addEventListener('click', () => void this.act('invite/revoke', {}));
     sec.append(h('div', { cls: 'rc-row' }, extend, reissue, revoke));
+
+    sec.append(...this.relaySection(s));
 
     if (s.lan.all.length > 1) {
       const sel = h('select', {});
@@ -319,5 +345,54 @@ export class SharePanel {
     sec.append(h('div', { cls: 'rc-row' }, save, end));
     if (s.saved) sec.append(h('p', { cls: 'rc-muted' }, `마지막 저장: ${time(s.saved.ts)} — ${s.saved.path}`));
     return sec;
+  }
+
+  /** "다른 망(중계 서버)": address, connect / disconnect, status and the relay link. */
+  private relaySection(s: AdminState): HTMLElement[] {
+    const r = s.relay;
+    if (!r) return [];
+    const out: HTMLElement[] = [h('p', { cls: 'rc-muted' }, '다른 망(중계 서버)')];
+    const on = r.status !== 'off' && r.status !== 'stopped';
+    if (!on) {
+      const addr = h('input', { placeholder: '중계 서버 주소 (예: 10.0.0.5:7800)', value: r.address ?? '', cls: 'rc-link' });
+      const connect = h('button', { type: 'button', textContent: '연결' });
+      connect.addEventListener('click', () => {
+        if (!addr.value.trim()) return;
+        void this.act('relay', { address: addr.value.trim() }, () => window.setTimeout(() => void this.refreshAdmin(), 1500));
+      });
+      out.push(h('div', { cls: 'rc-row' }, addr, connect));
+      if (r.error) out.push(h('p', { cls: 'rc-muted' }, r.error));
+      return out;
+    }
+    const disconnect = h('button', { type: 'button', textContent: '끊기' });
+    disconnect.addEventListener('click', () => void this.act('relay', { address: null }));
+    if (r.status === 'connected' && r.url && !s.invite.revoked) {
+      const link = h('input', { readOnly: true, value: r.url, cls: 'rc-link' });
+      const copy = h('button', { type: 'button', textContent: '복사' });
+      copy.addEventListener('click', () => {
+        link.select();
+        void navigator.clipboard?.writeText(link.value).catch(() => document.execCommand('copy'));
+      });
+      out.push(h('div', { cls: 'rc-row' }, link, copy));
+      out.push(h('div', { cls: 'rc-row' }, h('span', { cls: 'rc-muted' }, `${r.address} 연결됨 (포트 ${r.port})`), disconnect));
+      return out;
+    }
+    let text = r.status === 'refused' ? RELAY_REASONS[r.reason ?? ''] ?? '중계 서버가 거절했습니다.' : r.status === 'retrying' ? '중계 서버 연결이 끊겨 다시 연결하는 중…' : '중계 서버에 연결하는 중…';
+    if (r.status !== 'refused' && r.reason && RELAY_REASONS[r.reason]) text = RELAY_REASONS[r.reason]!;
+    out.push(h('div', { cls: 'rc-row' }, h('span', { cls: 'rc-muted' }, `${r.address}: ${text}`), disconnect));
+    if (r.reason === 'version' && r.relay && r.app) {
+      out.push(
+        h(
+          'p',
+          { cls: 'rc-muted' },
+          compareVersions(r.app, r.relay) < 0
+            ? `새 버전 있음: 중계 서버 ${r.relay}, 이 프로그램 ${r.app}. 업데이트하면 다른 망 참여자를 받을 수 있습니다.`
+            : `중계 서버(${r.relay})가 이 프로그램(${r.app})보다 낮은 버전입니다. 중계 서버 관리자에게 업데이트를 요청하세요.`,
+        ),
+      );
+      out.push(h('p', { cls: 'rc-muted' }, '같은 망 참여자는 위의 직접 연결 링크로 계속 참여할 수 있습니다.'));
+    }
+    if (r.error && r.status !== 'connected') out.push(h('p', { cls: 'rc-muted' }, r.error));
+    return out;
   }
 }

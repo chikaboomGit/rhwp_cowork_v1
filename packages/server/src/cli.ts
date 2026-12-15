@@ -1,7 +1,7 @@
 // Standalone host for development and tests (the product runs inside Electron).
 //
 //   node packages/server/src/cli.ts <문서.hwp|hwpx|json> [--port 7700] [--editor dir] [--join dir]
-//        [--sessions dir] [--out dir] [--resume sessionDir] [--name 호스트]
+//        [--sessions dir] [--out dir] [--resume sessionDir] [--name 호스트] [--relay 10.0.0.5:7800]
 //   node packages/server/src/cli.ts --new <새 문서.hwpx>     start from rhwp's blank document
 
 import { readFileSync } from 'node:fs';
@@ -24,6 +24,7 @@ const { values, positionals } = parseArgs({
     new: { type: 'string' },
     name: { type: 'string', default: '호스트' },
     app: { type: 'string' },
+    relay: { type: 'string' },
   },
 });
 
@@ -43,6 +44,12 @@ const host = await startHost({
   appExePath: values.app ? resolve(values.app) : undefined,
   port: Number(values.port),
   hostName: values.name,
+  appVersion: (JSON.parse(readFileSync(join(repo, 'packages/desktop/package.json'), 'utf8')) as { version: string }).version,
+  relay: values.relay,
+  onRelay: (r) => {
+    if (r.url) console.log(`중계 링크:   ${r.url}`);
+    else if (r.status === 'refused') console.log(`중계 서버가 거절했습니다: ${r.reason}${r.relay ? ` (중계 서버 ${r.relay})` : ''}`);
+  },
   log: (line) => console.log(`[${new Date().toLocaleTimeString()}] ${line}`),
 });
 

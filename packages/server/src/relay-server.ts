@@ -1,0 +1,925 @@
+// Relay server ("우체부", docs/relay-server.md): joins hosts and participants on different networks.
+//
+//   control port (7800)   GET /tunnel (WebSocket)  a host registers and keeps its tunnel open
+//                         GET /relay/version        {app, exe}: the relay's version (update checks)
+//                         GET /relay/app            the relay's own exe (updates, "전용 프로그램 받기")
+//   session ports (7801-7899, one per registered host)
+//                         the join page and the editor from the relay's own hash-checked files,
+//                         GET /api/invite/<token> and POST /api/join through the tunnel (answers checked
+//                         against a schema and rebuilt), GET /ws (hello, then sealed binary frames only)
+//
+// Nothing else passes: /host, /api/admin, other paths and methods are refused here, without asking
+// the host. Under the default "same" version policy only hosts of the relay's own version register,
+// so the editor the relay serves speaks the host's protocol; the host never sends files.
+
+import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
+import { extname } from 'node:path';
+import type { Duplex } from 'node:stream';
+import { WebSocketServer, type RawData, type WebSocket } from 'ws';
+import {
+  checkInviteBody,
+  checkJoinBody,
+  CLOSE_BAD_HELLO,
+  CLOSE_BAD_KEY,
+  CLOSE_TRY_AGAIN,
+  decodeTunnel,
+  decodeWsMsg,
+  encodeTunnel,
+  encodeWsMsg,
+  ipAllowed,
+  isHelloMessage,
+  isSealedMessage,
+  jsonBytes,
+  MAX_JOIN_BODY,
+  parseApiResult,
+  parseJsonObject,
+  parseRegister,
+  pickCookie,
+  RELAY_MAX_TUNNEL_FRAME,
+  RELAY_MAX_WS_MESSAGE,
+  relayCloseCode,
+  relayRoute,
+  sessionCookieHeader,
+  TUN_API,
+  TUN_API_RESULT,
+  TUN_ASSIGNED,
+  TUN_REFUSED,
+  TUN_REGISTER,
+  TUN_WS_ACCEPT,
+  TUN_WS_CLOSE,
+  TUN_WS_MSG,
+  TUN_WS_OPEN,
+  TUN_WS_REFUSE,
+  type AssignedMsg,
+  type Cidr,
+  type PortRange,
+  type RefusedMsg,
+  type RelayRoute,
+  type VersionPolicy,
+} from '../../protocol/src/index.ts';
+import { manifestPath, verifyFiles, type Manifest, type ManifestRoots } from './asset-manifest.ts';
+import { EDITOR_CSP, JOIN_CSP, safeJoin, TYPES } from './http.ts';
+import type { ManifestSource } from './manifest-source.ts';
+
+export interface RelayServerOptions {
+  /** Control port: hosts register here (default 7800). */
+  port: number;
+  /** One port per session (default 7801-7899). */
+  ports: PortRange;
+  bind?: string;
+  /** The relay's own app version. */
+  app: string;
+  /** "same" (default): only hosts of the relay's version. */
+  policy?: VersionPolicy;
+  /** The relay's own editor build and join page. */
+  roots: ManifestRoots;
+  /**
+   * Hash list of the relay's own files (packaged exe). When given, the files are checked at start
+   * (the relay refuses to start when one differs) and only listed files are served.
+   */
+  manifest?: Manifest | null;
+  /** The relay's own exe (offered at /relay/app and /download/app once its hash is confirmed). */
+  exePath?: string;
+  /** Trust server lookups (the exe hash of the relay's version). */
+  source?: ManifestSource;
+  allowHosts?: Cidr[];
+  allowClients?: Cidr[];
+  maxSessionsPerHost?: number;
+  /** Registration attempts per host address and minute. */
+  registerPerMinute?: number;
+  /** How long a port waits for its host to reconnect. */
+  graceMs?: number;
+  /** Connections at one time per participant address / per session port. */
+  maxConnsPerIp?: number;
+  maxConnsPerPort?: number;
+  /** API requests (invite, join) per participant address and minute. */
+  apiPerMinute?: number;
+  /** How long an address stays blocked after misbehaving. */
+  banMs?: number;
+  heartbeatMs?: number;
+  /** Time a host has to answer an API request or a WebSocket open. */
+  answerMs?: number;
+  log?: (line: string) => void;
+}
+
+/** The relay's own exe as checked against the trust server: only a confirmed exe is offered. */
+export type ExeState = 'none' | 'checking' | 'unverified' | 'verified' | 'mismatch';
+
+const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
+
+function send(res: ServerResponse, status: number, body: string, type = 'text/plain; charset=utf-8', extra: Record<string, string> = {}): void {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', ...SECURITY_HEADERS, ...extra });
+  res.end(body);
+}
+
+function json(res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void {
+  send(res, status, JSON.stringify(body), 'application/json; charset=utf-8', extra);
+}
+
+function redirect(res: ServerResponse, location: string): void {
+  res.writeHead(302, { Location: location, 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
+  res.end();
+}
+
+function ipOf(socket: { remoteAddress?: string }): string {
+  return (socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+}
+
+function rejectUpgrade(socket: Duplex, code: number, text: string): void {
+  socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.destroy();
+}
+
+function toBytes(data: RawData): Uint8Array {
+  if (Array.isArray(data)) return new Uint8Array(Buffer.concat(data));
+  return data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+}
+
+/** Sliding one-minute counter per key. */
+class RateLimit {
+  private hits = new Map<string, number[]>();
+  private perMinute: number;
+  private now: () => number;
+  constructor(perMinute: number, now: () => number = Date.now) {
+    this.perMinute = perMinute;
+    this.now = now;
+  }
+  allow(key: string): boolean {
+    const t = this.now();
+    const recent = (this.hits.get(key) ?? []).filter((x) => t - x < 60_000);
+    if (recent.length >= this.perMinute) {
+      this.hits.set(key, recent);
+      return false;
+    }
+    recent.push(t);
+    this.hits.set(key, recent);
+    return true;
+  }
+}
+
+interface PendingApi {
+  res: ServerResponse;
+  route: 'invite' | 'join';
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface RelayedWs {
+  ws: WebSocket | null;
+  /** Upgrade waiting for the host's accept / refuse. */
+  pending?: { req: IncomingMessage; socket: Duplex; head: Buffer; timer: ReturnType<typeof setTimeout> };
+  fromClientHello: boolean;
+  fromHostHello: boolean;
+  ip: string;
+}
+
+/** One registered host: its session port and its tunnel. */
+class RelaySession {
+  readonly server: Server;
+  private wss: WebSocketServer;
+  tunnel: WebSocket | null = null;
+  graceTimer: ReturnType<typeof setTimeout> | null = null;
+  private nextId = 1;
+  private apis = new Map<number, PendingApi>();
+  private conns = new Map<number, RelayedWs>();
+  private sockets = new Set<Socket>();
+  private perIp = new Map<string, number>();
+  private apiRate: RateLimit;
+  private alive = new WeakMap<WebSocket, boolean>();
+  private heartbeat: ReturnType<typeof setInterval>;
+  closed = false;
+  private relay: RelayServer;
+  readonly port: number;
+  readonly hostIp: string;
+  readonly app: string;
+  readonly cookieName: string;
+  readonly resume: string;
+
+  constructor(relay: RelayServer, port: number, hostIp: string, app: string, cookieName: string, resume: string) {
+    this.relay = relay;
+    this.port = port;
+    this.hostIp = hostIp;
+    this.app = app;
+    this.cookieName = cookieName;
+    this.resume = resume;
+    const o = relay.opts;
+    this.apiRate = new RateLimit(o.apiPerMinute ?? 120);
+    this.server = createServer({ maxHeaderSize: 8192 }, (req, res) => this.request(req, res));
+    this.server.headersTimeout = 10_000;
+    this.server.requestTimeout = 30_000;
+    this.server.keepAliveTimeout = 5_000;
+    this.server.on('connection', (socket: Socket) => this.accept(socket));
+    this.server.on('clientError', (err: NodeJS.ErrnoException, socket: Duplex) => {
+      // oversized headers (431), slow or malformed requests: answer briefly and drop
+      const code = err.code === 'HPE_HEADER_OVERFLOW' ? '431 Request Header Fields Too Large' : err.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? '408 Request Timeout' : '400 Bad Request';
+      if ((socket as Socket).writable) socket.end(`HTTP/1.1 ${code}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      else socket.destroy();
+    });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: RELAY_MAX_WS_MESSAGE, perMessageDeflate: false });
+    this.server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head));
+    this.heartbeat = setInterval(() => this.beat(), o.heartbeatMs ?? 30_000);
+    this.heartbeat.unref?.();
+  }
+
+  listen(): Promise<void> {
+    return new Promise((ok, fail) => {
+      this.server.once('error', fail);
+      this.server.listen(this.port, this.relay.opts.bind ?? '0.0.0.0', () => {
+        this.server.off('error', fail);
+        ok();
+      });
+    });
+  }
+
+  get participants(): number {
+    return [...this.conns.values()].filter((c) => c.ws).length;
+  }
+
+  // ------------------------------------------------------------ tunnel side
+
+  attachTunnel(ws: WebSocket): void {
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    this.graceTimer = null;
+    this.tunnel = ws;
+    ws.on('message', (data: RawData, isBinary: boolean) => {
+      if (this.tunnel !== ws) return;
+      const f = isBinary ? decodeTunnel(toBytes(data)) : null;
+      if (!f) return this.misbehaved('bad tunnel frame');
+      this.fromHost(f.type, f.id, f.payload);
+    });
+    ws.on('close', () => {
+      if (this.tunnel === ws) this.hostAway();
+    });
+  }
+
+  /** The tunnel dropped: keep the port for the grace period so the links stay valid. */
+  private hostAway(): void {
+    this.tunnel = null;
+    for (const [id, p] of this.apis) {
+      clearTimeout(p.timer);
+      json(p.res, 503, { ok: false, reason: 'host-away' });
+      this.apis.delete(id);
+    }
+    for (const id of [...this.conns.keys()]) this.dropConn(id, CLOSE_TRY_AGAIN, 'host away', false);
+    if (this.closed) return;
+    this.relay.log(`host ${this.hostIp} away from port ${this.port}`);
+    this.graceTimer = setTimeout(() => this.relay.endSession(this, 'host did not come back'), this.relay.opts.graceMs ?? 120_000);
+    this.graceTimer.unref?.();
+  }
+
+  private toHost(type: number, id: number, payload?: Uint8Array): boolean {
+    if (!this.tunnel || this.tunnel.readyState !== this.tunnel.OPEN) return false;
+    this.tunnel.send(encodeTunnel(type, id, payload), { binary: true });
+    return true;
+  }
+
+  /** The host broke the rules: block its address, drop the tunnel and give the port back. */
+  misbehaved(why: string): void {
+    this.relay.ban(this.hostIp, `host ${why}`);
+    this.tunnel?.terminate();
+    this.relay.endSession(this, `host misbehaved: ${why}`);
+  }
+
+  private fromHost(type: number, id: number, payload: Uint8Array): void {
+    switch (type) {
+      case TUN_API_RESULT: {
+        const p = this.apis.get(id);
+        if (!p) return;
+        this.apis.delete(id);
+        clearTimeout(p.timer);
+        const r = parseApiResult(parseJsonObject(payload));
+        if (!r) {
+          send(p.res, 502, 'bad answer');
+          return this.misbehaved('sent a malformed API answer');
+        }
+        if (p.route === 'invite') {
+          const body = checkInviteBody(r.body, this.relay.exeOffered);
+          if (!body || r.setCookie) {
+            send(p.res, 502, 'bad answer');
+            return this.misbehaved('sent an invite answer outside the schema');
+          }
+          return json(p.res, r.status, body);
+        }
+        const body = checkJoinBody(r.body, Boolean(r.setCookie));
+        if (!body) {
+          send(p.res, 502, 'bad answer');
+          return this.misbehaved('sent a join answer outside the schema');
+        }
+        return json(p.res, r.status, body, r.setCookie ? { 'Set-Cookie': sessionCookieHeader(this.cookieName, r.setCookie) } : {});
+      }
+      case TUN_WS_ACCEPT:
+      case TUN_WS_REFUSE: {
+        const c = this.conns.get(id);
+        if (!c?.pending) return;
+        const { req, socket, head, timer } = c.pending;
+        clearTimeout(timer);
+        c.pending = undefined;
+        if (type === TUN_WS_REFUSE) {
+          this.conns.delete(id);
+          return rejectUpgrade(socket, 401, 'Unauthorized');
+        }
+        this.wss.handleUpgrade(req, socket, head, (ws) => this.clientOpen(id, c, ws));
+        return;
+      }
+      case TUN_WS_MSG: {
+        const c = this.conns.get(id);
+        const m = decodeWsMsg(payload);
+        if (!m) return this.misbehaved('sent a malformed WebSocket message');
+        if (!c?.ws || c.ws.readyState !== c.ws.OPEN) return;
+        const ok = c.fromHostHello ? isSealedMessage(m.binary, m.data) : isHelloMessage(m.binary, m.data);
+        if (!ok) return this.misbehaved('sent a WebSocket message that is not a hello or a sealed frame');
+        c.fromHostHello = true;
+        if (c.ws.bufferedAmount > 128 * 1024 * 1024) {
+          this.relay.log(`closing slow participant ${c.ip} on port ${this.port}`);
+          return this.dropConn(id, CLOSE_TRY_AGAIN, 'slow', true);
+        }
+        c.ws.send(m.data, { binary: m.binary });
+        return;
+      }
+      case TUN_WS_CLOSE: {
+        const o = parseJsonObject(payload);
+        const c = this.conns.get(id);
+        if (!c) return;
+        this.conns.delete(id);
+        if (c.pending) {
+          clearTimeout(c.pending.timer);
+          rejectUpgrade(c.pending.socket, 401, 'Unauthorized');
+        }
+        c.ws?.close(relayCloseCode(o?.code), 'host');
+        return;
+      }
+      default:
+        this.misbehaved(`sent tunnel frame type ${type}`);
+    }
+  }
+
+  // -------------------------------------------------------- participant side
+
+  private accept(socket: Socket): void {
+    const ip = ipOf(socket);
+    const o = this.relay.opts;
+    const n = (this.perIp.get(ip) ?? 0) + 1;
+    if (!ipAllowed(ip, o.allowClients ?? []) || this.relay.banned(ip) || n > (o.maxConnsPerIp ?? 20) || this.sockets.size >= (o.maxConnsPerPort ?? 200)) {
+      socket.destroy();
+      return;
+    }
+    this.perIp.set(ip, n);
+    this.sockets.add(socket);
+    socket.on('close', () => {
+      this.sockets.delete(socket);
+      const left = (this.perIp.get(ip) ?? 1) - 1;
+      if (left > 0) this.perIp.set(ip, left);
+      else this.perIp.delete(ip);
+    });
+  }
+
+  private request(req: IncomingMessage, res: ServerResponse): void {
+    const ip = ipOf(req.socket);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://relay');
+    } catch {
+      return send(res, 400, 'bad request');
+    }
+    const method = req.method ?? 'GET';
+    const route = relayRoute(method, url.pathname);
+    if (!route) {
+      req.resume();
+      return send(res, method === 'GET' || method === 'POST' ? 404 : 405, 'not found');
+    }
+    const cookie = pickCookie(req.headers.cookie, this.cookieName);
+    switch (route.t) {
+      case 'join-page':
+        if (cookie && (url.pathname === '/' || url.pathname === '/index.html')) return redirect(res, '/edit/');
+        this.relay.serveOwn(res, 'join', 'index.html', JOIN_CSP, 'no-store');
+        return;
+      case 'join-file':
+        this.relay.serveOwn(res, 'join', route.file, JOIN_CSP, 'no-store');
+        return;
+      case 'edit':
+        return this.serveEditor(res, route, Boolean(cookie), url.pathname);
+      case 'version':
+        return this.relay.version(res);
+      case 'app':
+        return this.relay.serveExe(req, res);
+      case 'invite':
+      case 'join':
+        return void this.api(req, res, route.t, ip, cookie, url.pathname);
+    }
+  }
+
+  private serveEditor(res: ServerResponse, route: Extract<RelayRoute, { t: 'edit' }>, signedIn: boolean, path: string): void {
+    if (!signedIn) return redirect(res, '/');
+    if (path === '/edit') return redirect(res, '/edit/');
+    const rel = route.file || 'index.html';
+    const cache = rel.startsWith('assets/') ? 'private, max-age=31536000, immutable' : 'no-cache';
+    if (this.relay.serveOwn(res, 'edit', rel, rel.endsWith('.html') ? EDITOR_CSP : undefined, cache, true)) return;
+    // client-side routes fall back to the editor page
+    if (!extname(rel) && this.relay.serveOwn(res, 'edit', 'index.html', EDITOR_CSP, 'no-cache', true)) return;
+    send(res, 404, 'not found');
+  }
+
+  private async api(req: IncomingMessage, res: ServerResponse, route: 'invite' | 'join', ip: string, cookie: string | null, path: string): Promise<void> {
+    if (!this.apiRate.allow(ip)) {
+      req.resume();
+      this.relay.strike(ip, 'too many requests');
+      return json(res, 429, { ok: false, reason: 'rate-limited' });
+    }
+    let body: string | undefined;
+    if (route === 'join') {
+      if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) {
+        req.resume();
+        return json(res, 415, { ok: false, reason: 'bad-request' });
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      try {
+        for await (const chunk of req) {
+          size += (chunk as Buffer).length;
+          if (size > MAX_JOIN_BODY) {
+            this.relay.strike(ip, 'oversized join');
+            return json(res, 413, { ok: false, reason: 'bad-request' }, { Connection: 'close' });
+          }
+          chunks.push(chunk as Buffer);
+        }
+        body = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+      } catch {
+        return json(res, 400, { ok: false, reason: 'bad-request' });
+      }
+    } else {
+      req.resume();
+    }
+    if (!this.tunnel) return json(res, 503, { ok: false, reason: 'host-away' });
+    const id = this.nextId++;
+    const timer = setTimeout(() => {
+      if (this.apis.delete(id)) json(res, 504, { ok: false, reason: 'host-timeout' });
+    }, this.relay.opts.answerMs ?? 10_000);
+    timer.unref?.();
+    this.apis.set(id, { res, route, timer });
+    res.on('close', () => {
+      if (this.apis.get(id)?.res === res && !res.writableEnded) {
+        clearTimeout(timer);
+        this.apis.delete(id);
+      }
+    });
+    this.toHost(TUN_API, id, jsonBytes({ method: route === 'join' ? 'POST' : 'GET', path, ip, ...(cookie ? { cookie } : {}), ...(body !== undefined ? { body } : {}) }));
+  }
+
+  private upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const ip = ipOf(req.socket);
+    let path = '';
+    try {
+      path = new URL(req.url ?? '/', 'http://relay').pathname;
+    } catch {
+      /* refused below */
+    }
+    if (path !== '/ws') return rejectUpgrade(socket, 404, 'Not Found');
+    const origin = req.headers.origin;
+    if (!origin || origin !== `http://${req.headers.host}`) return rejectUpgrade(socket, 403, 'Forbidden');
+    const cookie = pickCookie(req.headers.cookie, this.cookieName);
+    if (!cookie) return rejectUpgrade(socket, 401, 'Unauthorized');
+    if (!this.tunnel) return rejectUpgrade(socket, 503, 'Service Unavailable');
+    const id = this.nextId++;
+    const timer = setTimeout(() => {
+      if (this.conns.get(id)?.pending) {
+        this.conns.delete(id);
+        rejectUpgrade(socket, 504, 'Gateway Timeout');
+      }
+    }, this.relay.opts.answerMs ?? 10_000);
+    timer.unref?.();
+    this.conns.set(id, { ws: null, pending: { req, socket, head, timer }, fromClientHello: false, fromHostHello: false, ip });
+    socket.on('error', () => undefined);
+    this.toHost(TUN_WS_OPEN, id, jsonBytes({ cookie, ip }));
+  }
+
+  private clientOpen(id: number, c: RelayedWs, ws: WebSocket): void {
+    if (this.conns.get(id) !== c || !this.tunnel) {
+      ws.close(CLOSE_TRY_AGAIN, 'host away');
+      return;
+    }
+    c.ws = ws;
+    this.alive.set(ws, true);
+    ws.on('pong', () => this.alive.set(ws, true));
+    ws.on('message', (data: RawData, isBinary: boolean) => {
+      const bytes = toBytes(data);
+      if (!c.fromClientHello) {
+        if (!isHelloMessage(isBinary, bytes)) {
+          this.relay.strike(c.ip, 'bad hello');
+          return this.dropConn(id, CLOSE_BAD_HELLO, 'bad hello', true);
+        }
+        c.fromClientHello = true;
+      } else if (!isSealedMessage(isBinary, bytes)) {
+        this.relay.strike(c.ip, 'unsealed frame');
+        return this.dropConn(id, CLOSE_BAD_KEY, 'plain message', true);
+      }
+      if (this.tunnel && this.tunnel.bufferedAmount > 256 * 1024 * 1024) return this.dropConn(id, CLOSE_TRY_AGAIN, 'busy', true);
+      this.toHost(TUN_WS_MSG, id, encodeWsMsg(isBinary, bytes));
+    });
+    ws.on('close', (code: number) => {
+      if (this.conns.get(id) !== c) return;
+      this.conns.delete(id);
+      this.toHost(TUN_WS_CLOSE, id, jsonBytes({ code: relayCloseCode(code) }));
+    });
+    ws.on('error', () => ws.terminate());
+  }
+
+  /** Close one participant connection (telling the host when `tell`). */
+  private dropConn(id: number, code: number, why: string, tell: boolean): void {
+    const c = this.conns.get(id);
+    if (!c) return;
+    this.conns.delete(id);
+    if (c.pending) {
+      clearTimeout(c.pending.timer);
+      rejectUpgrade(c.pending.socket, 503, 'Service Unavailable');
+    }
+    c.ws?.close(code, why);
+    if (tell) this.toHost(TUN_WS_CLOSE, id, jsonBytes({ code }));
+  }
+
+  private beat(): void {
+    for (const ws of this.wss.clients) {
+      if (this.alive.get(ws) === false) {
+        ws.terminate();
+        continue;
+      }
+      this.alive.set(ws, false);
+      ws.ping();
+    }
+  }
+
+  close(): Promise<void> {
+    this.closed = true;
+    clearInterval(this.heartbeat);
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    for (const id of [...this.conns.keys()]) this.dropConn(id, 1001, 'relay closing', false);
+    for (const [, p] of this.apis) {
+      clearTimeout(p.timer);
+      json(p.res, 503, { ok: false, reason: 'host-away' });
+    }
+    this.apis.clear();
+    for (const ws of this.wss.clients) ws.terminate();
+    this.tunnel?.close(1001, 'session ended');
+    return new Promise((r) => {
+      this.server.close(() => r());
+      this.server.closeAllConnections?.();
+    });
+  }
+}
+
+export interface RelaySessionInfo {
+  port: number;
+  hostIp: string;
+  app: string;
+  connected: boolean;
+  participants: number;
+}
+
+export class RelayServer {
+  readonly opts: RelayServerOptions;
+  private control: Server;
+  private tunnels: WebSocketServer;
+  private sessions = new Map<number, RelaySession>();
+  private registerRate: RateLimit;
+  private bans = new Map<string, number>();
+  private strikes = new Map<string, number[]>();
+  private downloads = new Set<string>();
+  private exeCheck: ReturnType<typeof setTimeout> | null = null;
+  exeState: ExeState = 'none';
+  private onChange = new Set<() => void>();
+
+  constructor(opts: RelayServerOptions) {
+    this.opts = opts;
+    this.registerRate = new RateLimit(opts.registerPerMinute ?? 5);
+    this.control = createServer({ maxHeaderSize: 8192 }, (req, res) => this.controlRequest(req, res));
+    this.control.headersTimeout = 10_000;
+    this.control.requestTimeout = 30_000;
+    this.control.keepAliveTimeout = 5_000;
+    this.tunnels = new WebSocketServer({ noServer: true, maxPayload: RELAY_MAX_TUNNEL_FRAME, perMessageDeflate: false });
+    this.control.on('upgrade', (req, socket, head) => this.tunnelUpgrade(req, socket, head));
+    this.control.on('clientError', (_err, socket: Duplex) => socket.destroy());
+  }
+
+  log(line: string): void {
+    this.opts.log?.(line);
+  }
+
+  /** Called whenever sessions change (tray tooltip). */
+  watch(fn: () => void): () => void {
+    this.onChange.add(fn);
+    return () => this.onChange.delete(fn);
+  }
+
+  private changed(): void {
+    for (const fn of this.onChange) fn();
+  }
+
+  get policy(): VersionPolicy {
+    return this.opts.policy ?? 'same';
+  }
+
+  /** Check the relay's own files, then listen on the control port. */
+  async start(): Promise<void> {
+    if (this.opts.manifest) {
+      if (this.opts.manifest.app !== this.opts.app) throw new Error(`중계 서버 파일 목록의 버전(${this.opts.manifest.app})이 프로그램 버전(${this.opts.app})과 다릅니다.`);
+      const bad = await verifyFiles(this.opts.manifest, this.opts.roots);
+      if (bad.length) throw new Error(`중계 서버 프로그램 파일이 손상되었거나 바뀌었습니다: ${bad.slice(0, 3).join(', ')}${bad.length > 3 ? ` 외 ${bad.length - 3}개` : ''}`);
+    } else {
+      this.log('no hash list of the relay files (development run): files are served without the check');
+    }
+    await new Promise<void>((ok, fail) => {
+      this.control.once('error', fail);
+      this.control.listen(this.opts.port, this.opts.bind ?? '0.0.0.0', () => {
+        this.control.off('error', fail);
+        ok();
+      });
+    });
+    void this.checkExe();
+    this.log(`relay ${this.opts.app} on port ${this.opts.port}, sessions on ${this.opts.ports.from}-${this.opts.ports.to} (${this.policy})`);
+  }
+
+  /** Compare the relay's own exe with the trust server's hash; retried while the trust server is away. */
+  private async checkExe(): Promise<void> {
+    const exe = this.opts.exePath;
+    if (!exe || !existsSync(exe)) {
+      this.exeState = 'none';
+      return;
+    }
+    if (!this.opts.source) {
+      this.exeState = 'unverified';
+      return;
+    }
+    this.exeState = 'checking';
+    const found = await this.opts.source.get(this.opts.app);
+    if (!found.ok || !found.manifest.exe) {
+      this.exeState = 'unverified';
+      this.log(`relay exe not confirmed (${found.ok ? 'no exe hash in the manifest' : found.error}); updates are not offered`);
+      this.exeCheck = setTimeout(() => void this.checkExe(), 5 * 60_000);
+      this.exeCheck.unref?.();
+      return;
+    }
+    const want = found.manifest.exe;
+    const h = createHash('sha256');
+    let size = 0;
+    await new Promise<void>((ok, fail) =>
+      createReadStream(exe)
+        .on('data', (c) => {
+          size += (c as Buffer).length;
+          h.update(c as Buffer);
+        })
+        .on('error', fail)
+        .on('end', () => ok()),
+    ).catch(() => undefined);
+    this.exeState = size === want.size && h.digest('hex') === want.sha256 ? 'verified' : 'mismatch';
+    this.log(`relay exe ${this.exeState === 'verified' ? 'confirmed by the trust server' : 'DIFFERS from the trust server hash: not offered'}`);
+  }
+
+  /** The relay offers its exe only once the trust server confirmed it. */
+  get exeOffered(): boolean {
+    return this.exeState === 'verified';
+  }
+
+  version(res: ServerResponse): void {
+    json(res, 200, { app: this.opts.app, exe: this.exeOffered });
+  }
+
+  serveExe(req: IncomingMessage, res: ServerResponse): void {
+    const ip = ipOf(req.socket);
+    const exe = this.opts.exePath;
+    if (!this.exeOffered || !exe) return send(res, 404, '전용 프로그램 파일이 없습니다.');
+    if (this.downloads.has(ip)) return send(res, 429, '이미 내려받는 중입니다.');
+    this.downloads.add(ip);
+    const st = statSync(exe);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(st.size),
+      'Content-Disposition': 'attachment; filename="rhwp-cowork.exe"',
+      'Cache-Control': 'no-store',
+      ...SECURITY_HEADERS,
+    });
+    const stream = createReadStream(exe);
+    res.on('close', () => {
+      this.downloads.delete(ip);
+      stream.destroy();
+    });
+    stream.pipe(res);
+  }
+
+  /** Serve one of the relay's own files (only listed ones when there is a manifest). */
+  serveOwn(res: ServerResponse, root: 'edit' | 'join', rel: string, csp: string | undefined, cache: string, quiet = false): boolean {
+    const m = this.opts.manifest;
+    let path: string | null;
+    if (m) {
+      const key = `${root}/${rel}`;
+      path = m.files[key] ? manifestPath(this.opts.roots, key) : null;
+    } else {
+      path = safeJoin(root === 'edit' ? this.opts.roots.edit : this.opts.roots.join, rel);
+    }
+    let size = -1;
+    try {
+      if (path) {
+        const st = statSync(path);
+        if (st.isFile()) size = st.size;
+      }
+    } catch {
+      size = -1;
+    }
+    if (!path || size < 0) {
+      if (!quiet) send(res, 404, 'not found');
+      return false;
+    }
+    res.writeHead(200, {
+      'Content-Type': TYPES[extname(path).toLowerCase()] ?? 'application/octet-stream',
+      'Content-Length': String(size),
+      'Cache-Control': cache,
+      ...SECURITY_HEADERS,
+      ...(csp ? { 'Content-Security-Policy': csp } : {}),
+    });
+    createReadStream(path).pipe(res);
+    return true;
+  }
+
+  // ------------------------------------------------------------- blocking
+
+  banned(ip: string): boolean {
+    const until = this.bans.get(ip);
+    if (until === undefined) return false;
+    if (Date.now() < until) return true;
+    this.bans.delete(ip);
+    return false;
+  }
+
+  ban(ip: string, why: string): void {
+    this.bans.set(ip, Date.now() + (this.opts.banMs ?? 30 * 60_000));
+    this.log(`blocked ${ip}: ${why}`);
+  }
+
+  /** A participant broke a rule: ten strikes in ten minutes block the address. */
+  strike(ip: string, why: string): void {
+    const t = Date.now();
+    const list = (this.strikes.get(ip) ?? []).filter((x) => t - x < 10 * 60_000);
+    list.push(t);
+    this.strikes.set(ip, list);
+    if (list.length >= 10) {
+      this.strikes.delete(ip);
+      this.ban(ip, `repeated: ${why}`);
+    }
+  }
+
+  // ------------------------------------------------------------- control
+
+  private controlRequest(req: IncomingMessage, res: ServerResponse): void {
+    let path = '';
+    try {
+      path = new URL(req.url ?? '/', 'http://relay').pathname;
+    } catch {
+      return send(res, 400, 'bad request');
+    }
+    if (req.method !== 'GET') return send(res, 405, 'method not allowed');
+    if (path === '/relay/version') return this.version(res);
+    if (path === '/relay/app') return this.serveExe(req, res);
+    if (path === '/') return send(res, 200, `rhwp 공동편집 중계 서버 ${this.opts.app} (세션 ${this.sessions.size}개)`);
+    send(res, 404, 'not found');
+  }
+
+  private tunnelUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const ip = ipOf(req.socket);
+    let path = '';
+    try {
+      path = new URL(req.url ?? '/', 'http://relay').pathname;
+    } catch {
+      /* refused below */
+    }
+    if (path !== '/tunnel') return rejectUpgrade(socket, 404, 'Not Found');
+    if (!ipAllowed(ip, this.opts.allowHosts ?? []) || this.banned(ip)) return rejectUpgrade(socket, 403, 'Forbidden');
+    if (!this.registerRate.allow(ip)) return rejectUpgrade(socket, 429, 'Too Many Requests');
+    this.tunnels.handleUpgrade(req, socket, head, (ws) => this.tunnelOpen(ws, ip));
+  }
+
+  private refuse(ws: WebSocket, msg: RefusedMsg, why: string, ip: string): void {
+    this.log(`refused host ${ip}: ${why}`);
+    ws.send(encodeTunnel(TUN_REFUSED, 0, jsonBytes(msg)), { binary: true });
+    ws.close(1000, msg.reason);
+  }
+
+  private tunnelOpen(ws: WebSocket, ip: string): void {
+    let registered = false;
+    let alive = true;
+    ws.on('pong', () => (alive = true));
+    const ping = setInterval(() => {
+      if (!alive) return ws.terminate();
+      alive = false;
+      ws.ping();
+    }, this.opts.heartbeatMs ?? 20_000);
+    ping.unref?.();
+    ws.on('close', () => clearInterval(ping));
+    ws.on('error', () => ws.terminate());
+    const timer = setTimeout(() => {
+      if (!registered) ws.terminate();
+    }, 10_000);
+    timer.unref?.();
+    ws.once('message', (data: RawData, isBinary: boolean) => {
+      clearTimeout(timer);
+      const f = isBinary ? decodeTunnel(toBytes(data)) : null;
+      const reg = f?.type === TUN_REGISTER ? parseRegister(parseJsonObject(f.payload, 4096)) : null;
+      if (!reg) return this.refuse(ws, { reason: 'bad-request' }, 'bad registration', ip);
+      if (reg.app !== this.opts.app) {
+        // "verified" accepts other versions only once their files can be served checked; the
+        // relay serves its own files, so for now both policies need the relay's version.
+        return this.refuse(ws, { reason: 'version', relay: this.opts.app }, `version ${reg.app} (relay ${this.opts.app})`, ip);
+      }
+      void this.register(ws, ip, reg.app, reg.cookie, reg.resume).then((ok) => {
+        registered = ok;
+      });
+    });
+  }
+
+  private async register(ws: WebSocket, ip: string, app: string, cookie: string, resume?: string): Promise<boolean> {
+    if (resume) {
+      for (const s of this.sessions.values()) {
+        if (s.resume === resume && s.hostIp === ip && s.app === app && s.cookieName === cookie && !s.closed) {
+          s.tunnel?.terminate();
+          s.attachTunnel(ws);
+          this.assigned(ws, s);
+          this.log(`host ${ip} back on port ${s.port}`);
+          this.changed();
+          return true;
+        }
+      }
+    }
+    const mine = [...this.sessions.values()].filter((s) => s.hostIp === ip).length;
+    if (mine >= (this.opts.maxSessionsPerHost ?? 3)) {
+      this.refuse(ws, { reason: 'busy' }, `already ${mine} sessions`, ip);
+      return false;
+    }
+    for (let port = this.opts.ports.from; port <= this.opts.ports.to; port++) {
+      if (this.sessions.has(port) || port === this.opts.port) continue;
+      const s = new RelaySession(this, port, ip, app, cookie, randomBytes(18).toString('base64url'));
+      try {
+        await s.listen();
+      } catch {
+        await s.close();
+        continue; // in use by another program
+      }
+      if (ws.readyState !== ws.OPEN) {
+        await s.close();
+        return false;
+      }
+      this.sessions.set(port, s);
+      s.attachTunnel(ws);
+      this.assigned(ws, s);
+      this.log(`host ${ip} registered on port ${port}`);
+      this.changed();
+      return true;
+    }
+    this.refuse(ws, { reason: 'full' }, 'no free port', ip);
+    return false;
+  }
+
+  private assigned(ws: WebSocket, s: RelaySession): void {
+    const msg: AssignedMsg = { port: s.port, resume: s.resume, relay: this.opts.app, policy: this.policy };
+    ws.send(encodeTunnel(TUN_ASSIGNED, 0, jsonBytes(msg)), { binary: true });
+  }
+
+  endSession(s: RelaySession, why: string): void {
+    if (this.sessions.get(s.port) !== s) return;
+    this.sessions.delete(s.port);
+    this.log(`port ${s.port} closed: ${why}`);
+    void s.close();
+    this.changed();
+  }
+
+  /** The control port actually bound (the option may be 0 in tests). */
+  get controlPort(): number {
+    const a = this.control.address();
+    return typeof a === 'object' && a ? a.port : this.opts.port;
+  }
+
+  /** Drop a host's tunnel (it reconnects and keeps its port within the grace period). */
+  disconnectHost(port: number): boolean {
+    const s = this.sessions.get(port);
+    if (!s?.tunnel) return false;
+    s.tunnel.terminate();
+    return true;
+  }
+
+  list(): RelaySessionInfo[] {
+    return [...this.sessions.values()].map((s) => ({ port: s.port, hostIp: s.hostIp, app: s.app, connected: Boolean(s.tunnel), participants: s.participants }));
+  }
+
+  async close(): Promise<void> {
+    if (this.exeCheck) clearTimeout(this.exeCheck);
+    await Promise.all([...this.sessions.values()].map((s) => s.close()));
+    this.sessions.clear();
+    for (const ws of this.tunnels.clients) ws.terminate();
+    await new Promise<void>((r) => {
+      this.control.close(() => r());
+      this.control.closeAllConnections?.();
+    });
+  }
+}

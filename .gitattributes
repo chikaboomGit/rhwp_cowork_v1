@@ -1,0 +1,2 @@
+# cmd reads batch files line by line: keep CRLF (docs/relay-server.md)
+*.bat text eol=crlf

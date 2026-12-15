@@ -1,6 +1,8 @@
 // End-to-end co-editing check with real browsers (rhwp WASM + studio + cowork client).
 //
-//   node tests/e2e/coedit.e2e.ts [--headful] [--doc path.hwp]
+//   node tests/e2e/coedit.e2e.ts [--headful] [--doc path.hwp] [--blank] [--relay]
+//   --relay: a relay server in the middle (docs/relay-server.md); 김민수 and 박지훈 join through it,
+//            이영희 directly (P2P), all in one session
 //
 // Needs: packages/client/dist (npm run build:client) and a Chrome binary:
 //   CHROME=/path/to/chrome, or the chrome-headless-shell installed under .tools/browsers.
@@ -11,7 +13,7 @@ import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { startHost, type HostSession } from '../../packages/server/src/index.ts';
+import { RelayServer, startHost, type HostSession } from '../../packages/server/src/index.ts';
 
 const repo = resolve(import.meta.dirname, '..', '..');
 const { values } = parseArgs({
@@ -20,6 +22,8 @@ const { values } = parseArgs({
     doc: { type: 'string', default: join(repo, 'vendor/rhwp/template/blank-malgun.hwp') },
     // start from rhwp's blank document instead of a file ("빈 문서로 시작")
     blank: { type: 'boolean', default: false },
+    // participants join through a relay server (and one directly)
+    relay: { type: 'boolean', default: false },
   },
 });
 
@@ -187,8 +191,31 @@ async function main(): Promise<void> {
     hostName: '호스트',
     lanAddress: '127.0.0.1',
     hub: { compactAfterMs: 2_000 },
+    appVersion: '0.7.1',
   });
   const base = `http://127.0.0.1:${host.port}`;
+  let relay: RelayServer | null = null;
+  /** Where 김민수 and 박지훈 join: the relay's session port with --relay, else the host. */
+  let viaBase = base;
+  if (values.relay) {
+    const relayPort = 17800 + Math.floor(Math.random() * 1000) * 3;
+    relay = new RelayServer({
+      port: relayPort,
+      ports: { from: relayPort + 1, to: relayPort + 2 },
+      bind: '127.0.0.1',
+      app: '0.7.1',
+      roots: { edit: join(repo, 'packages/client/dist'), join: join(repo, 'packages/join-page') },
+      log: (line) => console.log(`  [relay] ${line}`),
+    });
+    await relay.start();
+    host.relay.connect(`127.0.0.1:${relayPort}`);
+    const st = await waitFor('relay connected', async () => {
+      const r = host.relay.state() as { status: string; port?: number };
+      return r.status === 'connected' ? r : null;
+    });
+    viaBase = `http://127.0.0.1:${st.port}`;
+    console.log(`✔ host registered on the relay (session port ${st.port})`);
+  }
   const browser = await puppeteer.launch({
     executablePath: findChrome(),
     headless: !values.headful,
@@ -202,7 +229,7 @@ async function main(): Promise<void> {
     await ready(h);
     console.log('✔ host editor loaded the shared document');
 
-    const kim = await joinPeer(browser, host, base, '김민수');
+    const kim = await joinPeer(browser, host, viaBase, '김민수');
     const lee = await joinPeer(browser, host, base, '이영희');
     peers.push(kim, lee);
     await Promise.all([ready(kim), ready(lee)]);
@@ -262,7 +289,7 @@ async function main(): Promise<void> {
     const kept = await kim.page.evaluate(() => [localStorage.getItem('rhwp-cowork-name'), localStorage.getItem('rhwp-cowork-color')]);
     assert.deepEqual(kept, ['김팀장', mixed]);
     const rejoin = await kim.page.browserContext().newPage();
-    await rejoin.goto(host.inviteUrl().replace(/^http:\/\/[^/]+/, base), { waitUntil: 'domcontentloaded' });
+    await rejoin.goto(host.inviteUrl().replace(/^http:\/\/[^/]+/, viaBase), { waitUntil: 'domcontentloaded' });
     await rejoin.waitForSelector('#form:not(.hidden)');
     await waitFor('saved name filled in', () => rejoin.evaluate(() => (document.getElementById('name') as HTMLInputElement).value === '김팀장'));
     await rejoin.close();
@@ -314,7 +341,7 @@ async function main(): Promise<void> {
     console.log('✔ authorship layer shared');
 
     // newcomer replays the log (or the compacted base) and matches
-    const park = await joinPeer(browser, host, base, '박지훈');
+    const park = await joinPeer(browser, host, viaBase, '박지훈');
     peers.push(park);
     await ready(park);
     assert.equal(await converge(peers), text);
@@ -542,6 +569,7 @@ async function main(): Promise<void> {
   } finally {
     await browser.close();
     await host.close();
+    await relay?.close();
     if (!failed) rmSync(root, { recursive: true, force: true });
   }
   process.exit(failed ? 1 : 0);

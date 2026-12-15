@@ -1,11 +1,36 @@
 #!/usr/bin/env bash
 # Build the single portable Windows exe (packages/desktop/release/rhwp-cowork.exe) on Linux.
 #   scripts/build-exe.sh            (expects vendor/rhwp/pkg from the WASM build)
-# Steps: editor bundle -> desktop bundle -> electron-builder (portable, x64) inside
-# the electronuserland/builder:wine image. Needs Docker and Node 24 (npm install done).
+#   scripts/build-exe.sh --dev      test build: version "<next>-dev" (scripts/dev-version.mjs). Use it
+#                                   whenever vendor/rhwp/pkg comes from the quick (no LTO) WASM build.
+#   scripts/build-exe.sh [--dev] --manifest-url <https://...>   another trust server ('' = none);
+#                                   default in scripts/trust.mjs (docs/relay-server.md)
+# Steps: editor bundle -> desktop bundle (+ trust server default) -> hash list of the served files ->
+# electron-builder (portable, x64) inside the electronuserland/builder:wine image -> trust server file
+# release/<version>.json (with the exe hash) and the relay launcher rhwp-cowork-relay.bat.
+# Needs Docker and Node 24 (npm install done).
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
+
+dev=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dev) dev=1 ;;
+    --manifest-url) [ $# -ge 2 ] || { echo "--manifest-url needs a value" >&2; exit 2; }; export RHWP_MANIFEST_URL="$2"; shift ;;
+    *) echo "usage: $0 [--dev] [--manifest-url <url>]" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+builder_args=""
+if [ "$dev" = 1 ]; then
+  version="$(node scripts/dev-version.mjs)"
+  builder_args="-c.extraMetadata.version=$version"
+  echo "development build: version $version"
+else
+  version="$(node -p "require('./packages/desktop/package.json').version")"
+fi
 
 if [ ! -f vendor/rhwp/pkg/rhwp_bg.wasm ]; then
   echo "vendor/rhwp/pkg is missing: build the WASM package first (see CLAUDE.md)" >&2
@@ -14,6 +39,7 @@ fi
 
 node scripts/build-client.mjs
 node scripts/build-desktop.mjs
+node scripts/build-manifest.mjs --app "$version"
 
 docker run --rm \
   -e ELECTRON_CACHE=/cache/electron \
@@ -22,8 +48,12 @@ docker run --rm \
   -v rhwp-cowork-builder-cache:/cache \
   -w /project/packages/desktop \
   electronuserland/builder:wine \
-  bash -ec "node /project/node_modules/electron-builder/cli.js --win portable --x64 --config electron-builder.yml --publish never; chown -R $(id -u):$(id -g) release"
+  bash -ec "node /project/node_modules/electron-builder/cli.js --win portable --x64 --config electron-builder.yml --publish never $builder_args; chown -R $(id -u):$(id -g) release"
 
 ls -l packages/desktop/release/*.exe
+cp packages/desktop/relay/rhwp-cowork-relay.bat packages/desktop/release/
+node scripts/build-manifest.mjs --app "$version" --exe packages/desktop/release/rhwp-cowork.exe
+node --input-type=module -e "import { trustConfig } from './scripts/trust.mjs'; const t = trustConfig(); console.log('trust server: ' + (t.manifestUrl || '(none: no update checks)') + (t.allowHttp ? ' (http allowed)' : ''))"
+echo "give packages/desktop/release/$version.json to the administrator to take in and upload to the trust server"
 # the host runs in Electron's Node (BoringSSL): check the encrypted WebSocket there, not only in plain Node
 scripts/electron-crypto-check.sh

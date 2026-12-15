@@ -16,7 +16,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build:client": "node scripts/build-client.mjs",
     "typecheck:client": "node scripts/build-client.mjs --typecheck",
-    "host": "node packages/server/src/cli.ts"
+    "host": "node packages/server/src/cli.ts",
+    "relay": "node packages/server/src/relay-cli.ts"
   },
   "devDependencies": {
     "typescript": "^5.9.0"

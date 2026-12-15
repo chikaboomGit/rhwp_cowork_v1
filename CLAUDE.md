@@ -42,20 +42,33 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   The PowerShell script stays ASCII (Korean text reaches it through environment variables) and must keep passing
   `tests/unit/hangul-import.test.ts` (fake Hangul, needs pwsh or Docker). It travels in the environment variable
   `RHWP_HANGUL_SCRIPT` (run by a one-line `-EncodedCommand`), since it no longer fits the command line.
+- Relay server ("우체부", `docs/relay-server.md`, `rhwp-cowork.exe --relay`, launched by `rhwp-cowork-relay.bat`): an allowlist
+  gateway, not a byte pipe. It forwards only `relayRoute()` (`packages/protocol/src/relay.ts`): its own hash-checked editor and
+  join page, the two join-page JSON calls (answers rebuilt by `checkInviteBody`/`checkJoinBody`, the cookie header built by the
+  relay) and `/ws` (hello, then sealed binary frames only). Never pass files, headers or executables from a host, never let a
+  relayed request reach `/host` or `/api/admin` (the host side calls `CoworkHttp.relayApi`/`attachRelayed`, never 127.0.0.1),
+  and keep `#k=` out of the relay. Default version policy `same` (only hosts of the relay's version; others are told to update);
+  `verified` is not implemented and refused. Direct (P2P) links stay as they are. Session cookies are named `rc_sid_<8 hex>`.
+- Trust server for hash lists (manifests): `https://otmgt.fss.or.kr/rhwp/manifests/<version>.json` (user decision 2026-12-15;
+  default in `scripts/trust.mjs`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
+  exe hash) for the administrator to take in and upload. Desktop updates (`updater.ts`) download from the relay, check against the
+  trust server's exe hash, save `rhwp-cowork-<version>.exe` next to the exe and offer [새 버전으로 열기]; an unconfirmed exe is
+  never kept or started, and the running exe is never replaced.
 
 ## Layout
 - `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.
-- `packages/server/` — HTTP/WebSocket hub (runs inside Electron main; also standalone Node for dev/tests).
+- `packages/server/` — HTTP/WebSocket hub (runs inside Electron main; also standalone Node for dev/tests); relay server
+  `relay-server.ts` + host side `relay-client.ts` + `relay-config.ts`, hash lists `asset-manifest.ts`, trust server `manifest-source.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
   `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`.
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,
-  Hangul import `hangul-import.ts`), bundled with esbuild
+  Hangul import `hangul-import.ts`, relay mode `--relay`, updates `updater.ts`, `relay/rhwp-cowork-relay.bat`), bundled with esbuild
   (`scripts/build-desktop.mjs`) and packaged as a portable exe: on Linux `scripts/build-exe.sh` (Docker `electronuserland/builder:wine`),
   on Windows `scripts/build-exe.ps1` (native, no Docker; Korean guide `docs/윈도우-빌드.md`).
 - `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.
-- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful] [--blank]` (needs the client build;
+- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful] [--blank] [--relay]` (needs the client build;
   Chrome from `$CHROME` or `.tools/browsers/chrome-headless-shell`; puppeteer-core from rhwp-studio's node_modules). Run it after
   any change to capture, catalog, gates, remote apply or the adapter; failures leave screenshots and print each client's state.
 - `docs/사용설명서.md` — Korean end-user manual; keep it in sync with UI texts and behaviour.
@@ -64,7 +77,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - Node 24+ is required. Unit tests: `npm test` (runs `node --test "tests/unit/**/*.test.ts"`).
 - Fetch upstream: `scripts/fetch-rhwp.sh` (build set) or `scripts/fetch-rhwp.sh --studio` (editor sources only).
   Windows: `powershell -ExecutionPolicy Bypass -File scripts\fetch-rhwp.ps1 [-Studio]`.
-- Windows exe without Docker: `powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 [-Wasm [-DevWasm]]`
+- Exes built with the quick (no LTO) WASM are test builds and carry the version `<next>-dev` (user decision 2026-12-15):
+  `scripts/build-exe.sh --dev`, `build-exe.ps1 -Dev` (implied by `-DevWasm`); `scripts/dev-version.mjs` computes it and
+  electron-builder gets it via `-c.extraMetadata.version`, so the `package.json` files keep the release version.
+- Windows exe without Docker: `powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 [-Wasm [-DevWasm]] [-Dev]`
   (needs Node 24, and for `-Wasm` rustup + `wasm-pack@0.15.0`; uses upstream's `scripts\wasm-pack-locked.ps1`).
   Keep the `.ps1` files ASCII only (Windows PowerShell 5.1 reads BOM-less scripts in the system code page) and pass
   native arguments without double quotes (5.1 strips them).
@@ -76,5 +92,8 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   Type-check: `npm run typecheck:client` (needs `vendor/rhwp/pkg`).
 - New HwpDocument methods after an rhwp upgrade: classify them in `packages/client/src/op-catalog.ts` (unknown mutations fall back to
   class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
-- Dev host: `npm run host -- <doc.hwp>` (serves `packages/client/dist`, prints host and invite URLs).
+- Dev host: `npm run host -- <doc.hwp> [--relay 127.0.0.1:7800]` (serves `packages/client/dist`, prints host and invite URLs).
+- Dev relay: `npm run relay -- [--port 7800] [--ports 7801-7899]` (serves `packages/client/dist` without a hash list).
+- `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json` and copies `rhwp-cowork-relay.bat`;
+  its last step (`electron-crypto-check.sh`) checks direct and relayed encrypted joins inside the packaged Electron.
 - A local Node 24 may live in the git-ignored `.tools/node/bin` (survives reboots, unlike temp dirs).

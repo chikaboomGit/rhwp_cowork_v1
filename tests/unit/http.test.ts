@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import WebSocket from 'ws';
-import { ClientChannel } from '../../packages/client/src/secure-channel.ts';
+import { secureSocket } from './helpers/secure-socket.ts';
 import {
   AUTH_TEXT,
   AUTHOR_COLORS,
@@ -23,52 +23,6 @@ import { startHost } from '../../packages/server/src/index.ts';
 
 const repo = resolve(import.meta.dirname, '../..');
 const HWP = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 5, 5, 5]);
-
-/** The editor's side of the encrypted WebSocket (session.ts), on top of the `ws` package. */
-function secureSocket(url: string, headers: Record<string, string>, key: Uint8Array) {
-  const ws = new WebSocket(url, { headers });
-  const cn = ClientChannel.nonce();
-  let channel: ClientChannel | null = null;
-  const texts: ServerMsg[] = [];
-  const frames: Uint8Array[] = [];
-  const plain: string[] = [];
-  let wake = () => {};
-  const closed = new Promise<number>((done) => ws.on('close', (code) => done(code)));
-  ws.on('open', () => ws.send(helloText(cn)));
-  ws.on('message', (data, isBinary) => {
-    const buf = new Uint8Array(data as Buffer);
-    if (!channel) {
-      channel = new ClientChannel(key, cn, parseHello(Buffer.from(buf).toString('utf8'))!);
-      ws.send(channel.seal(KIND_TEXT, new TextEncoder().encode(AUTH_TEXT)));
-      return;
-    }
-    if (!isBinary) plain.push(Buffer.from(buf).toString('utf8'));
-    else {
-      const m = channel.open(buf);
-      if (m.kind === KIND_BINARY) frames.push(m.payload);
-      else texts.push(JSON.parse(new TextDecoder().decode(m.payload)) as ServerMsg);
-    }
-    wake();
-  });
-  const until = <T>(f: () => T | undefined) =>
-    new Promise<T>((done) => {
-      const check = () => {
-        const v = f();
-        if (v !== undefined) done(v);
-      };
-      wake = check;
-      check();
-    });
-  return {
-    ws,
-    closed,
-    texts,
-    frames,
-    plain,
-    until,
-    send: (msg: unknown) => ws.send(channel!.seal(KIND_TEXT, new TextEncoder().encode(JSON.stringify(msg)))),
-  };
-}
 
 test('join page is plain ES5 (Internet Explorer 11)', () => {
   const src = readFileSync(join(repo, 'packages/join-page/join.js'), 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
@@ -136,7 +90,7 @@ test('join flow, editor gate, admin API and WebSocket handshake', async () => {
     r = await fetch(`${base}/api/join`, { method: 'POST', body: JSON.stringify({ token, name: '김민수' }) });
     assert.equal(r.status, 200);
     const cookie = (r.headers.get('set-cookie') ?? '').split(';')[0]!;
-    assert.match(cookie, /^rc_sid=/);
+    assert.match(cookie, /^rc_sid_[0-9a-f]{8}=/);
     assert.match(r.headers.get('set-cookie')!, /HttpOnly; SameSite=Strict/);
     assert.equal((await fetch(`${base}/api/join`, { method: 'POST', body: JSON.stringify({ token: 'bad', name: 'x' }) })).status, 403);
     // the colour saved by the join page is used when free

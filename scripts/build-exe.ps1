@@ -3,9 +3,13 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Wasm         # release build (hours)
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Wasm -DevWasm # quicker WASM, for testing
+#   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Dev          # reuse pkg, version <next>-dev
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1               # reuse vendor\rhwp\pkg
+#   ... -ManifestUrl https://host/path/   another trust server ('' = none); default in scripts\trust.mjs
 #
-# Steps: (optional) rhwp WASM -> editor bundle -> desktop bundle -> electron-builder (portable, x64).
+# Steps: (optional) rhwp WASM -> editor bundle -> desktop bundle (+ trust server default) -> hash list
+# of the served files -> electron-builder (portable, x64) -> trust server file release\<version>.json
+# (with the exe hash) and the relay launcher rhwp-cowork-relay.bat (docs/relay-server.md).
 # Needs: Node 24+, vendor\rhwp (scripts\fetch-rhwp.ps1); for -Wasm also rustup (the toolchain
 # pinned in vendor\rhwp\rust-toolchain.toml is installed on first use) and wasm-pack 0.15.0
 # (cargo install wasm-pack@0.15.0 --locked). The first run downloads npm packages, crates and
@@ -18,7 +22,14 @@ param(
     # Build the rhwp WASM package first (otherwise vendor\rhwp\pkg is reused when present).
     [switch]$Wasm,
     # With -Wasm: skip upstream's link-time optimisation (minutes instead of hours). Not for releases.
-    [switch]$DevWasm
+    # Implies -Dev.
+    [switch]$DevWasm,
+    # Test build: the exe reports version "<next>-dev" (scripts\dev-version.mjs). Use it whenever
+    # vendor\rhwp\pkg comes from a -DevWasm build.
+    [switch]$Dev,
+    # Trust server for manifests (docs/relay-server.md); '' builds without one.
+    [AllowEmptyString()]
+    [string]$ManifestUrl
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,13 +105,25 @@ if (-not (Test-Path -LiteralPath (Join-Path $root 'node_modules\electron-builder
 }
 
 # ---------------------------------------------------------------- bundles and exe
+$builderArgs = @()
+if ($PSBoundParameters.ContainsKey('ManifestUrl')) { $env:RHWP_MANIFEST_URL = $ManifestUrl }
+if ($Dev -or $DevWasm) {
+    $version = (& node (Join-Path $root 'scripts\dev-version.mjs')).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'scripts\dev-version.mjs failed' }
+    $builderArgs = @("-c.extraMetadata.version=$version")
+    Write-Host "==> development build: version $version"
+} else {
+    $version = (& node (Join-Path $root 'scripts\dev-version.mjs') --release).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'scripts\dev-version.mjs failed' }
+}
 Invoke-Checked 'editor bundle' { & node (Join-Path $root 'scripts\build-client.mjs') }
 Invoke-Checked 'desktop bundle' { & node (Join-Path $root 'scripts\build-desktop.mjs') }
+Invoke-Checked 'hash list (manifest)' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version }
 
 Push-Location $desktop
 try {
     Invoke-Checked 'electron-builder (portable exe)' {
-        & node (Join-Path $root 'node_modules\electron-builder\cli.js') --win portable --x64 --config electron-builder.yml --publish never
+        & node (Join-Path $root 'node_modules\electron-builder\cli.js') --win portable --x64 --config electron-builder.yml --publish never @builderArgs
     }
 } finally {
     Pop-Location
@@ -109,4 +132,7 @@ try {
 $exe = Join-Path $desktop 'release\rhwp-cowork.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "the build finished but $exe is missing" }
 $size = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB)
+Copy-Item -LiteralPath (Join-Path $desktop 'relay\rhwp-cowork-relay.bat') -Destination (Join-Path $desktop 'release') -Force
+Invoke-Checked 'trust server file' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version --exe $exe }
 Write-Host "done: $exe ($size MB)"
+Write-Host "give packages\desktop\release\$version.json to the administrator to take in and upload to the trust server"

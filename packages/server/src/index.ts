@@ -8,6 +8,7 @@ import type { DocInfo } from '../../protocol/src/index.ts';
 import { Auth } from './auth.ts';
 import { CoworkHttp } from './http.ts';
 import { CoworkHub, looksLikeDoc, type HubOptions } from './hub.ts';
+import { RelayLink, type RelayState } from './relay-client.ts';
 import { decodeSaved, SAVED_EXT } from './saved-file.ts';
 import { DocStore, SAVE_FORMAT, stamp, type LoadedSession, type SessionMeta } from './store.ts';
 
@@ -16,6 +17,11 @@ export { CoworkHttp } from './http.ts';
 export { CoworkHub } from './hub.ts';
 export { DocStore } from './store.ts';
 export { listLanAddresses, primaryLanAddress } from './lan.ts';
+export { RelayClient, RelayLink, parseRelayAddress, type RelayState } from './relay-client.ts';
+export { RelayServer } from './relay-server.ts';
+export { relayConfig, type RelayConfig } from './relay-config.ts';
+export { ManifestSource, makeFetchText, manifestUrlOf, type TrustConfig } from './manifest-source.ts';
+export { parseManifest, buildManifest, type Manifest } from './asset-manifest.ts';
 
 export interface HostOptions {
   /** New session from this document ... */
@@ -50,6 +56,14 @@ export interface HostOptions {
   lanAddress?: string;
   hub?: Partial<HubOptions>;
   log?: (line: string) => void;
+  /** This program's app version (the relay registers only its own version by default). */
+  appVersion?: string;
+  /** Relay server to connect to at start (`host[:port]`, docs/relay-server.md). */
+  relay?: string;
+  /** Relay connection changes (status, link, the relay's version). */
+  onRelay?: (state: RelayState) => void;
+  /** The relay address chosen in the share panel (null = disconnected), to remember it. */
+  onRelayAddress?: (address: string | null) => void;
 }
 
 export interface HostSession {
@@ -61,6 +75,8 @@ export interface HostSession {
   /** Opens the host editor (loopback only). */
   hostUrl: string;
   inviteUrl(): string;
+  /** Relay connection (switchable from the share panel). */
+  relay: RelayLink;
   close(): Promise<void>;
 }
 
@@ -174,15 +190,26 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
     hub.dispose();
     throw err;
   }
+  const relay = new RelayLink({
+    app: opts.appVersion ?? '0.0.0-dev',
+    http,
+    log: opts.log,
+    onChange: (state) => opts.onRelay?.(state),
+    onAddress: (address) => opts.onRelayAddress?.(address),
+  });
+  http.setRelay(relay);
+  if (opts.relay) relay.connect(opts.relay);
   return {
     hub,
     http,
     auth,
+    relay,
     port,
     sessionDir: session.store.dir,
     hostUrl: http.hostUrl(),
     inviteUrl: () => http.inviteUrl(),
     close: async () => {
+      relay.close();
       hub.dispose();
       await http.close();
     },

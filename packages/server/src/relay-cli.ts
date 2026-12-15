@@ -1,0 +1,47 @@
+// Standalone relay server for development and tests (the product runs it as rhwp-cowork.exe --relay).
+//
+//   npm run relay -- [--port 7800] [--ports 7801-7899] [--bind 0.0.0.0] [--allow-hosts ...]
+//        [--allow-clients ...] [--max-sessions-per-host 3] [--version-policy same]
+//        [--manifest-url https://...] [--editor dir] [--join dir] [--app version]
+// Serves packages/client/dist and packages/join-page without a hash list (development run).
+
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { makeFetchText, ManifestSource } from './manifest-source.ts';
+import { relayConfig, relayFlags } from './relay-config.ts';
+import { RelayServer } from './relay-server.ts';
+
+const repo = resolve(import.meta.dirname, '../../..');
+const args = process.argv.slice(2);
+const value = (name: string) => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+const r = relayConfig(args);
+if (!r.ok || relayFlags(args).error) {
+  console.error(r.ok ? relayFlags(args).error : r.error);
+  process.exit(2);
+}
+const app = value('--app') ?? (JSON.parse(readFileSync(join(repo, 'packages/desktop/package.json'), 'utf8')) as { version: string }).version;
+const log = (line: string) => console.log(`[${new Date().toLocaleTimeString()}] ${line}`);
+const c = r.config;
+const relay = new RelayServer({
+  port: c.port,
+  ports: c.ports,
+  bind: c.bind,
+  app,
+  policy: c.policy,
+  roots: { edit: resolve(value('--editor') ?? join(repo, 'packages/client/dist')), join: resolve(value('--join') ?? join(repo, 'packages/join-page')) },
+  maxSessionsPerHost: c.maxSessionsPerHost,
+  allowHosts: c.allowHosts,
+  allowClients: c.allowClients,
+  source: c.manifestUrl ? new ManifestSource({ trust: { manifestUrl: c.manifestUrl, allowHttp: false }, fetchText: makeFetchText(fetch), log }) : undefined,
+  log,
+});
+await relay.start();
+const stop = async () => {
+  await relay.close();
+  process.exit(0);
+};
+process.on('SIGINT', () => void stop());
+process.on('SIGTERM', () => void stop());
