@@ -377,16 +377,24 @@ function Main {
     $ctx.prevActive = $active
     $ctx.switched = $true
     Step 'activated' $null
+    # give Hangul the same pause as after opening a file: right after the switch it returned no data (2026-12-15)
+    Start-Sleep -Milliseconds $poll
   }
 
   try { $ctx.modBefore = [bool](Com $m.Doc 'Modified' 'get' $null) } catch { }
-  $data = $null
-  try { $data = [string](Com $m.Hwp 'GetTextFile' 'call' @('HWP', '')) } catch { Fail 'export' 'GetTextFile failed' $_ }
+  # an empty answer is asked again once, after a pause (GetTextFile is the only call used to read)
   $clean = ''
-  if ($data) { $clean = $data -replace '\s', '' }
+  $attempts = 0
+  while ($clean.Length -eq 0 -and $attempts -lt 2) {
+    if ($attempts -gt 0) { Start-Sleep -Milliseconds $poll }
+    $attempts++
+    $data = $null
+    try { $data = [string](Com $m.Hwp 'GetTextFile' 'call' @('HWP', '')) } catch { Fail 'export' 'GetTextFile failed' $_ }
+    if ($data) { $clean = $data -replace '\s', '' }
+  }
   $modified = $false
   try { $modified = [bool](Com $m.Doc 'Modified' 'get' $null) } catch { }
-  Step 'exported' ([ordered]@{ format = 'HWP'; chars = $clean.Length; modified = $modified })
+  Step 'exported' ([ordered]@{ format = 'HWP'; chars = $clean.Length; modified = $modified; attempts = $attempts })
   if ($clean.Length -eq 0) { Fail 'empty' 'Hangul returned no data' $null }
   [Console]::Out.WriteLine('@@RHWP data ' + $clean)
   [Console]::Out.Flush()
@@ -571,7 +579,10 @@ export function describeHangulError(out: HangulOutput, stderr = ''): string {
     case 'export':
       return `한글이 문서 내용을 내주지 않았습니다${why}. 배포용·암호 문서이거나 보안 정책이 막았을 수 있습니다.`;
     case 'empty':
-      return '한글이 빈 내용을 돌려주었습니다. 보안 정책이 막았을 수 있습니다.';
+      // seen with a document that was already open (and modified) in Hangul; closing it there helped (2026-12-15)
+      return out.steps.some((s) => s.step === 'already-open')
+        ? '한글이 빈 내용을 돌려주었습니다. 한글에 이미 열려 있던 문서는 가져오지 못할 수 있습니다. 한글에서 그 문서를 닫은 뒤(필요하면 먼저 저장) 다시 시도해 주세요. 그래도 안 되면 보안 정책이 막은 것일 수 있습니다.'
+        : '한글이 빈 내용을 돌려주었습니다. 보안 정책이 막았을 수 있습니다.';
     default:
       return `한글에서 문서를 가져오지 못했습니다${why}.`;
   }

@@ -164,6 +164,7 @@ $global:RhwpFakeCom = {
     if (@($a).Count -ne 2) { throw 'GetTextFile needs both arguments' }
     if ($o.busy -gt 0) { $o.busy--; throw (New-Object System.Runtime.InteropServices.COMException 'busy', -2147418111) }
     if ($spec.exportFails) { throw (New-Object System.Runtime.InteropServices.COMException 'denied', -2147024891) }
+    if ([int]$spec.emptyFirst -gt 0) { $spec.emptyFirst = [int]$spec.emptyFirst - 1; return '' }
     if ($spec.modifiedAfterExport -and $o.docs.active) { $o.docs.active.modified = $true }
     return $spec.data
   }
@@ -297,6 +298,37 @@ test('fake Hangul: with a phrase the popup watcher runs through the cleanup and 
   assert.equal(r.out.steps.find((s) => s.step === 'popup')?.closed, 2);
   assert.ok(names.indexOf('popup') > names.indexOf('cleanup'), names.join(','));
   assert.deepEqual(r.inst, [{ name: '!HwpObject.120.11', quit: true, docs: [], active: null }]);
+});
+
+test('fake Hangul: an open tab that answers empty right after the switch is asked once more', { skip }, () => {
+  const spec = (emptyFirst: number) => ({
+    instances: [
+      {
+        name: '!HwpObject.120.100',
+        active: 0,
+        docs: [
+          { full: '/docs/other.hwp', id: 1, modified: true },
+          { full: '/docs/a.hwp', id: 2, modified: true },
+        ],
+      },
+    ],
+    launch: null,
+    emptyFirst,
+    data: DATA,
+  });
+  const r = runFake(spec(1));
+  assert.equal(r.out.error, null, JSON.stringify(r.out.error));
+  assert.deepEqual([...r.out.data!], [...DOC]);
+  assert.equal(r.log.filter((l) => l === 'hwp.GetTextFile(HWP,)').length, 2);
+  assert.equal(r.out.steps.find((s) => s.step === 'exported')?.attempts, 2);
+  assert.deepEqual(r.inst[0]!.docs, ['/docs/other.hwp', '/docs/a.hwp'], 'nothing is closed');
+
+  // empty twice: no third call, and the message says to close the document in Hangul
+  const e = runFake(spec(5));
+  assert.equal(e.out.error?.code, 'empty');
+  assert.equal(e.log.filter((l) => l === 'hwp.GetTextFile(HWP,)').length, 2);
+  assert.match(describeHangulError(e.out), /이미 열려 있던 문서/);
+  assert.equal(e.inst[0]!.active, '/docs/other.hwp', 'the user tab comes back after a failure too');
 });
 
 test('fake Hangul: an open background tab is read, the user tab comes back, nothing is closed', { skip }, () => {
