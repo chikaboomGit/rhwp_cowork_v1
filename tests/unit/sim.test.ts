@@ -34,8 +34,8 @@ export function checkAuthorship(doc: FakeDoc, layer: AttributionLayer): void {
   }
 }
 
-export function runSeed(seed: number, nClients: number, ticks: number): Stats {
-  const sim = new Sim(seed, nClients);
+export function runSeed(seed: number, nClients: number, ticks: number, hold = false): Stats {
+  const sim = new Sim(seed, nClients, hold);
   sim.run(ticks);
   const want = sim.ref.serialize();
   const wantAttr = JSON.stringify(sim.seqr.attribution.toJSON());
@@ -62,5 +62,18 @@ test('concurrent editing converges (documents, authorship, attribution correctne
   console.log(`  sim: ${total.ops} ops (${total.structural} structural), ${total.rejects} rejected, ${total.resyncs} resyncs`);
   assert.ok(total.ops > 1000);
   // Rejections only come from lock races; they must stay rare.
+  assert.ok(total.rejects < total.ops * 0.05, `too many rejects: ${total.rejects}/${total.ops}`);
+});
+
+test('concurrent editing converges when typing is held back until it pauses', () => {
+  const total: Stats = { ops: 0, rejects: 0, resyncs: 0, structural: 0 };
+  for (let seed = 1; seed <= 60; seed++) {
+    const s = runSeed(seed, 2 + (seed % 3), 800, true);
+    total.ops += s.ops;
+    total.rejects += s.rejects;
+    total.resyncs += s.resyncs;
+  }
+  console.log(`  sim (held typing): ${total.ops} ops, ${total.rejects} rejected, ${total.resyncs} resyncs`);
+  assert.ok(total.ops > 1000);
   assert.ok(total.rejects < total.ops * 0.05, `too many rejects: ${total.rejects}/${total.ops}`);
 });

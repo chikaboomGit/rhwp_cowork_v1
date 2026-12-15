@@ -70,8 +70,13 @@ export class Sim {
   up = new Map<string, ToServer[]>();
   down = new Map<string, ToClient[]>();
   stats: Stats = { ops: 0, rejects: 0, resyncs: 0, structural: 0 };
+  /** Clients hold typing back until it pauses (ClientSync schedule hook) on a virtual clock. */
+  hold: boolean;
+  clock = 0;
+  timers: Array<{ at: number; fn: () => void; live: boolean }> = [];
 
-  constructor(seed: number, nClients: number) {
+  constructor(seed: number, nClients: number, hold = false) {
+    this.hold = hold;
     this.rng = mulberry32(seed);
     this.ref = FakeDoc.create(['0123', '4567', '89', '', '0123456']);
     for (let i = 0; i < nClients; i++) {
@@ -140,14 +145,35 @@ export class Sim {
     return true;
   }
 
+  schedule(fn: () => void, ms: number): () => void {
+    const t = { at: this.clock + ms, fn, live: true };
+    this.timers.push(t);
+    return () => (t.live = false);
+  }
+
+  /** Run the timers due by now; true when one ran. */
+  fireTimers(): boolean {
+    const due = this.timers.filter((t) => t.live && t.at <= this.clock);
+    this.timers = this.timers.filter((t) => t.live && t.at > this.clock);
+    for (const t of due) t.fn();
+    return due.length > 0;
+  }
+
   run(ticks: number): void {
     for (const c of this.clients) c.receive(this.snapshotMsg());
     for (let i = 0; i < ticks; i++) {
+      this.clock += 40; // one tick of virtual time
+      this.fireTimers();
       if (this.rng() < 0.4) this.clients[Math.floor(this.rng() * this.clients.length)]!.act();
       else this.deliverOne();
     }
     let guard = 0;
-    while (this.deliverOne()) if (++guard > 1_000_000) throw new Error('did not quiesce');
+    for (;;) {
+      while (this.deliverOne()) if (++guard > 1_000_000) throw new Error('did not quiesce');
+      if (!this.timers.some((t) => t.live)) break;
+      this.clock += 1000;
+      this.fireTimers();
+    }
   }
 }
 
@@ -189,6 +215,7 @@ export class Client {
           onConfirmed: (steps) => {
             this.serverLocks = mapLockEntries(this.serverLocks, deltasOfSteps(steps));
           },
+          ...(this.sim.hold ? { schedule: (fn: () => void, ms: number) => this.sim.schedule(fn, ms) } : {}),
         });
         this.resyncing = false;
         this.lockPending = false;

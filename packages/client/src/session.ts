@@ -340,6 +340,11 @@ export class CoworkSession {
           if (steps.some((s) => s.effects.some((e) => e.t === 'reset'))) this.emit({ t: 'checkpoints' });
           this.emit({ t: 'attribution' });
         },
+        // typing goes out when it pauses (HOLD_IDLE_MS, at most HOLD_MAX_MS): fewer messages for everyone
+        schedule: (fn, ms) => {
+          const t = window.setTimeout(fn, ms);
+          return () => window.clearTimeout(t);
+        },
       });
       // lock requests made before a resync are void
       for (const q of this.lockQueue.splice(0)) q.resolve({ ok: false });
@@ -405,6 +410,11 @@ export class CoworkSession {
       case 'unfreeze':
         this.frozenBy = null;
         this.emit({ t: 'unfreeze' });
+        return;
+      case 'flush':
+        // a save is coming: send held-back typing, answer once it is acknowledged
+        if (sync) sync.control(() => this.send({ t: 'flushed' }));
+        else this.send({ t: 'flushed' });
         return;
       case 'snapshotRequest':
         if (!sync) return;
@@ -509,11 +519,17 @@ export class CoworkSession {
   }
 
   checkpoint(memo?: string): void {
-    this.send({ t: 'checkpoint', ...(memo ? { memo } : {}) });
+    this.afterEdits(() => this.send({ t: 'checkpoint', ...(memo ? { memo } : {}) }));
   }
 
   save(): void {
-    this.send({ t: 'save' });
+    this.afterEdits(() => this.send({ t: 'save' }));
+  }
+
+  /** Run `f` once my edits so far (held-back typing included) are acknowledged. */
+  private afterEdits(f: () => void): void {
+    if (this.sync) this.sync.control(f);
+    else f();
   }
 
   /** Change my display name and / or colour (the server answers with a users list, or a notice). */

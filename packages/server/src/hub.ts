@@ -49,6 +49,8 @@ export interface HubOptions {
   snapshotTimeoutMs: number;
   /** Time other editors get to flush their edits before a document lock / checkpoint. */
   freezeTimeoutMs: number;
+  /** Time editors get to send held-back typing before a save (0: do not ask). */
+  flushTimeoutMs: number;
   /** A document lock is released after this long even if its holder never unlocks. */
   docLockMaxMs: number;
   maxDocBytes: number;
@@ -71,6 +73,7 @@ export const DEFAULT_HUB_OPTIONS: HubOptions = {
   retainEntries: 1000,
   snapshotTimeoutMs: 20_000,
   freezeTimeoutMs: 3_000,
+  flushTimeoutMs: 2_000,
   docLockMaxMs: 120_000,
   maxDocBytes: 200 * 1024 * 1024,
   maxBlobBytes: 64 * 1024 * 1024,
@@ -126,6 +129,8 @@ export class CoworkHub {
   private completions = new Map<string, { id: string; cancel: () => void }>();
   private completionAt = new Map<string, number>();
   private freeze: FreezeState | null = null;
+  /** Saves waiting for editors to send their held-back typing (flushEditors). */
+  private flushing = new Set<{ waiting: Set<string>; done: () => void }>();
   /** A checkpoint asked for while a short document lock was running; started when it ends. */
   private queuedCheckpoint: { by: string; memo?: string } | null = null;
   private snap: SnapshotJob | null = null;
@@ -279,6 +284,7 @@ export class CoworkHub {
       else if (this.freeze.waiting.delete(userId)) this.maybeFrozen();
     }
     if (this.snap && this.snap.provider === userId) this.nextProvider();
+    this.flushedBy(userId);
     if (hadLocks) this.broadcastLocks();
   }
 
@@ -392,6 +398,9 @@ export class CoworkHub {
         return;
       case 'frozen':
         if (this.freeze?.waiting.delete(userId)) this.maybeFrozen();
+        return;
+      case 'flushed':
+        this.flushedBy(userId);
         return;
       case 'digest':
         if (Number.isInteger(msg.seq) && typeof msg.hash === 'string' && msg.hash.length <= 128) this.onDigest(userId, msg.seq, msg.hash);
@@ -798,8 +807,35 @@ export class CoworkHub {
     this.requestSnapshot().catch((e: Error) => this.emit({ t: 'error', text: `자동 저장 실패: ${e.message}` }));
   }
 
+  /**
+   * Ask every connected editor to send the typing it holds back (ClientSync, at most a second) and
+   * wait until each has it acknowledged, left, or `flushTimeoutMs` passed.
+   */
+  private flushEditors(): Promise<void> {
+    const waiting = new Set(this.conns.keys());
+    if (!waiting.size) return Promise.resolve();
+    return new Promise((resolve) => {
+      const w = {
+        waiting,
+        done: () => {
+          clearTimeout(timer);
+          this.flushing.delete(w);
+          resolve();
+        },
+      };
+      const timer = setTimeout(w.done, this.opts.flushTimeoutMs);
+      this.flushing.add(w);
+      for (const id of waiting) this.send(id, { t: 'flush' });
+    });
+  }
+
+  private flushedBy(userId: string): void {
+    for (const w of [...this.flushing]) if (w.waiting.delete(userId) && !w.waiting.size) w.done();
+  }
+
   /** "저장": export the current document as HWPX and write it next to the original (DocStore.saveWork). */
   async save(): Promise<{ path: string; seq: number }> {
+    if (this.opts.flushTimeoutMs > 0) await this.flushEditors(); // nobody's last second of typing is left out
     if (this.lastSaved && !this.dirty) return { path: this.lastSaved.path, seq: this.lastSaved.seq };
     const target = this.seqr.seq;
     let bytes = this.baseBytes;
@@ -982,6 +1018,7 @@ export class CoworkHub {
     if (this.idleTimer) clearInterval(this.idleTimer);
     if (this.compactTimer) clearTimeout(this.compactTimer);
     if (this.freeze?.timer) clearTimeout(this.freeze.timer);
+    for (const w of [...this.flushing]) w.done();
     if (this.snap) {
       clearTimeout(this.snap.timer);
       for (const w of this.snap.waiters) w.reject(new Error('session ended'));

@@ -311,10 +311,17 @@ async function boot(): Promise<void> {
   });
 
   window.addEventListener('beforeunload', (ev) => {
-    if (session.sync?.pending) {
+    // held-back typing goes out now; only a batch already waiting for the host asks to stay
+    const sending = session.sync?.sending;
+    session.sync?.flush();
+    if (sending) {
       ev.preventDefault();
       ev.returnValue = '';
     }
+  });
+  window.addEventListener('pagehide', () => session.sync?.flush());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') session.sync?.flush();
   });
 
   session.connect();

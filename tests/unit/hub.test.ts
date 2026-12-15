@@ -57,7 +57,7 @@ function setup(hubOpts: Partial<HubOptions> = {}, format: 'hwp' | 'hwpx' = 'hwp'
   DocStore.create(sessions, { id: 's1', doc: { name: `보고서.${format}`, format }, outputDir: out, createdAt: 1 }, format === 'hwp' ? HWP() : ZIP());
   const session = DocStore.open(join(sessions, 's1'));
   const auth = new Auth({ tokenTtlMs: 60_000, maxParticipants: 10, joinAttemptsPerMinute: 10 });
-  const opts = { freezeTimeoutMs: 300, snapshotTimeoutMs: 300, compactAfterMs: 1e9, ...hubOpts };
+  const opts = { freezeTimeoutMs: 300, snapshotTimeoutMs: 300, flushTimeoutMs: 0, compactAfterMs: 1e9, ...hubOpts };
   const hub = new CoworkHub(auth, session, opts);
   const connect = (p: Participant): Peer => {
     const c = new FakeConn();
@@ -409,6 +409,42 @@ test('kick, replaced connections and crash recovery', () => {
       restored.dispose();
     }
     assert.ok(existsSync(join(s.sessions, 's1', 'log.jsonl')));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('a save first asks editors for the typing they hold back, and waits for it (or a timeout)', async () => {
+  const s = setup({ flushTimeoutMs: 200 });
+  try {
+    const kim = s.join('김민수');
+    const lee = s.join('이영희');
+    const doc = FakeDoc.create(['hello']);
+    s.lock(kim, { t: 'para', addr: bodyAddr(0, 0) });
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'ab')]);
+    const saving = s.hub.save();
+    await tick();
+    for (const p of [s.host, kim, lee]) assert.equal(p.c.all('flush').length, 1, 'every editor is asked');
+    assert.equal(s.host.c.all('snapshotRequest').length, 0, 'no snapshot before the editors answered');
+    // kim sends the typing it held back, then answers; the others answer at once
+    s.op(kim, 1, [capInsert(doc, bodyAddr(0, 0), 2, 'cd')]);
+    s.send(kim, { t: 'flushed' });
+    s.send(s.host, { t: 'flushed' });
+    await tick();
+    assert.equal(s.host.c.all('snapshotRequest').length, 0, 'still waiting for lee');
+    s.hub.detach(lee.p.id, lee.c); // leaving counts as an answer
+    await tick();
+    s.answerSnapshot(s.host, ZIP(9));
+    assert.equal((await saving).seq, 2, 'the held-back typing is in the saved file');
+
+    // an editor that never answers delays the save by flushTimeoutMs only
+    s.op(kim, 2, [capInsert(doc, bodyAddr(0, 0), 4, 'e')]);
+    const started = Date.now();
+    const again = s.hub.save();
+    await new Promise((r) => setTimeout(r, 250));
+    s.answerSnapshot(s.host, ZIP(10));
+    assert.equal((await again).seq, 3);
+    assert.ok(Date.now() - started >= 200);
   } finally {
     s.cleanup();
   }

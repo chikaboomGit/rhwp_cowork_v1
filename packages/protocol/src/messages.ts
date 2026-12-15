@@ -44,6 +44,8 @@ export type ClientMsg =
   | { t: 'lock'; target: LockTarget; seq: number }
   | { t: 'unlock'; kind?: LockTarget['t'] }
   | { t: 'frozen' }
+  /** Answer to {t:'flush'}: every edit made before it is acknowledged. */
+  | { t: 'flushed' }
   | { t: 'digest'; seq: number; hash: string }
   | { t: 'resync' }
   | { t: 'checkpoint'; memo?: string }
@@ -87,6 +89,8 @@ export type ServerMsg =
   | { t: 'snapshotRequest'; reqId: string; format: 'hwp' | 'hwpx' }
   | { t: 'freeze'; holder: string; holderName: string }
   | { t: 'unfreeze' }
+  /** Send typing you hold back (ClientSync) now, then answer {t:'flushed'} (before a save). */
+  | { t: 'flush' }
   | { t: 'checkpoints'; list: CheckpointInfo[] }
   | { t: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
   /** Your document digest differs from the reference: send {t:'resync'}. */

@@ -535,6 +535,19 @@ async function main(): Promise<void> {
     assert.ok(runs.some((e) => e.runs.some((r) => r.author === sKim.you)), 'kim has highlighted runs');
     console.log('✔ authorship layer shared');
 
+    // steady typing (100 keys, 10 per second) goes out in a few batches, sent when the typing pauses
+    const batches = () => kim.page.evaluate(() => Number((window as Any).__rhwpCowork.session.sync.counter));
+    const before = await batches();
+    const burst = '0123456789'.repeat(10);
+    await kim.page.keyboard.type(burst, { delay: 100 });
+    const typedAt = Date.now();
+    await waitFor('lee sees the burst', async () => (await state(lee)).digest.includes(burst), 10_000);
+    const seenAfter = Date.now() - typedAt;
+    const sent = (await batches()) - before;
+    text = await converge(peers);
+    assert.ok(sent <= 33, `typing is held back until it pauses: ${sent} batches for 100 keys`);
+    console.log(`✔ 100 keys typed at 10/s went out in ${sent} batches; others saw the end ${seenAfter} ms after the last key`);
+
     // newcomer replays the log (or the compacted base) and matches
     const park = await joinPeer(browser, host, viaBase, '박지훈');
     peers.push(park);
