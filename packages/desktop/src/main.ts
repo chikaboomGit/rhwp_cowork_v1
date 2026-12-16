@@ -41,6 +41,7 @@ import {
   createLogFile,
   DocStore,
   LlmGateway,
+  LocalSuggest,
   makeFetchText,
   maskKey,
   ManifestSource,
@@ -107,12 +108,14 @@ interface Settings {
   autoUpdate: boolean;
   /** Relay mode settings (--relay): port, ports, bind, versionPolicy, allowHosts, ... (relay-config.ts). */
   relayServer?: Record<string, unknown>;
+  /** Hosts keep a word dictionary (userData/autocomplete-local.sqlite) and suggest from it when no model answers. */
+  localSuggest: boolean;
 }
 
 /** Relay offered in the share panel (site-defaults.json at build time, scripts/site-defaults.mjs); rhwp-cowork.json "relayDefault" changes it on a PC. */
 declare const __RHWP_RELAY_DEFAULT__: string;
 const DEFAULT_RELAY = typeof __RHWP_RELAY_DEFAULT__ === 'string' ? __RHWP_RELAY_DEFAULT__ : '';
-const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, rendererAccessibility: false, devTools: false, hangulImport: true, dismissDrmPopup: true, autoUpdate: true, relayDefault: DEFAULT_RELAY };
+const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, rendererAccessibility: false, devTools: false, hangulImport: true, dismissDrmPopup: true, autoUpdate: true, relayDefault: DEFAULT_RELAY, localSuggest: true };
 
 /** Folder of the portable exe (settings file lives next to it), else the user data folder. */
 function settingsPath(): string {
@@ -131,6 +134,7 @@ function loadSettings(): Settings {
     s.hangulImport = s.hangulImport !== false;
     s.dismissDrmPopup = s.dismissDrmPopup !== false;
     s.autoUpdate = s.autoUpdate !== false;
+    s.localSuggest = s.localSuggest !== false;
     s.rendererAccessibility = s.rendererAccessibility === true;
     if (typeof s.relay !== 'string') delete s.relay;
     if (typeof s.relayDefault !== 'string') s.relayDefault = DEFAULT_RELAY;
@@ -498,6 +502,7 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
       relaySuggest: settings.relayDefault || undefined,
       onRelay: (state) => hostRelayChanged(state),
       onRelayAddress: (address) => rememberRelay(address),
+      local: localDictionary(),
     });
   } catch (err) {
     host = null;
@@ -719,6 +724,17 @@ async function endHosting(save: boolean): Promise<void> {
     if (await updateNow(u.origin, u.version, [])) return;
   }
   showStart();
+}
+
+// ------------------------------------------------- word dictionary (host)
+
+/** The host PC's word dictionary (docs/autocomplete.md 9), opened once; null when off or unusable. */
+let dictionary: LocalSuggest | null | undefined;
+function localDictionary(): LocalSuggest | null {
+  if (dictionary !== undefined) return dictionary;
+  dictionary = settings.localSuggest ? LocalSuggest.open(join(app.getPath('userData'), 'autocomplete-local.sqlite'), { log: (l) => console.log(`[dictionary] ${l}`) }) : null;
+  if (dictionary) app.on('will-quit', () => dictionary?.close());
+  return dictionary;
 }
 
 // ------------------------------------------------------- relay (host)

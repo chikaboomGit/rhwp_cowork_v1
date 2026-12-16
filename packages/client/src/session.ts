@@ -21,6 +21,7 @@ import {
   type Batch,
   type CheckpointInfo,
   type ClientMsg,
+  type CompletionSource,
   type DocInfo,
   type LockEntry,
   type LockTarget,
@@ -59,7 +60,7 @@ export type SessionEvent =
   | { t: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
   /** A large remote edit (e.g. a long paste) is about to be applied / has been applied. */
   | { t: 'remoteBusy'; phase: 'start' | 'end'; author: string; bytes: number }
-  /** Autocomplete became available / unavailable (the host reaches a relay with a model). */
+  /** Autocomplete became available / unavailable, or its source changed (model / the host's dictionary). */
   | { t: 'llm'; available: boolean };
 
 const utf8 = new TextEncoder();
@@ -73,7 +74,7 @@ const MAX_COMPLETION_TEXT = 4096;
 interface PendingCompletion {
   id: string;
   raw: string;
-  onText: (raw: string) => void;
+  onText: (raw: string, src?: 'local') => void;
   onEnd: (ok: boolean, reason?: string) => void;
 }
 
@@ -113,6 +114,9 @@ export class CoworkSession {
   private backlog: Array<string | Uint8Array> = [];
   private timers: number[] = [];
   private llmAvailable = false;
+  /** Where suggestions come from now, and whether the host's dictionary learns this session. */
+  private llmSource: CompletionSource = 'off';
+  private llmLearn = false;
   private completion: PendingCompletion | null = null;
   private completionSeq = 0;
 
@@ -134,6 +138,23 @@ export class CoworkSession {
 
   get autocompleteAvailable(): boolean {
     return this.llmAvailable;
+  }
+
+  /** 'model', 'local' (the host PC's word dictionary) or 'off'. */
+  get autocompleteSource(): CompletionSource {
+    return this.llmAvailable ? this.llmSource : 'off';
+  }
+
+  /** The host's word dictionary learns from this session (the host editor then sends the document's text). */
+  get dictionaryLearns(): boolean {
+    return this.llmAvailable && this.llmLearn;
+  }
+
+  /** Paragraph texts of the opened document for the host's word dictionary (host editor only). */
+  sendLexiconSeed(texts: string[]): boolean {
+    if (!this.online || !texts.length) return false;
+    this.send({ t: 'lexiconSeed', texts });
+    return true;
   }
 
   /** Forget the running request; `tell`: ask the host to cancel it, else report it as failed. */
@@ -221,6 +242,7 @@ export class CoworkSession {
       this.dropCompletion(false);
       if (this.llmAvailable) {
         this.llmAvailable = false;
+        this.llmSource = 'off';
         this.emit({ t: 'llm', available: false });
       }
       if (ev.code === CLOSE_BAD_KEY) {
@@ -444,17 +466,21 @@ export class CoworkSession {
         });
         if (msg.reason === 'replaced') this.stopped = true;
         return;
-      case 'llm':
-        if (this.llmAvailable === msg.available) return;
+      case 'llm': {
+        const source: CompletionSource = msg.available ? (msg.source ?? 'model') : 'off';
+        this.llmLearn = msg.learn === true;
+        if (this.llmAvailable === msg.available && this.llmSource === source) return;
         this.llmAvailable = msg.available;
+        this.llmSource = source;
         if (!msg.available) this.dropCompletion(false);
         this.emit({ t: 'llm', available: msg.available });
         return;
+      }
       case 'completeChunk': {
         const c = this.completion;
         if (!c || c.id !== msg.id || typeof msg.text !== 'string') return;
         c.raw = (c.raw + msg.text).slice(0, MAX_COMPLETION_TEXT);
-        c.onText(c.raw);
+        c.onText(c.raw, msg.src === 'local' ? 'local' : undefined);
         return;
       }
       case 'completeEnd': {

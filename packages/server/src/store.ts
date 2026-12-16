@@ -30,6 +30,8 @@ export interface SessionMeta {
   createdAt: number;
   /** Set when the host ended the session normally (nothing to recover). */
   endedAt?: number;
+  /** The document was taken from Hangul (DRM): the host's word dictionary does not learn from it. */
+  drm?: boolean;
 }
 
 export interface LoadedSession {

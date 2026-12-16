@@ -70,6 +70,9 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   is encrypted (user decision 2026-12-16, tunnel v2, `tunnel-cipher.ts`: per-connection X25519 + HKDF from `node:crypto`,
   ChaCha20-Poly1305 from `@noble/ciphers` over whole tunnel frames, no pinned relay key), and the model server is reached
   over https (`--vllm-url=https://...`).
+  Without a model, the host hub answers from the host PC's word dictionary (`local-suggest.ts`, `lexicon.ts`,
+  `userData/autocomplete-local.sqlite` via `node:sqlite`: word and word-sequence counts plus paragraph hashes, no
+  sentences; never learns from DRM sessions, `SessionMeta.drm`; `"localSuggest": false` turns it off).
   Relay logging: `--relay-log-file`, `--relay-log-level error|info|debug` (not `--log-*`: Chromium switches); never log
   document text, suggestions or keys. Start failures go to relay.log and an error dialog, never a silent exit.
 - Windows Electron ends the exe before any JS (exit code 255, no window, no log) when any argument follows a URL-like

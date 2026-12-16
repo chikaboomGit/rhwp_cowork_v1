@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { ClientChannel } from '../packages/client/src/secure-channel.ts';
 import { AUTH_TEXT, decodeFrame, fromBase64Url, helloText, KIND_BINARY, KIND_TEXT, parseHello } from '../packages/protocol/src/index.ts';
-import { buildManifest, LlmGateway, RelayServer, startHost, type HostSession, type LlmFetch } from '../packages/server/src/index.ts';
+import { buildManifest, LlmGateway, LocalSuggest, RelayServer, startHost, type HostSession, type LlmFetch } from '../packages/server/src/index.ts';
 
 const out = process.argv[2]!;
 const HWP = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 7, 7, 7]);
@@ -96,10 +96,25 @@ async function checkLlm(): Promise<string | null> {
   }
 }
 
+/** The host's word dictionary (node:sqlite in Electron's Node, docs/autocomplete.md 9). */
+function checkDictionary(root: string): string | null {
+  const d = LocalSuggest.open(join(root, 'dict', 'autocomplete-local.sqlite'));
+  if (!d) return 'FAIL node:sqlite: the word dictionary cannot be opened';
+  try {
+    d.learnTexts(['회의 결과를 보고드립니다', '검토 결과를 보고드립니다']);
+    const s = d.suggest('점검 결과를 보고드', '');
+    return s === '립니다' ? null : `FAIL word dictionary suggested ${JSON.stringify(s)}`;
+  } finally {
+    d.close();
+  }
+}
+
 async function main(): Promise<string> {
   const llm = await checkLlm();
   if (llm) return llm;
   const root = mkdtempSync(join(tmpdir(), 'cowork-echeck-'));
+  const dict = checkDictionary(root);
+  if (dict) return dict;
   mkdirSync(join(root, 'editor'));
   writeFileSync(join(root, 'editor', 'index.html'), 'x');
   writeFileSync(join(root, 'doc.hwp'), HWP);
@@ -119,7 +134,7 @@ async function main(): Promise<string> {
     if (!port) return 'FAIL the host did not register on the relay';
     const relayed = await joinAndReceive(host, `http://127.0.0.1:${port}`);
     if (Buffer.compare(Buffer.from(relayed), Buffer.from(HWP)) !== 0) return 'FAIL document differs through the relay';
-    return `OK encrypted join works, directly and through the relay (encrypted tunnel); autocomplete stream and cancel work (node ${process.versions.node}, openssl ${process.versions.openssl})`;
+    return `OK encrypted join works, directly and through the relay (encrypted tunnel); autocomplete stream and cancel work; word dictionary (node:sqlite) works (node ${process.versions.node}, openssl ${process.versions.openssl})`;
   } finally {
     await host.close();
     await relay.close();

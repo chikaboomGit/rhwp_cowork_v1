@@ -371,3 +371,8 @@
   color: #9ca3af;
   font-size: 11px;
 }
+
+/* from the host PC's word dictionary (no model reachable) */
+#rc-suggest.rc-suggest-local {
+  border-style: dashed;
+}

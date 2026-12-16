@@ -25,6 +25,7 @@ import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
+  bodyAddr,
   containerOf,
   decodeRhwpPath,
   encodeRhwpPath,
@@ -478,6 +479,46 @@ export function paraText(doc: Any, a: ParaAddr): string {
   if (a.path.length === 0) return textOf(doc.getTextRange(a.sec, a.para, 0, len));
   const [sec, ppi, path] = pathArgs(a);
   return textOf(doc.getTextInCellByPath(sec, ppi, path, 0, len));
+}
+
+/**
+ * Texts of the open document's paragraphs, for the host's word dictionary (docs/autocomplete.md 9):
+ * body paragraphs of every section and the paragraphs of tables in them (not nested deeper, not
+ * headers, footers or footnotes). Read only; stops quietly when the document changes under it.
+ */
+export function* documentTexts(): Generator<string> {
+  const doc = mainDoc();
+  if (!doc) return;
+  const sections = Number(doc.getSectionCount?.() ?? 0);
+  for (let sec = 0; sec < sections; sec++) {
+    const n = paraCount(doc, { sec, path: [] });
+    for (let para = 0; para < n; para++) {
+      const a = bodyAddr(sec, para);
+      let text: string;
+      try {
+        text = paraText(doc, a);
+      } catch {
+        return;
+      }
+      if (text.trim()) yield text;
+      const ctrls = ctrlPositions(doc, a) ?? [];
+      for (let ctrl = 0; ctrl < ctrls.length; ctrl++) {
+        const cells = tableCellCount(doc, a, ctrl);
+        for (let cell = 0; cell < cells; cell++) {
+          const c = { sec, path: [{ para, ctrl, cell }] };
+          try {
+            const m = paraCount(doc, c);
+            for (let p = 0; p < m; p++) {
+              const t = paraText(doc, { ...c, para: p });
+              if (t.trim()) yield t;
+            }
+          } catch {
+            /* a cell that cannot be read */
+          }
+        }
+      }
+    }
+  }
 }
 
 /** Anchor positions of the controls of a body paragraph (one entry per control), or null when unknown. */

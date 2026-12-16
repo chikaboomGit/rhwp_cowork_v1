@@ -57,7 +57,15 @@ export type ClientMsg =
   /** Autocomplete at my caret (docs/autocomplete.md): one at a time, a new one replaces the last. */
   | { t: 'complete'; id: string; prefix: string; suffix: string }
   | { t: 'completeCancel'; id: string }
+  /**
+   * The host's own editor: paragraph texts of the opened document for the host PC's word dictionary
+   * (sent only when {t:'llm', learn: true}; docs/autocomplete.md 9).
+   */
+  | { t: 'lexiconSeed'; texts: string[] }
   | { t: 'ping' };
+
+/** Where autocomplete answers come from (docs/autocomplete.md). */
+export type CompletionSource = 'model' | 'local' | 'off';
 
 export type ServerMsg =
   /** Followed by one binary frame {kind:'doc'} with the base document. */
@@ -96,10 +104,14 @@ export type ServerMsg =
   /** Your document digest differs from the reference: send {t:'resync'}. */
   | { t: 'desync'; seq: number }
   | { t: 'pong' }
-  /** Whether autocomplete can be asked for (the host reaches a relay with a model). */
-  | { t: 'llm'; available: boolean }
-  /** New model text for request `id` (append it). */
-  | { t: 'completeChunk'; id: string; text: string }
+  /**
+   * Whether autocomplete can be asked for, and from where: 'model' (the host reaches a relay with a
+   * model), 'local' (the host PC's word dictionary only), 'off'. `learn`: the host's dictionary
+   * learns in this session (not for DRM documents), so the host's editor sends lexiconSeed.
+   */
+  | { t: 'llm'; available: boolean; source?: CompletionSource; learn?: boolean }
+  /** New text for request `id` (append it); src 'local': from the host PC's word dictionary. */
+  | { t: 'completeChunk'; id: string; text: string; src?: 'local' }
   | { t: 'completeEnd'; id: string; ok: boolean; reason?: string }
   | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' };
 

@@ -26,10 +26,11 @@ export interface CompletionProvider {
   /** Requests can be made now (e.g. the host reaches a model). */
   available(): boolean;
   /**
-   * Start a request. `onText` gets the whole raw text received so far, `onEnd` is called once
-   * (not after cancel). Returns the cancel function.
+   * Start a request. `onText` gets the whole raw text received so far (`src` 'local': from the
+   * host PC's word dictionary, not a model), `onEnd` is called once (not after cancel). Returns the
+   * cancel function.
    */
-  request(ctx: CompletionContext, onText: (raw: string) => void, onEnd: (ok: boolean, reason?: string) => void): () => void;
+  request(ctx: CompletionContext, onText: (raw: string, src?: 'local') => void, onEnd: (ok: boolean, reason?: string) => void): () => void;
 }
 
 /**
@@ -73,6 +74,8 @@ interface Pending {
   ctx: CaretContext;
   cancel: (() => void) | null;
   text: string;
+  /** The text came from the host's word dictionary. */
+  local: boolean;
 }
 
 export interface AutocompleteOptions {
@@ -191,7 +194,7 @@ export class Autocomplete {
     const after = ctx.suffix[0];
     if (after && /[\p{L}\p{N}]/u.test(after) && /[\p{L}\p{N}]$/u.test(line)) return;
 
-    const p: Pending = { ctx, cancel: null, text: '' };
+    const p: Pending = { ctx, cancel: null, text: '', local: false };
     this.pending = p;
     this.stats.requests++;
     const req = { prefix: ctx.prefix, suffix: ctx.suffix };
@@ -199,8 +202,9 @@ export class Autocomplete {
     let ended = false;
     const cancel = provider.request(
       req,
-      (text) => {
+      (text, src) => {
         raw = text;
+        p.local = src === 'local';
         this.update(p, cleanCompletion(raw, req.prefix, req.suffix, { partial: true }), false);
       },
       (ok) => {
@@ -228,7 +232,7 @@ export class Autocomplete {
     }
     if (!p.text) this.stats.shown++;
     p.text = text;
-    this.show(text);
+    this.show(text, p.local);
   }
 
   /** The caret, its paragraph and the editor state are still those of the request. */
@@ -246,7 +250,7 @@ export class Autocomplete {
 
   // ------------------------------------------------------------------ box
 
-  private show(text: string): void {
+  private show(text: string, local: boolean): void {
     const host = scrollContent();
     if (!host) return;
     if (!this.box) {
@@ -259,6 +263,9 @@ export class Autocomplete {
       host.appendChild(this.box);
     }
     (this.box.firstElementChild as HTMLElement).textContent = text;
+    // suggestions from the host PC's word dictionary (no model reachable) say so
+    (this.box.lastElementChild as HTMLElement).textContent = local ? '단어 추천 · Tab 넣기 · Esc 닫기' : 'Tab 넣기 · Esc 닫기';
+    this.box.classList.toggle('rc-suggest-local', local);
     this.box.hidden = false;
     this.place();
   }

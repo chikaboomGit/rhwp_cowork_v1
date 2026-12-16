@@ -15,6 +15,7 @@ import {
   caretContext,
   digestSource,
   dispatchCommand,
+  documentTexts,
   exportDocumentBytes,
   installStudioHooks,
   detectInstalledFonts,
@@ -117,6 +118,8 @@ const autocomplete = new Autocomplete({
   get started() {
     return started;
   },
+  /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
+  documentTexts: () => [...documentTexts()],
   digestSource,
 };
 
@@ -202,6 +205,36 @@ function banner(text: string | null, kind: 'freeze' | 'offline' | 'ended' = 'fre
   el.textContent = text;
 }
 
+// The host PC's word dictionary learns the opened document once (docs/autocomplete.md 9): only the
+// host's own editor sends it, only when the host says this session learns (not a DRM document).
+let seeded = false;
+async function seedDictionary(): Promise<void> {
+  if (seeded || !started || session.you?.role !== 'host' || !session.dictionaryLearns) return;
+  seeded = true;
+  let batch: string[] = [];
+  let size = 0;
+  let read = 0;
+  const send = () => {
+    if (batch.length) session.sendLexiconSeed(batch);
+    batch = [];
+    size = 0;
+  };
+  try {
+    for (const t of documentTexts()) {
+      batch.push(t);
+      size += t.length;
+      if (++read >= 20_000) break;
+      if (batch.length >= 200 || size >= 100_000) {
+        send();
+        await new Promise((r) => setTimeout(r, 0)); // keep the editor responsive
+      }
+    }
+    send();
+  } catch {
+    /* the document changed under the walk: what was sent is enough */
+  }
+}
+
 async function boot(): Promise<void> {
   installHwpKeymap({
     desktop: Boolean(window.rhwpCoworkShell),
@@ -272,6 +305,7 @@ async function boot(): Promise<void> {
         window.rhwpCoworkShell?.setTitle?.(title);
         gates.onCaretMove();
         panel.render();
+        void seedDictionary();
         break;
       }
       case 'users':
@@ -303,6 +337,7 @@ async function boot(): Promise<void> {
       case 'llm':
         if (!e.available) autocomplete.reset();
         panel.render();
+        void seedDictionary();
         break;
       case 'remoteBusy':
         showRemoteBusy(busy, e.phase, session.userName(e.author), e.bytes);

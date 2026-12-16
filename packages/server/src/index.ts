@@ -8,6 +8,7 @@ import type { DocInfo } from '../../protocol/src/index.ts';
 import { Auth } from './auth.ts';
 import { CoworkHttp } from './http.ts';
 import { CoworkHub, looksLikeDoc, type HubOptions } from './hub.ts';
+import type { LocalSuggester } from './local-suggest.ts';
 import { RelayLink, type RelayState } from './relay-client.ts';
 import { decodeSaved, SAVED_EXT } from './saved-file.ts';
 import { DocStore, SAVE_FORMAT, stamp, type LoadedSession, type SessionMeta } from './store.ts';
@@ -21,6 +22,7 @@ export { RelayClient, RelayLink, parseRelayAddress, type LlmUpstream, type Relay
 export { LlmGateway, llmBaseUrl, maskKey, type LevelLog, type LlmConfig, type LlmFetch, type LogLevel } from './llm-gateway.ts';
 export { createLogFile } from './log-file.ts';
 export { RelayServer } from './relay-server.ts';
+export { LocalSuggest, type LocalSuggester } from './local-suggest.ts';
 export { electronRefusesArgs, relayConfig, urlLikeArg, type RelayConfig } from './relay-config.ts';
 export { ManifestSource, makeFetchText, manifestUrlOf, type TrustConfig } from './manifest-source.ts';
 export { parseManifest, buildManifest, type Manifest } from './asset-manifest.ts';
@@ -68,6 +70,11 @@ export interface HostOptions {
   onRelay?: (state: RelayState) => void;
   /** The relay address chosen in the share panel (null = disconnected), to remember it. */
   onRelayAddress?: (address: string | null) => void;
+  /**
+   * The host PC's word dictionary (local-suggest.ts): suggestions when no model answers. It learns
+   * from the session unless the document was taken from Hangul (DRM).
+   */
+  local?: LocalSuggester | null;
 }
 
 export interface HostSession {
@@ -122,6 +129,7 @@ export function openSession(opts: Pick<HostOptions, 'docPath' | 'docBytes' | 're
       sourcePath: path,
       outputDir: opts.outputDir ?? dirname(path),
       createdAt: now,
+      drm: true,
     };
   } else if (extname(path).toLowerCase() === `.${SAVED_EXT}`) {
     // an intermediate file of an older version: the shared document keeps its original name
@@ -207,6 +215,7 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
   });
   http.setRelay(relay);
   hub.setLlm(relay); // autocomplete goes through the relay when it has a model (docs/autocomplete.md)
+  hub.setLocal(opts.local ?? null, { learn: !session.meta.drm }); // ... else the host PC's word dictionary
   if (opts.relay) relay.connect(opts.relay);
   return {
     hub,

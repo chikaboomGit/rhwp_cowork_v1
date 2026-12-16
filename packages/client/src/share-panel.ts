@@ -209,14 +209,22 @@ export class SharePanel {
     hl.addEventListener('change', () => this.highlights.setEnabled(hl.checked));
     out.push(h('label', { cls: 'rc-row' }, hl, ' 작성자 하이라이트 보기'));
 
-    // autocomplete (docs/autocomplete.md): this PC's switch; offered while the host reaches a model
+    // autocomplete (docs/autocomplete.md): this PC's switch; from a model when the host reaches one,
+    // else from the host PC's word dictionary (9절)
     const acOn = autocompleteOn();
     const ac = h('input', { type: 'checkbox', checked: acOn });
     ac.addEventListener('change', () => {
       setAutocompleteOn(ac.checked);
       this.render();
     });
-    const acNote = !acOn ? '' : this.session.autocompleteAvailable ? ' — 잠시 멈추면 추천, Tab 넣기 · Esc 닫기' : ' — 지금은 쓸 수 없음(호스트가 모델이 있는 중계 서버에 연결되어야 함)';
+    const src = this.session.autocompleteSource;
+    const acNote = !acOn
+      ? ''
+      : src === 'model'
+        ? ' — 잠시 멈추면 추천, Tab 넣기 · Esc 닫기'
+        : src === 'local'
+          ? ' — 모델 서버에 닿지 않아 호스트 PC의 단어 사전으로 추천합니다'
+          : ' — 지금은 쓸 수 없음(호스트가 모델이 있는 중계 서버에 연결되어야 함)';
     out.push(h('label', { cls: 'rc-row' }, ac, ` 자동완성 추천 보기`, h('small', {}, acNote)));
 
     // confirmed versions

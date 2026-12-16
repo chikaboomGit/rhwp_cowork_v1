@@ -2,13 +2,14 @@
 //
 //   node packages/server/src/cli.ts <문서.hwp|hwpx|json> [--port 7700] [--editor dir] [--join dir]
 //        [--sessions dir] [--out dir] [--resume sessionDir] [--name 호스트] [--relay 10.0.0.5:7800]
+//        [--local-suggest <dictionary.sqlite | :memory:>]   the host's word dictionary (docs/autocomplete.md 9)
 //   node packages/server/src/cli.ts --new <새 문서.hwpx>     start from rhwp's blank document
 
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { startHost } from './index.ts';
+import { LocalSuggest, startHost } from './index.ts';
 
 const repo = resolve(import.meta.dirname, '../../..');
 
@@ -25,6 +26,7 @@ const { values, positionals } = parseArgs({
     name: { type: 'string', default: '호스트' },
     app: { type: 'string' },
     relay: { type: 'string' },
+    'local-suggest': { type: 'string' },
   },
 });
 
@@ -46,6 +48,7 @@ const host = await startHost({
   hostName: values.name,
   appVersion: (JSON.parse(readFileSync(join(repo, 'packages/desktop/package.json'), 'utf8')) as { version: string }).version,
   relay: values.relay,
+  local: values['local-suggest'] ? LocalSuggest.open(values['local-suggest'] === ':memory:' ? ':memory:' : resolve(values['local-suggest']), { log: (l) => console.log(`[dictionary] ${l}`) }) : null,
   onRelay: (r) => {
     if (r.url) console.log(`중계 링크:   ${r.url}`);
     else if (r.status === 'refused') console.log(`중계 서버가 거절했습니다: ${r.reason}${r.relay ? ` (중계 서버 ${r.relay})` : ''}`);

@@ -19,6 +19,8 @@ import {
   type Batch,
   type CheckpointInfo,
   type ClientMsg,
+  type CompletionContext,
+  type CompletionSource,
   type DocInfo,
   type LockEntry,
   type LockKind,
@@ -27,6 +29,7 @@ import {
   type UserInfo,
 } from '../../protocol/src/index.ts';
 import { Auth, newSecret, type Participant, type ProfileResult } from './auth.ts';
+import type { LocalSuggester } from './local-suggest.ts';
 import type { LlmUpstream } from './relay-client.ts';
 import { SAVE_FORMAT, type DocStore, type LoadedSession } from './store.ts';
 
@@ -125,7 +128,12 @@ export class CoworkHub {
   private conns = new Map<string, HubConn>();
   /** Autocomplete (docs/autocomplete.md): where requests go, what editors were told, one request per user. */
   private llm: LlmUpstream | null = null;
-  private llmShown = false;
+  /** The host PC's word dictionary (local-suggest.ts): answers when no model can; learns unless `localLearn` is off. */
+  private local: LocalSuggester | null = null;
+  private localLearn = false;
+  /** Paragraphs taken from lexiconSeed in this session (a cap). */
+  private seeded = 0;
+  private llmShown: CompletionSource = 'off';
   private completions = new Map<string, { id: string; cancel: () => void }>();
   private completionAt = new Map<string, number>();
   private freeze: FreezeState | null = null;
@@ -276,6 +284,7 @@ export class CoworkHub {
 
   private dropUserState(userId: string): void {
     this.cancelCompletion(userId);
+    this.local?.forget(userId);
     this.completionAt.delete(userId);
     const hadLocks = this.seqr.locks.held(userId).length > 0;
     this.seqr.locks.release(userId);
@@ -324,7 +333,7 @@ export class CoworkHub {
       settings: { idleLockMs: this.opts.idleLockMs },
     });
     conn.sendBinary(encodeFrame({ kind: 'doc', id: 'base', seq: this.seqr.baseSeq }, this.baseBytes));
-    if (this.llmShown) this.sendTo(conn, { t: 'llm', available: true });
+    if (this.llmShown !== 'off') this.sendTo(conn, this.llmMsg());
   }
 
   private sendTo(conn: HubConn, msg: ServerMsg): void {
@@ -440,6 +449,9 @@ export class CoworkHub {
         if (c && c.id === msg.id) this.cancelCompletion(userId);
         return;
       }
+      case 'lexiconSeed':
+        this.onLexiconSeed(userId, msg.texts);
+        return;
       case 'ping':
         this.send(userId, { t: 'pong' });
         return;
@@ -454,12 +466,26 @@ export class CoworkHub {
     this.llmChanged();
   }
 
-  /** Re-read the upstream's availability and tell the editors when it changed. */
+  /**
+   * The host PC's word dictionary (docs/autocomplete.md 9): suggestions when no model answers, for
+   * every editor. `learn`: it learns from this session's typing and document (off for DRM documents).
+   */
+  setLocal(local: LocalSuggester | null, opts: { learn: boolean }): void {
+    this.local = local;
+    this.localLearn = Boolean(local) && opts.learn && !this.store.meta.drm;
+    this.llmChanged();
+  }
+
+  private llmMsg(): Extract<ServerMsg, { t: 'llm' }> {
+    return { t: 'llm', available: this.llmShown !== 'off', source: this.llmShown, ...(this.localLearn ? { learn: true } : {}) };
+  }
+
+  /** Re-read where suggestions come from and tell the editors when it changed. */
   llmChanged(): void {
-    const available = Boolean(this.llm?.available());
-    if (available === this.llmShown) return;
-    this.llmShown = available;
-    this.broadcast({ t: 'llm', available });
+    const source: CompletionSource = this.llm?.available() ? 'model' : this.local ? 'local' : 'off';
+    if (source === this.llmShown) return;
+    this.llmShown = source;
+    this.broadcast(this.llmMsg());
   }
 
   private onComplete(userId: string, msg: Extract<ClientMsg, { t: 'complete' }>): void {
@@ -469,24 +495,53 @@ export class CoworkHub {
     const end = (ok: boolean, reason?: string) => this.send(userId, { t: 'completeEnd', id, ok, ...(reason ? { reason } : {}) });
     const ctx = checkCompletionContext(msg);
     if (!ctx) return end(false, 'bad-request');
-    if (!this.llm?.available()) return end(false, 'unavailable');
+    const model = this.llm?.available() ? this.llm : null;
+    if (!model && !this.local) return end(false, 'unavailable');
     const now = this.now();
     // editors wait for a pause in typing; anything faster is not a person typing
     if (now - (this.completionAt.get(userId) ?? -Infinity) < 150) return end(false, 'busy');
     this.completionAt.set(userId, now);
+    if (this.localLearn) this.local!.learnTyping(userId, ctx.prefix);
+    if (!model) return this.answerLocally(userId, id, ctx);
     const entry = { id, cancel: () => {} };
+    let sent = false;
     this.completions.set(userId, entry);
-    entry.cancel = this.llm.complete(
+    entry.cancel = model.complete(
       ctx,
       (text) => {
-        if (this.completions.get(userId) === entry) this.send(userId, { t: 'completeChunk', id, text });
+        if (this.completions.get(userId) !== entry) return;
+        sent = true;
+        this.send(userId, { t: 'completeChunk', id, text });
       },
       (ok, reason) => {
         if (this.completions.get(userId) !== entry) return;
         this.completions.delete(userId);
+        // the model could not answer: the dictionary does, in the same request
+        if (!ok && !sent && this.local && reason !== 'bad-request') return this.answerLocally(userId, id, ctx);
         end(ok, reason);
       },
     );
+  }
+
+  /** One answer from the host PC's word dictionary (possibly nothing). */
+  private answerLocally(userId: string, id: string, ctx: CompletionContext): void {
+    const text = this.local?.suggest(ctx.prefix, ctx.suffix) ?? '';
+    if (text) this.send(userId, { t: 'completeChunk', id, text, src: 'local' });
+    this.send(userId, { t: 'completeEnd', id, ok: true });
+  }
+
+  /** Paragraphs of the opened document from the host's own editor, for the dictionary. */
+  private onLexiconSeed(userId: string, texts: unknown): void {
+    if (!this.localLearn || this.auth.get(userId)?.role !== 'host' || !Array.isArray(texts)) return;
+    const MAX_PARAS = 20_000;
+    const list = texts
+      .slice(0, 500)
+      .filter((t): t is string => typeof t === 'string')
+      .map((t) => t.slice(0, 4000))
+      .slice(0, Math.max(0, MAX_PARAS - this.seeded));
+    if (!list.length) return;
+    this.seeded += list.length;
+    this.local!.learnTexts(list);
   }
 
   private cancelCompletion(userId: string): void {

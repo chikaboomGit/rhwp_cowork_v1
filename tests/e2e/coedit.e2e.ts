@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { CURSOR_MARK } from '../../packages/protocol/src/index.ts';
-import { LlmGateway, RelayServer, startHost, type HostSession, type LlmFetch } from '../../packages/server/src/index.ts';
+import { LlmGateway, LocalSuggest, RelayServer, startHost, type HostSession, type LlmFetch } from '../../packages/server/src/index.ts';
 
 const repo = resolve(import.meta.dirname, '..', '..');
 const { values } = parseArgs({
@@ -326,6 +326,12 @@ async function autocompleteInCell(h: Peer, peers: Peer[]): Promise<void> {
   });
   assert.equal(c2.para, '', 'Tab without a box moved to the next (empty) cell');
   console.log('✔ autocomplete in a table cell: Tab accepts in place, one undo step, Tab without a box moves to the next cell');
+
+  // what the host's word dictionary is seeded with: body paragraphs and table cells
+  const texts = (await h.page.evaluate(() => (window as Any).__rhwpCowork.documentTexts())) as string[];
+  assert.ok(texts.includes('셀 내용'), 'a table cell is read');
+  assert.ok(texts.some((t) => t.includes('검토 결과를 보고드립니다.')), 'body paragraphs are read');
+  console.log(`✔ dictionary seed reads ${texts.length} paragraph(s), table cells included`);
 }
 
 /** Stand-in for vLLM: repeats the last word before the caret, then " 확인 결과를 보고함." (streamed). */
@@ -351,6 +357,34 @@ async function fakeModel() {
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   return { seen, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => server.close() };
+}
+
+/**
+ * No model: the host PC's word dictionary (docs/autocomplete.md 9) learns what is typed and
+ * completes a word it has seen, marked as a dictionary suggestion; Tab puts it in for everyone.
+ */
+async function dictionaryChecks(h: Peer, peers: Peer[]): Promise<void> {
+  await h.page.evaluate(() => (window as Any).__rhwpCowork.useDummyAutocomplete(false));
+  await waitFor('dictionary offered', () => h.page.evaluate(() => (window as Any).__rhwpCowork.session.autocompleteSource === 'local'));
+  await h.page.keyboard.press('Enter');
+  // each pause is a request; the host learns the words finished since the previous one
+  for (const piece of ['분기 실적을 ', '보고드립니다. ', '주간 실적을 ', '보고드립니다. ']) {
+    const before = (await ac(h)).stats.requests;
+    await h.page.keyboard.type(piece);
+    await waitFor('request after the pause', async () => (await ac(h)).stats.requests > before);
+    await sleep(200);
+  }
+  await h.page.keyboard.type('월간 실적을 보고드');
+  const shown = await waitFor('dictionary suggestion', async () => {
+    const a = await ac(h);
+    return a.visible && a.suggestion ? a : false;
+  });
+  assert.equal(shown.suggestion, '립니다');
+  const hint = await h.page.evaluate(() => document.querySelector('#rc-suggest .rc-suggest-hint')?.textContent ?? '');
+  assert.ok(hint.startsWith('단어 추천'), `marked as a dictionary suggestion: ${hint}`);
+  await h.page.keyboard.press('Tab');
+  await waitFor('dictionary suggestion everywhere', async () => (await converge(peers)).includes('월간 실적을 보고드립니다'));
+  console.log("✔ autocomplete without a model: the host PC's word dictionary completed a typed word for everyone");
 }
 
 /** Autocomplete the real way: the host's editor asks its hub, which asks the relay's model. */
@@ -382,6 +416,7 @@ async function main(): Promise<void> {
     lanAddress: '127.0.0.1',
     hub: { compactAfterMs: 2_000 },
     appVersion: '0.7.1',
+    local: LocalSuggest.open(':memory:'),
   });
   const base = `http://127.0.0.1:${host.port}`;
   let relay: RelayServer | null = null;
@@ -624,6 +659,7 @@ async function main(): Promise<void> {
     // is asked or shown while a Korean syllable is being composed
     await autocompleteChecks(h, peers);
     if (model) await autocompleteThroughRelay(h, peers, model);
+    else await dictionaryChecks(h, peers);
 
     // a large paste shows the progress dialog and reaches everyone (one batch with many paragraphs)
     await h.page.keyboard.press('Enter');
