@@ -1,10 +1,11 @@
 // Overlays drawn on top of the pages: other users' locks (Etherpad-style bars
-// with a name tag) and authorship highlights (who typed what). Nothing here
-// touches the document; positions come from rhwp's selection geometry.
+// with a name tag), authorship highlights (who typed what) and the change strip
+// next to the scroll bar. Nothing here touches the document; positions come from
+// rhwp's selection geometry.
 
 import type { LockEntry, ParaAddr } from '../../protocol/src/index.ts';
 import type { CoworkSession } from './session.ts';
-import { bodyKeyOf, mainDoc, pageRectToScreen, paraLength, scrollContent, selectionRects, visibleBodyWindow } from './rhwp-adapter.ts';
+import { bodyKeyOf, bodyParaOffsets, isHfAddr, mainDoc, pageRectToScreen, paraLength, scrollContent, selectionRects, visibleBodyWindow } from './rhwp-adapter.ts';
 
 interface Box {
   left: number;
@@ -151,6 +152,8 @@ export class HighlightOverlay {
   private hits: HitBox[] = [];
   private tip: HTMLDivElement;
   enabled = localStorage.getItem('rc-highlight') !== '0';
+  /** Called after the switch changes (the change strip follows it). */
+  onToggle: (() => void) | null = null;
 
   constructor(session: CoworkSession) {
     this.session = session;
@@ -164,6 +167,7 @@ export class HighlightOverlay {
     this.enabled = on;
     localStorage.setItem('rc-highlight', on ? '1' : '0');
     this.schedule();
+    this.onToggle?.();
   }
 
   schedule(): void {
@@ -223,5 +227,152 @@ export class HighlightOverlay {
     this.tip.style.display = 'block';
     this.tip.style.left = `${ev.clientX + 12}px`;
     this.tip.style.top = `${ev.clientY + 14}px`;
+  }
+}
+
+// ----------------------------------------------------------- change strip
+
+/** Paragraphs measured exactly per redraw; the rest are placed by page (see bodyParaOffsets). */
+const STRIP_PRECISE = 40;
+/** Marks closer than this (px on the strip) are drawn as one. */
+const STRIP_BUCKET = 4;
+/** Redraw delay after the first drawing, so typing does not measure on every key. */
+const STRIP_DELAY_MS = 400;
+
+interface StripMark {
+  y: number;
+  /** Scroll position to jump to. */
+  at: number;
+  color: string;
+  latest: number;
+  names: Set<string>;
+}
+
+/**
+ * Marks next to the scroll bar where text was written in this session (the same runs as the
+ * author highlights, so it follows the "작성자 하이라이트 보기" switch): one tick per paragraph
+ * in the colour of its latest author; clicking a tick scrolls there. Deletions and format
+ * changes leave no runs, so they have no tick. Ticks are recomputed only when the runs or the
+ * page layout change, never on scroll.
+ */
+export class ChangeStrip {
+  private session: CoworkSession;
+  private highlights: HighlightOverlay;
+  private frame = 0;
+  private version = 0;
+  private drawnKey = '';
+  private drawn = false;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private el: HTMLDivElement;
+
+  constructor(session: CoworkSession, highlights: HighlightOverlay) {
+    this.session = session;
+    this.highlights = highlights;
+    this.el = document.createElement('div');
+    this.el.id = 'rc-change-strip';
+    this.el.className = 'rc-change-strip';
+    document.body.appendChild(this.el);
+  }
+
+  /** The runs or the people changed: ticks must be recomputed. */
+  invalidate(): void {
+    this.version++;
+    this.schedule();
+  }
+
+  schedule(): void {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.render();
+    });
+  }
+
+  private render(): void {
+    const sc = document.getElementById('scroll-container');
+    if (!sc || !this.session.attribution() || !this.highlights.enabled) {
+      this.hide();
+      return;
+    }
+    // over the right edge of the page area, just left of the native scroll bar
+    const r = sc.getBoundingClientRect();
+    const width = 8;
+    this.el.style.left = `${r.left + sc.clientWidth - width - 1}px`;
+    this.el.style.top = `${r.top}px`;
+    this.el.style.height = `${sc.clientHeight}px`;
+    this.el.style.width = `${width}px`;
+    const key = `${this.version}|${sc.scrollHeight}|${sc.clientHeight}`;
+    if (key === this.drawnKey) return;
+    this.drawnKey = key;
+    // measuring costs milliseconds per paragraph on large documents: once typing pauses
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.draw(sc), this.drawn ? STRIP_DELAY_MS : 0);
+  }
+
+  private draw(sc: HTMLElement): void {
+    const attr = this.session.attribution();
+    if (!attr || !this.highlights.enabled) return;
+    // latest run per body paragraph (cells count for their table's paragraph)
+    const paras = new Map<number, { sec: number; para: number; author: string; ts: number; names: Set<string> }>();
+    for (const { addr, runs } of attr.entries()) {
+      if (isHfAddr(addr) || !runs.length) continue;
+      const top = addr.path.length ? addr.path[0]!.para : addr.para;
+      const k = bodyKeyOf(addr)!;
+      let p = paras.get(k);
+      if (!p) paras.set(k, (p = { sec: addr.sec, para: top, author: '', ts: -1, names: new Set() }));
+      for (const run of runs) {
+        p.names.add(run.author);
+        if (run.ts > p.ts) {
+          p.ts = run.ts;
+          p.author = run.author;
+        }
+      }
+    }
+    const list = [...paras.entries()].sort((a, b) => a[0] - b[0]).map(([, p]) => p);
+    const pos = list.length ? bodyParaOffsets(list, STRIP_PRECISE) : null;
+    this.drawn = true;
+    if (!pos) {
+      this.el.style.display = 'none';
+      this.el.replaceChildren();
+      return;
+    }
+    const scale = sc.clientHeight / Math.max(pos.total, sc.scrollHeight, 1);
+    const marks: StripMark[] = [];
+    list.forEach((p, i) => {
+      const docY = pos.y[i];
+      if (docY == null) return;
+      const y = Math.min(sc.clientHeight - 3, Math.max(0, docY * scale));
+      const last = marks[marks.length - 1];
+      if (last && y - last.y < STRIP_BUCKET) {
+        for (const n of p.names) last.names.add(n);
+        if (p.ts > last.latest) {
+          last.latest = p.ts;
+          last.color = this.session.userColor(p.author);
+        }
+        return;
+      }
+      marks.push({ y, at: docY, color: this.session.userColor(p.author), latest: p.ts, names: new Set(p.names) });
+    });
+
+    const frag = document.createDocumentFragment();
+    for (const m of marks) {
+      const d = document.createElement('div');
+      d.className = 'rc-change-mark';
+      d.style.cssText = `top:${m.y}px;background:${m.color}`;
+      const who = [...m.names].map((id) => this.session.userName(id));
+      d.title = `바뀐 곳: ${who.slice(0, 3).join(', ')}${who.length > 3 ? ` 외 ${who.length - 3}명` : ''} · ${hhmm(m.latest)}`;
+      d.addEventListener('click', () => sc.scrollTo({ top: Math.max(0, m.at - sc.clientHeight / 3), behavior: 'smooth' }));
+      frag.appendChild(d);
+    }
+    this.el.replaceChildren(frag);
+    this.el.style.display = 'block';
+  }
+
+  private hide(): void {
+    clearTimeout(this.timer);
+    this.el.style.display = 'none';
+    this.el.replaceChildren();
+    this.drawnKey = '';
+    this.drawn = false;
   }
 }

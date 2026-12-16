@@ -8,7 +8,7 @@ import { flush, installCapture, localBlob, setCaptureSuspended } from './capture
 import { Gates } from './gates.ts';
 import { Autocomplete, DummyProvider, type CompletionProvider } from './autocomplete.ts';
 import { installHwpKeymap, setSuggestionKeys } from './hwp-keymap.ts';
-import { HighlightOverlay, LockOverlay } from './overlays.ts';
+import { ChangeStrip, HighlightOverlay, LockOverlay } from './overlays.ts';
 import { RemoteApplier } from './remote-apply.ts';
 import {
   bodyCharProps,
@@ -276,6 +276,9 @@ async function boot(): Promise<void> {
 
   const locks = new LockOverlay(session);
   const highlights = new HighlightOverlay(session);
+  const strip = new ChangeStrip(session, highlights);
+  highlights.onToggle = () => strip.invalidate();
+  Object.assign((window as unknown as { __rhwpCowork: object }).__rhwpCowork, { highlights }); // tests
   const panel = new SharePanel(session, highlights);
   const busy = new BusyDialog();
   installPasteProgress({
@@ -305,6 +308,7 @@ async function boot(): Promise<void> {
   onRelayout(() => {
     locks.schedule();
     highlights.schedule();
+    strip.schedule();
   });
   onCaretMove(() => {
     if (!started) return;
@@ -339,6 +343,7 @@ async function boot(): Promise<void> {
         panel.render();
         locks.schedule();
         highlights.schedule();
+        strip.invalidate();
         break;
       case 'locks':
         locks.schedule();
@@ -346,6 +351,7 @@ async function boot(): Promise<void> {
         break;
       case 'attribution':
         highlights.schedule();
+        strip.invalidate();
         break;
       case 'freeze':
         if (e.holderName && session.frozenBy !== session.you?.id) {
@@ -367,6 +373,15 @@ async function boot(): Promise<void> {
         break;
       case 'train':
         panel.render();
+        break;
+      case 'waiting':
+        banner('호스트의 입장 승인을 기다리는 중입니다. 호스트가 승인하면 문서가 열립니다.', 'offline');
+        panel.setStatus('승인 대기 중');
+        break;
+      case 'entries':
+        for (const name of e.added) toast(`${name}님이 입장을 요청했습니다. 공동편집 패널에서 승인하거나 거절하세요.`);
+        if (e.added.length) panel.show();
+        else panel.render();
         break;
       case 'remoteBusy':
         showRemoteBusy(busy, e.phase, session.userName(e.author), e.bytes);

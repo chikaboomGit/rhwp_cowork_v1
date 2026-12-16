@@ -134,7 +134,22 @@ export type ServerMsg =
    * keeps a training record (--train-db) and the document is not a DRM one; `on` unless the host turned it off.
    */
   | { t: 'train'; offered: boolean; on: boolean }
-  | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' };
+  /** Before the welcome, while approval is on: the host has not let this person in yet. */
+  | { t: 'entry'; state: 'waiting' }
+  /** To the host only: people waiting for approval, and whether approval is on. */
+  | { t: 'entryRequests'; approval: boolean; list: EntryRequest[] }
+  /** `denied`: the host refused the entry request; `expired`: nobody answered it in time. */
+  | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' | 'denied' | 'expired' };
+
+/** Someone who opened the invite link and waits for the host (auth.ts, hub.admit). */
+export interface EntryRequest {
+  id: string;
+  name: string;
+  /** Address as the host sees it (the relay's for relayed people). */
+  ip: string;
+  /** When they asked (ms). */
+  at: number;
+}
 
 export interface FrameHeader {
   kind: 'doc' | 'blob';

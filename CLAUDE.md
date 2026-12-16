@@ -62,6 +62,12 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   without session or host details. The share panel's relay box is prefilled with `otmgt.fss.or.kr` (`relayDefault`; prefill only, the host presses
   [연결]; [끊기] sticks per PC). Default version policy `same` (only hosts of the relay's version; others are told to update);
   `verified` is not implemented and refused. Direct (P2P) links stay as they are. Session cookies are named `rc_sid_<8 hex>`.
+- Entry approval (0.8.5, user decisions 2026-12-16): on by default (`rhwp-cowork.json` `"approveJoins": false`, share panel
+  switch per session, `startHost({ approval })`; library default off). A joiner is a pending participant (`auth.ts`
+  `approved: false`): after the sealed auth `hub.admit()` holds the connection (`entry` message only, no document, no user
+  list, its messages ignored) until the host's `entry/approve` (admin API, host only); `entry/deny`, and `kick` while approval is
+  on, ban the name for the session (`denied`, also in the relay's `JOIN_REASONS`); requests end after 10 min (`expired`).
+  Approved names cannot change while approval is on (colours can). Keep the waiting state before `hub.attach`.
 - Autocomplete (`docs/autocomplete.md`, user decisions 2026-12-15): the **relay** exe holds the model server (`--vllm-url`,
   `--vllm-key` or env `RHWP_VLLM_KEY`, never from `rhwp-cowork.json`; `--vllm-model`) and answers hosts over the tunnel
   (`TUN_LLM_*`, `llm-gateway.ts`, Electron `net.fetch`); editors ask their host hub over the encrypted WebSocket
@@ -105,7 +111,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   model server `llm-gateway.ts`, relay log `log-file.ts`, tunnel encryption `tunnel-cipher.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
-  `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
+  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts`, `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
   `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,

@@ -127,6 +127,15 @@ export class SharePanel {
     this.render();
   }
 
+  /** Open the panel (an entry request needs the host's answer). */
+  show(): void {
+    if (!this.open) {
+      this.open = true;
+      if (this.isHost()) void this.refreshAdmin();
+    }
+    this.render();
+  }
+
   setStatus(text: string): void {
     this.statusText = text;
     this.render();
@@ -177,6 +186,7 @@ export class SharePanel {
     const out: HTMLElement[] = [];
     const doc = this.session.doc;
     if (doc) out.push(h('div', { cls: 'rc-doc' }, doc.name));
+    if (this.isHost() && this.session.entries.length) out.push(this.entrySection());
 
     // participants = author legend
     const list = h('ul', { cls: 'rc-users' });
@@ -197,7 +207,8 @@ export class SharePanel {
         mk.addEventListener('click', () => void this.act('role', { id: u.id, role: u.role === 'admin' ? 'editor' : 'admin' }));
         const kick = h('button', { type: 'button', textContent: '내보내기' });
         kick.addEventListener('click', () => {
-          if (confirm(`${u.name}님을 공동편집에서 내보낼까요?`)) void this.act('kick', { id: u.id });
+          const ban = this.session.approval ? '\n승인 입장 중이므로 이 공동편집에서는 같은 이름으로 다시 들어올 수 없습니다.' : '';
+          if (confirm(`${u.name}님을 공동편집에서 내보낼까요?${ban}`)) void this.act('kick', { id: u.id });
         });
         li.append(mk, kick);
       }
@@ -262,6 +273,21 @@ export class SharePanel {
 
     if (this.isHost()) out.push(this.hostSection());
     return out;
+  }
+
+  /** People waiting for the host's approval (auth.ts): approve or refuse each. */
+  private entrySection(): HTMLElement {
+    const list = h('ul', { cls: 'rc-users rc-entries' });
+    for (const e of this.session.entries) {
+      const ok = h('button', { type: 'button', cls: 'rc-primary', textContent: '승인' });
+      ok.addEventListener('click', () => void this.act('entry/approve', { id: e.id }));
+      const no = h('button', { type: 'button', textContent: '거절' });
+      no.addEventListener('click', () => {
+        if (confirm(`${e.name}님의 입장을 거절할까요? 이 공동편집에서는 같은 이름으로 다시 요청할 수 없습니다.`)) void this.act('entry/deny', { id: e.id });
+      });
+      list.appendChild(h('li', {}, e.name, h('small', {}, `${e.ip} · ${time(e.at)}`), ok, no));
+    }
+    return h('section', { cls: 'rc-entry' }, h('h4', {}, `입장 요청 (${this.session.entries.length})`), list);
   }
 
   /** Change my display name and colour; also kept for next time (profile-store.ts). */
@@ -367,6 +393,25 @@ export class SharePanel {
     const revoke = h('button', { type: 'button', textContent: '참여 중지' });
     revoke.addEventListener('click', () => void this.act('invite/revoke', {}));
     sec.append(h('div', { cls: 'rc-row' }, extend, reissue, revoke));
+
+    // entry approval (user decision 2026-12-16: on by default, the host may turn it off for this session)
+    const appr = h('input', { type: 'checkbox', checked: this.session.approval });
+    appr.addEventListener('change', () => {
+      if (!appr.checked && this.session.entries.length && !confirm('승인을 끄면 기다리는 사람이 모두 바로 들어옵니다. 계속할까요?')) {
+        appr.checked = true;
+        return;
+      }
+      void this.act('entry/mode', { on: appr.checked });
+    });
+    sec.append(
+      h(
+        'label',
+        { cls: 'rc-row' },
+        appr,
+        ' 입장 승인 받기',
+        h('small', {}, appr.checked ? ' — 링크를 받은 사람도 호스트가 승인해야 들어옵니다. 승인된 이름은 바꿀 수 없습니다.' : ' — 링크를 가진 사람은 누구나 바로 들어옵니다.'),
+      ),
+    );
 
     sec.append(...this.relaySection(s));
 

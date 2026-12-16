@@ -1,6 +1,6 @@
 {
   "name": "@rhwp-cowork/server",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "private": true,
   "description": "Host-side HTTP/WebSocket hub for rhwp-cowork",
   "type": "module",

@@ -25,6 +25,7 @@ import {
   type ClientMsg,
   type CompletionSource,
   type DocInfo,
+  type EntryRequest,
   type LockEntry,
   type LockTarget,
   type OpClass,
@@ -65,12 +66,22 @@ export type SessionEvent =
   /** Autocomplete became available / unavailable, or its source changed (model / the host's dictionary). */
   | { t: 'llm'; available: boolean }
   /** Recording suggestion choices for training was offered / allowed / stopped (docs/autocomplete.md 10). */
-  | { t: 'train' };
+  | { t: 'train' }
+  /** This person waits for the host's approval (before the document arrives). */
+  | { t: 'waiting' }
+  /** Host: the entry requests changed; `added`: names that newly asked. */
+  | { t: 'entries'; added: string[] };
 
 const utf8 = new TextEncoder();
 const utf8d = new TextDecoder();
 const KEY_MISSING = '이 창에는 연결에 필요한 보안 키가 없습니다. 받은 참여 링크로 다시 들어오세요.';
 const KEY_REFUSED = '보안 키가 맞지 않아 호스트가 연결을 거절했습니다. 새 참여 링크를 받아 다시 들어오세요.';
+const BYE_TEXT: Record<string, string> = {
+  kicked: '호스트가 연결을 끊었습니다.',
+  replaced: '다른 창에서 같은 사용자로 접속했습니다.',
+  denied: '호스트가 입장을 거절했습니다.',
+  expired: '호스트가 10분 안에 승인하지 않아 입장 요청이 끝났습니다. 참여 링크를 다시 열어 요청하세요.',
+};
 
 /** Longest model text kept per request (the editor shows far less). */
 const MAX_COMPLETION_TEXT = 4096;
@@ -98,6 +109,9 @@ export class CoworkSession {
   doc: DocInfo | null = null;
   users: UserInfo[] = [];
   checkpoints: CheckpointInfo[] = [];
+  /** Host only: people waiting for approval, and whether joiners must wait. */
+  entries: EntryRequest[] = [];
+  approval = false;
   /** Lock table in server coordinates at sync.seq. */
   private serverLocks: LockEntry[] = [];
   sync: ClientSync | null = null;
@@ -317,7 +331,7 @@ export class CoworkSession {
       this.welcome = msg;
       return;
     }
-    if (!this.sync && msg.t !== 'bye' && msg.t !== 'notice' && msg.t !== 'pong') return;
+    if (!this.sync && msg.t !== 'bye' && msg.t !== 'notice' && msg.t !== 'pong' && msg.t !== 'entry' && msg.t !== 'entryRequests') return;
     if (msg.t === 'op' && data.length > BIG_REMOTE && msg.entry.batch.author !== this.you?.id) {
       void this.handleBig(msg, data.length);
       return;
@@ -489,12 +503,22 @@ export class CoworkSession {
       case 'notice':
         this.emit({ t: 'notice', level: msg.level, text: msg.text });
         return;
+      case 'entry':
+        this.emit({ t: 'waiting' });
+        return;
+      case 'entryRequests': {
+        const known = new Set(this.entries.map((e) => e.id));
+        this.entries = Array.isArray(msg.list) ? msg.list : [];
+        this.approval = msg.approval === true;
+        this.emit({ t: 'entries', added: this.entries.filter((e) => !known.has(e.id)).map((e) => e.name) });
+        return;
+      }
       case 'bye':
         this.stopped = msg.reason !== 'replaced' ? true : this.stopped;
         this.emit({
           t: 'status',
           state: 'ended',
-          detail: msg.reason === 'kicked' ? '호스트가 연결을 끊었습니다.' : msg.reason === 'replaced' ? '다른 창에서 같은 사용자로 접속했습니다.' : '공동편집 세션이 끝났습니다.',
+          detail: BYE_TEXT[msg.reason] ?? '공동편집 세션이 끝났습니다.',
         });
         if (msg.reason === 'replaced') this.stopped = true;
         return;

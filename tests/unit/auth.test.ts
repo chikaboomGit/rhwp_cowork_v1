@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AUTHOR_COLORS } from '../../packages/protocol/src/index.ts';
-import { Auth } from '../../packages/server/src/auth.ts';
+import { Auth, ENTRY_WAIT_MS, MAX_PENDING } from '../../packages/server/src/auth.ts';
 
 function clock(start = 1_000_000) {
   const c = { t: start, now: () => c.t };
@@ -124,4 +124,28 @@ test('participants change their own name and colour', () => {
   assert.deepEqual(auth.setProfile(id, { name: '새이름', color: b.participant.color }), { ok: false, reason: 'color-taken' });
   assert.equal(auth.get(id)!.name, '김 민수b', 'a refused change changes nothing');
   assert.deepEqual(auth.setProfile('nobody', { name: 'x' }), { ok: false, reason: 'unknown' });
+});
+
+test('entry approval: pending requests expire, are capped and refused names stay out', () => {
+  let t = 1_000;
+  const a = new Auth({ tokenTtlMs: 24 * 60 * 60_000, maxParticipants: 100, joinAttemptsPerMinute: 1000, approval: true, now: () => t });
+  const token = a.inviteInfo().token;
+  const r = a.join(token, '김민수', '10.0.0.2');
+  assert.ok(r.ok && !r.participant.approved);
+  assert.deepEqual(a.pending().map((p) => p.name), ['김민수']);
+  t += ENTRY_WAIT_MS - 1;
+  assert.deepEqual(a.expirePending(), []);
+  t += 1;
+  assert.deepEqual(a.expirePending().map((p) => p.name), ['김민수']);
+  assert.equal(a.all().length, 0);
+  for (let i = 0; i < MAX_PENDING; i++) assert.ok(a.join(token, `p${i}`, '10.0.0.3').ok);
+  assert.deepEqual(a.join(token, 'one-more', '10.0.0.3'), { ok: false, reason: 'full' });
+  const p0 = a.pending()[0]!;
+  assert.equal(a.ban(p0.id)!.name, 'p0');
+  assert.deepEqual(a.join(token, 'P0', '10.0.0.4'), { ok: false, reason: 'denied' }, 'refused names are compared without case');
+  // the host is never pending, and approval off lets new joiners straight in
+  assert.ok(a.joinHost('호스트', '127.0.0.1').approved);
+  a.approval = false;
+  const b = a.join(token, '이영희', '10.0.0.5');
+  assert.ok(b.ok && b.participant.approved);
 });

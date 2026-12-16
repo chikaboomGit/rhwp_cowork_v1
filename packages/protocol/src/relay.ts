@@ -343,7 +343,7 @@ export function checkInviteBody(body: unknown, relayHasApp: boolean): Record<str
   return out;
 }
 
-const JOIN_REASONS: readonly string[] = ['invalid-token', 'expired', 'full', 'rate-limited', 'bad-name', 'name-taken', 'bad-request'];
+const JOIN_REASONS: readonly string[] = ['invalid-token', 'expired', 'full', 'rate-limited', 'bad-name', 'name-taken', 'denied', 'bad-request'];
 
 /** The host's answer to POST /api/join: {ok:true, redirect:'/edit/'} (with a cookie) or {ok:false, reason}. */
 export function checkJoinBody(body: unknown, hasCookie: boolean): Record<string, unknown> | null {

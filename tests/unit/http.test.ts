@@ -177,3 +177,94 @@ test('join flow, editor gate, admin API and WebSocket handshake', async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('entry approval: joiners wait sealed until the host approves; refused names stay out', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-entry-'));
+  const editorDir = join(root, 'editor');
+  mkdirSync(editorDir, { recursive: true });
+  writeFileSync(join(editorDir, 'index.html'), '<!doctype html><title>editor</title>');
+  const docPath = join(root, '보고서.hwp');
+  writeFileSync(docPath, HWP);
+  const host = await startHost({ docPath, sessionsRoot: join(root, 'sessions'), editorDir, joinDir: join(repo, 'packages/join-page'), port: 0, bind: '127.0.0.1', approval: true });
+  const base = `http://127.0.0.1:${host.port}`;
+  const wsUrl = `ws://127.0.0.1:${host.port}/ws`;
+  const { token, key } = host.auth.inviteInfo();
+  const sockets: WebSocket[] = [];
+  const join_ = async (name: string) => {
+    const r = await fetch(`${base}/api/join`, { method: 'POST', body: JSON.stringify({ token, name }) });
+    return { status: r.status, body: (await r.json()) as { ok: boolean; reason?: string }, cookie: (r.headers.get('set-cookie') ?? '').split(';')[0]! };
+  };
+  const admin = async (action: string, body: Record<string, unknown>) =>
+    (await (await fetch(`${base}/api/admin/${action}`, { method: 'POST', headers: { 'x-admin-key': host.auth.adminKey }, body: JSON.stringify(body) })).json()) as Record<string, unknown>;
+  try {
+    // the host's editor is told who waits
+    const hr = await fetch(host.hostUrl, { redirect: 'manual' });
+    const hostCookie = (hr.headers.get('set-cookie') ?? '').split(';')[0]!;
+    const hostWs = secureSocket(wsUrl, { cookie: hostCookie, origin: base }, fromBase64Url(host.auth.hostKey)!);
+    sockets.push(hostWs.ws);
+    await hostWs.until(() => hostWs.texts.find((m) => m.t === 'welcome'));
+    const first = await hostWs.until(() => hostWs.texts.find((m) => m.t === 'entryRequests'));
+    assert.deepEqual(first, { t: 'entryRequests', approval: true, list: [] });
+
+    const kim = await join_('김민수');
+    assert.equal(kim.status, 200);
+    const kimWs = secureSocket(wsUrl, { cookie: kim.cookie, origin: base }, fromBase64Url(key)!);
+    sockets.push(kimWs.ws);
+    await kimWs.until(() => kimWs.texts.find((m) => m.t === 'entry'));
+    const asked = await hostWs.until(() => hostWs.texts.find((m) => m.t === 'entryRequests' && m.list.length === 1));
+    assert.equal(asked.t === 'entryRequests' && asked.list[0]!.name, '김민수');
+    // waiting: no document, no user list, messages ignored, not listed among participants
+    kimWs.send({ t: 'ping' });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.deepEqual(kimWs.texts.map((m) => m.t), ['entry']);
+    assert.equal(kimWs.frames.length, 0);
+    assert.ok(!host.hub.users().some((u) => u.name === '김민수'));
+
+    // approve: the welcome and the document follow on the same connection
+    const kimId = host.auth.all().find((p) => p.name === '김민수')!.id;
+    assert.equal((await admin('entry/approve', { id: kimId })).ok, true);
+    await kimWs.until(() => kimWs.texts.find((m) => m.t === 'welcome'));
+    await kimWs.until(() => kimWs.frames[0]);
+    assert.ok(host.hub.users().some((u) => u.name === '김민수' && u.connected));
+    // the approved name stays; the colour may change
+    kimWs.send({ t: 'profile', name: '김팀장' });
+    const n = await kimWs.until(() => kimWs.texts.find((m) => m.t === 'notice'));
+    assert.match(n.t === 'notice' ? n.text : '', /바꿀 수 없습니다/);
+    assert.equal(host.auth.get(kimId)!.name, '김민수');
+
+    // deny: told, closed, and the name cannot ask again
+    const lee = await join_('이영희');
+    const leeWs = secureSocket(wsUrl, { cookie: lee.cookie, origin: base }, fromBase64Url(key)!);
+    sockets.push(leeWs.ws);
+    await leeWs.until(() => leeWs.texts.find((m) => m.t === 'entry'));
+    const leeId = host.auth.all().find((p) => p.name === '이영희')!.id;
+    assert.equal((await admin('entry/deny', { id: leeId })).ok, true);
+    const bye = await leeWs.until(() => leeWs.texts.find((m) => m.t === 'bye'));
+    assert.deepEqual(bye, { t: 'bye', reason: 'denied' });
+    await leeWs.closed;
+    assert.deepEqual((await join_('이영희')).body, { ok: false, reason: 'denied' });
+    assert.equal(host.auth.get(leeId), undefined);
+
+    // kicked while approval is on: the name stays out too
+    assert.equal((await admin('kick', { id: kimId })).ok, true);
+    assert.deepEqual((await join_('김민수')).body, { ok: false, reason: 'denied' });
+
+    // approval off: whoever waits comes in, new joiners go straight in
+    const park = await join_('박지훈');
+    const parkWs = secureSocket(wsUrl, { cookie: park.cookie, origin: base }, fromBase64Url(key)!);
+    sockets.push(parkWs.ws);
+    await parkWs.until(() => parkWs.texts.find((m) => m.t === 'entry'));
+    const st = await admin('entry/mode', { on: false });
+    assert.equal(st.approval, false);
+    await parkWs.until(() => parkWs.texts.find((m) => m.t === 'welcome'));
+    const choi = await join_('최수진');
+    const choiWs = secureSocket(wsUrl, { cookie: choi.cookie, origin: base }, fromBase64Url(key)!);
+    sockets.push(choiWs.ws);
+    await choiWs.until(() => choiWs.texts.find((m) => m.t === 'welcome'));
+    assert.ok(!choiWs.texts.some((m) => m.t === 'entry'));
+  } finally {
+    for (const s of sockets) s.close();
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

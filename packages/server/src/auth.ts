@@ -6,6 +6,11 @@
 // after the invite expires, until the session ends, the user is kicked, or the
 // host re-issues the token with "disconnect existing participants".
 //
+// With approval on (the host's default, user decision 2026-12-16) a joiner is only a pending
+// request until the host approves it: the encrypted connection waits before the hub sees it
+// (hub.admit). Refused or removed names cannot ask again in this session, and approved
+// participants keep the name the host approved.
+//
 // Each invite also carries a session key (docs/lan-encryption.md). It travels only in the
 // link's fragment (#k=...), which browsers never send, and encrypts the WebSocket of
 // everyone who joined with that link. The host's editor has a key of its own.
@@ -41,19 +46,30 @@ export interface Participant {
   joinedAt: number;
   /** Session key (32 bytes, base64url) that encrypts this participant's connection. */
   key: string;
+  /** Let in by the host (always true for the host, and while approval is off). */
+  approved: boolean;
 }
+
+/** Pending requests are dropped after this long without an answer. */
+export const ENTRY_WAIT_MS = 10 * 60_000;
+/** At most this many requests wait at a time (a flood must not fill the session). */
+export const MAX_PENDING = 20;
 
 export type JoinResult =
   | { ok: true; participant: Participant }
-  | { ok: false; reason: 'invalid-token' | 'expired' | 'full' | 'rate-limited' | 'bad-name' | 'name-taken' };
+  | { ok: false; reason: 'invalid-token' | 'expired' | 'full' | 'rate-limited' | 'bad-name' | 'name-taken' | 'denied' };
 
-export type ProfileResult = { ok: true; participant: Participant } | { ok: false; reason: 'bad-name' | 'name-taken' | 'bad-color' | 'color-taken' | 'unknown' };
+export type ProfileResult =
+  | { ok: true; participant: Participant }
+  | { ok: false; reason: 'bad-name' | 'name-taken' | 'name-locked' | 'bad-color' | 'color-taken' | 'unknown' };
 
 export interface AuthOptions {
   tokenTtlMs: number;
   maxParticipants: number;
   /** Failed join attempts allowed per IP per minute. */
   joinAttemptsPerMinute: number;
+  /** Joiners wait for the host's approval (default false here; the desktop host turns it on). */
+  approval?: boolean;
   now?: () => number;
 }
 
@@ -62,7 +78,10 @@ export class Auth {
   private byId = new Map<string, Participant>();
   private bySession = new Map<string, Participant>();
   private attempts = new Map<string, number[]>();
+  /** Names refused or removed by the host in this session (lower case). */
+  private banned = new Set<string>();
   private opts: AuthOptions;
+  approval: boolean;
   /** Who counts for "name / colour in use": set by the hub to connected people and the host. */
   private active: (p: Participant) => boolean = () => true;
   readonly adminKey = newSecret(24);
@@ -71,6 +90,7 @@ export class Auth {
 
   constructor(opts: AuthOptions) {
     this.opts = opts;
+    this.approval = opts.approval === true;
     this.invite = { token: newSecret(), key: newSecret(32), expiresAt: this.now() + opts.tokenTtlMs, revoked: false };
   }
 
@@ -159,24 +179,57 @@ export class Auth {
     }
     const name = Auth.cleanName(rawName);
     if (!name) return { ok: false, reason: 'bad-name' };
+    if (this.banned.has(name.toLowerCase())) {
+      this.noteFailure(ip);
+      return { ok: false, reason: 'denied' };
+    }
     if (this.nameTaken(name, null)) return { ok: false, reason: 'name-taken' };
     const editors = [...this.byId.values()].filter((p) => p.role !== 'host').length;
     if (editors >= this.opts.maxParticipants) return { ok: false, reason: 'full' };
-    return { ok: true, participant: this.add(name, 'editor', ip, this.invite.key, color) };
+    if (this.approval && this.pending().length >= MAX_PENDING) return { ok: false, reason: 'full' };
+    return { ok: true, participant: this.add(name, 'editor', ip, this.invite.key, color, !this.approval) };
+  }
+
+  /** Requests waiting for the host, oldest first. */
+  pending(): Participant[] {
+    return [...this.byId.values()].filter((p) => !p.approved).sort((a, b) => a.joinedAt - b.joinedAt);
+  }
+
+  approve(id: string): Participant | undefined {
+    const p = this.byId.get(id);
+    if (!p || p.approved) return undefined;
+    p.approved = true;
+    return p;
+  }
+
+  /** Remove someone and keep their name out for the rest of the session (refused or removed). */
+  ban(id: string): Participant | undefined {
+    const p = this.byId.get(id);
+    if (!p || p.role === 'host') return undefined;
+    this.banned.add(p.name.toLowerCase());
+    return this.remove(id);
+  }
+
+  /** Drop requests older than ENTRY_WAIT_MS; returns them. */
+  expirePending(): Participant[] {
+    const t = this.now();
+    return this.pending()
+      .filter((p) => t - p.joinedAt >= ENTRY_WAIT_MS)
+      .map((p) => this.remove(p.id)!);
   }
 
   /** The host joins with the admin key (checked by the caller: loopback only). */
   joinHost(name: string, ip: string, color?: unknown): Participant {
     const existing = [...this.byId.values()].find((p) => p.role === 'host');
     if (existing) return existing;
-    return this.add(name, 'host', ip, this.hostKey, color);
+    return this.add(name, 'host', ip, this.hostKey, color, true);
   }
 
-  private add(name: string, role: Role, ip: string, key: string, wanted?: unknown): Participant {
+  private add(name: string, role: Role, ip: string, key: string, wanted: unknown, approved: boolean): Participant {
     const id = `u${newSecret(6)}`;
     const taken = new Set([...this.byId.values()].map((p) => p.color));
     const color = this.freeColor(wanted, null) ?? colorFor(id, taken);
-    const p: Participant = { id, sessionId: newSecret(24), name, color, role, ip, joinedAt: this.now(), key };
+    const p: Participant = { id, sessionId: newSecret(24), name, color, role, ip, joinedAt: this.now(), key, approved };
     this.byId.set(id, p);
     this.bySession.set(p.sessionId, p);
     return p;
@@ -210,6 +263,8 @@ export class Auth {
     if (change.name !== undefined) {
       const n = Auth.cleanName(change.name);
       if (!n) return { ok: false, reason: 'bad-name' };
+      // the host approved this name: it stays while approval is on (colours may change)
+      if (this.approval && p.role !== 'host' && n !== p.name) return { ok: false, reason: 'name-locked' };
       if (this.nameTaken(n, id)) return { ok: false, reason: 'name-taken' };
       name = n;
     }

@@ -483,6 +483,8 @@ export class CoworkHttp {
       invite: { token: inv.token, expiresAt: inv.expiresAt, revoked: inv.revoked, url: this.inviteUrl() },
       lan: { current: primaryLanAddress(this.lan), all: listLanAddresses(), port: this.port },
       users,
+      approval: this.hub.auth.approval,
+      entries: this.hub.entryRequests(),
       locks: this.hub.lockList(),
       checkpoints: this.hub.checkpointList(),
       seq: this.hub.seq,
@@ -524,6 +526,14 @@ export class CoworkHttp {
         return json(res, 200, { ok: true, ...this.adminState() });
       case 'kick':
         return json(res, 200, { ok: this.hub.kick(id) });
+      case 'entry/approve':
+        return json(res, 200, { ok: this.hub.approve(id) });
+      case 'entry/deny':
+        return json(res, 200, { ok: this.hub.deny(id) });
+      case 'entry/mode':
+        if (typeof body.on !== 'boolean') return json(res, 400, { ok: false });
+        this.hub.setApproval(body.on);
+        return json(res, 200, { ok: true, ...this.adminState() });
       case 'role':
         return json(res, 200, { ok: body.role === 'admin' || body.role === 'editor' ? this.hub.setRole(id, body.role) : false });
       case 'relay':
@@ -630,8 +640,8 @@ export class CoworkHttp {
         if (plain.kind !== KIND_TEXT || Buffer.from(plain.payload).toString('utf8') !== AUTH_TEXT) return refuse(CLOSE_BAD_KEY, 'bad auth');
         attached = true;
         clearTimeout(timer);
-        this.hub.attach(p, conn);
-        this.log(`connected ${p.name}`);
+        this.hub.admit(p, conn);
+        this.log(p.approved ? `connected ${p.name}` : `waiting for approval: ${p.name} (${p.ip})`);
         return;
       }
       if (plain.kind === KIND_BINARY) this.hub.handleBinary(p.id, conn, plain.payload);

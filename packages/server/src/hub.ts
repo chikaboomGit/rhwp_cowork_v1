@@ -26,6 +26,7 @@ import {
   type CompletionContext,
   type CompletionSource,
   type DocInfo,
+  type EntryRequest,
   type LockEntry,
   type LockKind,
   type SequencedBatch,
@@ -68,6 +69,7 @@ export interface HubOptions {
 const PROFILE_REFUSED: Record<Extract<ProfileResult, { ok: false }>['reason'], string> = {
   'bad-name': '표시 이름을 입력하세요.',
   'name-taken': '같은 이름의 참여자가 있습니다. 다른 이름을 쓰세요.',
+  'name-locked': '호스트가 승인한 이름은 바꿀 수 없습니다(색은 바꿀 수 있음).',
   'bad-color': '고를 수 없는 색입니다.',
   'color-taken': '다른 참여자가 쓰는 색입니다. 다른 색을 고르세요.',
   unknown: '참여자 정보를 찾지 못했습니다.',
@@ -88,6 +90,8 @@ export const DEFAULT_HUB_OPTIONS: HubOptions = {
 
 export type HubEvent =
   | { t: 'users' }
+  /** Entry requests changed; `added`: someone new asks to come in (the host may want a notice). */
+  | { t: 'entry'; added?: string }
   | { t: 'saved'; path: string; seq: number }
   | { t: 'checkpoint'; info: CheckpointInfo; path?: string }
   | { t: 'error'; text: string };
@@ -130,6 +134,8 @@ export class CoworkHub {
   private baseBytes: Uint8Array;
   private checkpoints: CheckpointInfo[];
   private conns = new Map<string, HubConn>();
+  /** Connections of people waiting for the host's approval (not in `conns`: they see nothing). */
+  private waiting = new Map<string, HubConn>();
   /** Autocomplete (docs/autocomplete.md): where requests go, what editors were told, one request per user. */
   private llm: LlmUpstream | null = null;
   /** The host PC's word dictionary (local-suggest.ts): answers when no model can; learns unless `localLearn` is off. */
@@ -186,7 +192,10 @@ export class CoworkHub {
     for (const e of session.log) this.trackHandles(e);
     // a new session holds the opened document; a resumed one has edits that were never saved
     this.savedSeq = session.baseSeq === 0 && session.log.length === 0 ? 0 : -1;
-    this.idleTimer = setInterval(() => this.expireIdleLocks(), Math.min(5_000, this.opts.idleLockMs));
+    this.idleTimer = setInterval(() => {
+      this.expireIdleLocks();
+      this.expireEntries();
+    }, Math.min(5_000, this.opts.idleLockMs));
     this.idleTimer.unref?.();
   }
 
@@ -252,6 +261,7 @@ export class CoworkHub {
     // people who left stay listed (not connected), so their text keeps its name and colour; kick removes them
     return this.auth
       .all()
+      .filter((p) => p.approved)
       .map((p) => {
         const u = this.auth.toUserInfo(p, this.conns.has(p.id));
         const l = paraLocks.get(p.id);
@@ -261,6 +271,77 @@ export class CoworkHub {
   }
 
   // ---------------------------------------------------------- connections
+
+  /**
+   * An encrypted connection proved its key: approved people come in (attach), others wait for
+   * the host (a `entry` message, nothing of the document) until approve() or deny().
+   */
+  admit(p: Participant, conn: HubConn): void {
+    if (p.approved || this.ended) return this.attach(p, conn);
+    const old = this.waiting.get(p.id);
+    if (old && old !== conn) {
+      this.sendTo(old, { t: 'bye', reason: 'replaced' });
+      old.close();
+    }
+    this.waiting.set(p.id, conn);
+    this.sendTo(conn, { t: 'entry', state: 'waiting' });
+    this.entryChanged(old ? undefined : p.name);
+  }
+
+  /** Requests the host can answer: people waiting on an open connection, oldest first. */
+  entryRequests(): EntryRequest[] {
+    return this.auth
+      .pending()
+      .filter((p) => this.waiting.has(p.id))
+      .map((p) => ({ id: p.id, name: p.name, ip: p.ip, at: p.joinedAt }));
+  }
+
+  /** Turn waiting for approval on or off; off lets everybody waiting in. */
+  setApproval(on: boolean): void {
+    this.auth.approval = on;
+    if (!on) for (const p of this.auth.pending()) this.approve(p.id);
+    this.entryChanged();
+  }
+
+  approve(userId: string): boolean {
+    const p = this.auth.approve(userId);
+    if (!p) return false;
+    const conn = this.waiting.get(userId);
+    this.waiting.delete(userId);
+    if (conn) this.attach(p, conn);
+    this.entryChanged();
+    return true;
+  }
+
+  /** Refuse a request: the person is told and cannot ask again under that name in this session. */
+  deny(userId: string): boolean {
+    const p = this.auth.get(userId);
+    if (!p || p.approved || !this.auth.ban(userId)) return false;
+    this.closeWaiting(userId, 'denied');
+    this.entryChanged();
+    return true;
+  }
+
+  private closeWaiting(userId: string, reason: 'denied' | 'expired' | 'kicked' | 'session-ended'): void {
+    const c = this.waiting.get(userId);
+    if (!c) return;
+    this.waiting.delete(userId);
+    this.sendTo(c, { t: 'bye', reason });
+    c.close();
+  }
+
+  private expireEntries(): void {
+    const gone = this.auth.expirePending();
+    for (const p of gone) this.closeWaiting(p.id, 'expired');
+    if (gone.length) this.entryChanged();
+  }
+
+  /** Tell the host's editor (and the shell) who is waiting. */
+  private entryChanged(added?: string): void {
+    const msg: ServerMsg = { t: 'entryRequests', approval: this.auth.approval, list: this.entryRequests() };
+    for (const p of this.auth.all()) if (p.role === 'host') this.send(p.id, msg);
+    this.emit(added ? { t: 'entry', added } : { t: 'entry' });
+  }
 
   /** A participant's WebSocket connected (already authenticated by its session cookie). */
   attach(p: Participant, conn: HubConn): void {
@@ -276,6 +357,7 @@ export class CoworkHub {
     }
     this.conns.set(p.id, conn);
     this.welcome(p, conn);
+    if (p.role === 'host') this.sendTo(conn, { t: 'entryRequests', approval: this.auth.approval, list: this.entryRequests() });
     this.broadcast({ t: 'users', list: this.users() });
     this.emit({ t: 'users' });
     // A newcomer must not edit while a document lock / checkpoint is running.
@@ -287,6 +369,12 @@ export class CoworkHub {
 
   /** The connection closed. */
   detach(userId: string, conn: HubConn): void {
+    if (this.waiting.get(userId) === conn) {
+      // the request stays until it expires: a reload of the waiting page asks again
+      this.waiting.delete(userId);
+      this.entryChanged();
+      return;
+    }
     if (this.conns.get(userId) !== conn) return;
     this.conns.delete(userId);
     this.dropUserState(userId);
@@ -1090,18 +1178,26 @@ export class CoworkHub {
 
   // ------------------------------------------------------------------ admin
 
+  /** Remove someone; while approval is on, their name cannot ask to come back in this session. */
   kick(userId: string): boolean {
     const p = this.auth.get(userId);
     if (!p || p.role === 'host') return false;
-    this.auth.remove(userId);
+    if (this.auth.approval) this.auth.ban(userId);
+    else this.auth.remove(userId);
+    this.closeWaiting(userId, 'kicked');
     this.disconnect(userId, 'kicked');
+    if (!p.approved) this.entryChanged();
     return true;
   }
 
   /** New invite token; optionally disconnects everybody but the host. */
   reissue(ttlMs: number, dropParticipants: boolean): ReturnType<Auth['reissue']> {
     const r = this.auth.reissue(ttlMs, dropParticipants);
-    for (const p of r.dropped) this.disconnect(p.id, 'kicked');
+    for (const p of r.dropped) {
+      this.closeWaiting(p.id, 'kicked');
+      this.disconnect(p.id, 'kicked');
+    }
+    if (r.dropped.some((p) => !p.approved)) this.entryChanged();
     return r;
   }
 
@@ -1144,6 +1240,7 @@ export class CoworkHub {
     }
     this.ended = true;
     if (!out.error) this.store.markEnded(this.now());
+    for (const id of [...this.waiting.keys()]) this.closeWaiting(id, 'session-ended');
     for (const id of [...this.conns.keys()]) this.disconnect(id, 'session-ended');
     this.dispose();
     if (!save) this.store.remove();

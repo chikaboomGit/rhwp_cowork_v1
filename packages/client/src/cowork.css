@@ -38,6 +38,29 @@
   border-radius: 4px;
 }
 
+.rc-change-strip {
+  position: fixed;
+  display: none;
+  z-index: 20;
+  pointer-events: none;
+}
+
+.rc-change-mark {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  height: 3px;
+  border-radius: 1px;
+  pointer-events: auto;
+  cursor: pointer;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
+}
+
+.rc-change-mark:hover {
+  height: 5px;
+  margin-top: -1px;
+}
+
 .rc-tip {
   position: fixed;
   display: none;
@@ -178,6 +201,14 @@
 
 .rc-users button + button {
   margin-left: 4px;
+}
+
+.rc-entry {
+  margin: 0 -8px 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #fff7e0;
+  border: 1px solid #f5c451;
 }
 
 .rc-dot {

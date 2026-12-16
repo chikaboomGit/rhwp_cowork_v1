@@ -685,6 +685,7 @@ async function main(): Promise<void> {
     hub: { compactAfterMs: 2_000 },
     appVersion: '0.7.1',
     local: LocalSuggest.open(':memory:'),
+    approval: true,
   });
   const base = `http://127.0.0.1:${host.port}`;
   let relay: RelayServer | null = null;
@@ -730,11 +731,21 @@ async function main(): Promise<void> {
     await ready(h);
     console.log('✔ host editor loaded the shared document');
 
+    // entry approval (on): 김민수 waits without the document until the host presses [승인] in the panel
     const kim = await joinPeer(browser, host, viaBase, '김민수');
+    peers.push(kim);
+    await waitFor('waiting banner', () => kim.page.evaluate(() => document.getElementById('rc-banner')?.textContent?.includes('승인을 기다리는') === true));
+    await waitFor('request in the host panel', () => h.page.evaluate(() => document.querySelector('.rc-entry li')?.textContent?.includes('김민수') === true));
+    assert.equal(await kim.page.evaluate(() => (window as Any).__rhwpCowork.session.doc ?? null), null, 'nothing of the document before approval');
+    await h.page.click('.rc-entry button.rc-primary');
+    await ready(kim);
+    await waitFor('request list cleared', () => h.page.evaluate(() => !document.querySelector('.rc-entry')));
     const lee = await joinPeer(browser, host, base, '이영희');
-    peers.push(kim, lee);
-    await Promise.all([ready(kim), ready(lee)]);
-    console.log('✔ two participants joined');
+    const leeId = await waitFor('lee asks', async () => host.hub.entryRequests().find((e) => e.name === '이영희')?.id);
+    assert.ok(host.hub.approve(leeId));
+    peers.push(lee);
+    await ready(lee);
+    console.log('✔ two participants joined after the host approved them');
 
     // the key left the address bar; a tab with the cookie but without the key (or with another key)
     // is refused and does not take over the real participant's connection
@@ -747,6 +758,9 @@ async function main(): Promise<void> {
     assert.ok((await state(lee)).online, 'the real participant stays online');
     assert.ok(host.hub.isConnected((await state(lee)).you), 'the host still sees the real participant');
     console.log('✔ connection encrypted with the link key; cookie without the key is refused');
+
+    // approved names are fixed while approval is on (unit tests); the rest of the run lets people straight in
+    host.hub.setApproval(false);
 
     // 김민수 changes name and colour in the panel: everyone sees it, and it is kept for next time
     await kim.page.click('.rc-chip');
@@ -840,6 +854,19 @@ async function main(): Promise<void> {
     const runs = (await state(lee)).runs as Array<{ runs: Array<{ author: string }> }>;
     assert.ok(runs.some((e) => e.runs.some((r) => r.author === sKim.you)), 'kim has highlighted runs');
     console.log('✔ authorship layer shared');
+
+    // change strip next to the scroll bar: a tick for kim's paragraphs, hidden with the highlights
+    const marks = () => lee.page.evaluate(() => [...document.querySelectorAll('#rc-change-strip .rc-change-mark')].map((d) => (d as HTMLElement).title));
+    const kimName = await lee.page.evaluate((id: string) => (window as Any).__rhwpCowork.session.userName(id), sKim.you);
+    await waitFor('change strip ticks', async () => {
+      const m = await marks();
+      return m.some((t) => t.startsWith('바뀐 곳:') && t.includes(kimName)) ? m : false;
+    });
+    await lee.page.evaluate(() => (window as Any).__rhwpCowork.highlights.setEnabled(false));
+    await waitFor('strip hidden', async () => (await marks()).length === 0);
+    await lee.page.evaluate(() => (window as Any).__rhwpCowork.highlights.setEnabled(true));
+    await waitFor('strip back', async () => (await marks()).length > 0);
+    console.log('✔ change strip marks edited paragraphs next to the scroll bar');
 
     // steady typing (100 keys, 10 per second) goes out in a few batches, sent when the typing pauses
     const batches = () => kim.page.evaluate(() => Number((window as Any).__rhwpCowork.session.sync.counter));

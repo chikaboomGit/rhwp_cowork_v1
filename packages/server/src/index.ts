@@ -58,6 +58,8 @@ export interface HostOptions {
   hostColor?: string;
   tokenTtlMs?: number;
   maxParticipants?: number;
+  /** Joiners wait until the host approves them (auth.ts; the desktop host's default is on). */
+  approval?: boolean;
   lanAddress?: string;
   hub?: Partial<HubOptions>;
   log?: (line: string) => void;
@@ -180,6 +182,7 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
     tokenTtlMs: opts.tokenTtlMs ?? 2 * 60 * 60_000,
     maxParticipants: opts.maxParticipants ?? 50,
     joinAttemptsPerMinute: 20,
+    approval: opts.approval === true,
   });
   const hub = new CoworkHub(auth, session, opts.hub);
   const http = new CoworkHttp(hub, {
@@ -195,6 +198,7 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
     if (e.t === 'saved') opts.log?.(`saved ${e.path} (seq ${e.seq})`);
     else if (e.t === 'checkpoint') opts.log?.(`checkpoint v${e.info.n} ${e.path ?? ''}`);
     else if (e.t === 'error') opts.log?.(`error: ${e.text}`);
+    else if (e.t === 'entry' && e.added) opts.log?.(`entry request ${e.added}`);
   });
   let port: number;
   try {

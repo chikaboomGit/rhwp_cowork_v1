@@ -1,6 +1,6 @@
 {
   "name": "@rhwp-cowork/protocol",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "private": true,
   "description": "Shared sync protocol: paragraph addresses, structure deltas, transform, locks, attribution",
   "type": "module",

@@ -110,12 +110,14 @@ interface Settings {
   relayServer?: Record<string, unknown>;
   /** Hosts keep a word dictionary (userData/autocomplete-local.sqlite) and suggest from it when no model answers. */
   localSuggest: boolean;
+  /** Joiners wait until the host approves them (user decision 2026-12-16; the share panel can turn it off per session). */
+  approveJoins: boolean;
 }
 
 /** Relay offered in the share panel (site-defaults.json at build time, scripts/site-defaults.mjs); rhwp-cowork.json "relayDefault" changes it on a PC. */
 declare const __RHWP_RELAY_DEFAULT__: string;
 const DEFAULT_RELAY = typeof __RHWP_RELAY_DEFAULT__ === 'string' ? __RHWP_RELAY_DEFAULT__ : '';
-const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, rendererAccessibility: false, devTools: false, hangulImport: true, dismissDrmPopup: true, autoUpdate: true, relayDefault: DEFAULT_RELAY, localSuggest: true };
+const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, rendererAccessibility: false, devTools: false, hangulImport: true, dismissDrmPopup: true, autoUpdate: true, relayDefault: DEFAULT_RELAY, localSuggest: true, approveJoins: true };
 
 /** Folder of the portable exe (settings file lives next to it), else the user data folder. */
 function settingsPath(): string {
@@ -135,6 +137,7 @@ function loadSettings(): Settings {
     s.dismissDrmPopup = s.dismissDrmPopup !== false;
     s.autoUpdate = s.autoUpdate !== false;
     s.localSuggest = s.localSuggest !== false;
+    s.approveJoins = s.approveJoins !== false;
     s.rendererAccessibility = s.rendererAccessibility === true;
     if (typeof s.relay !== 'string') delete s.relay;
     if (typeof s.relayDefault !== 'string') s.relayDefault = DEFAULT_RELAY;
@@ -494,6 +497,7 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
       port: settings.port,
       tokenTtlMs: settings.inviteMinutes * 60_000,
       maxParticipants: settings.maxParticipants,
+      approval: settings.approveJoins,
       hostName: loadProfile(profileFile()).name,
       hostColor: loadProfile(profileFile()).color,
       log: (line) => console.log(`[host] ${line}`),
@@ -514,6 +518,15 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
   if (opts.doc) remember({ kind: 'doc', target: opts.doc, label: basename(opts.doc) });
   startWin?.close();
   hostWin = editorWindow(host.hostUrl, `${name} — rhwp 공동편집 (호스트)`);
+  // an entry request needs the host's answer: bring it to their attention even from the tray
+  host.hub.on((e) => {
+    if (e.t !== 'entry' || !e.added || !hostWin || hostWin.isDestroyed()) return;
+    if (!hostWin.isVisible()) {
+      tray?.displayBalloon({ title: 'rhwp 공동편집', content: `${e.added}님이 입장을 요청했습니다. 편집 창의 공동편집 패널에서 승인하세요.` });
+    } else if (!hostWin.isFocused()) {
+      hostWin.flashFrame(true);
+    }
+  });
   hostWin.on('close', (e) => {
     if (quitting || !host) return;
     e.preventDefault();

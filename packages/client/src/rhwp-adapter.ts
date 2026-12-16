@@ -1015,6 +1015,62 @@ export function visibleBodyWindow(): { from: number; to: number } | null {
   }
 }
 
+/**
+ * Vertical positions (scroll-content pixels) of body paragraphs, for the change strip next to
+ * the scroll bar; null in the horizontal page view or before a layout. Each page's first
+ * paragraph is read once (getPositionOfPage); paragraphs are placed between their page's first
+ * paragraph and the next page's by index, and the first `precise` ones are measured exactly
+ * (getCursorRect costs milliseconds on large documents, so it is rationed).
+ */
+export function bodyParaOffsets(
+  paras: ReadonlyArray<{ sec: number; para: number }>,
+  precise: number,
+): { total: number; y: Array<number | null> } | null {
+  if (!studio) return null;
+  try {
+    const vs = studio.canvas.getVirtualScroll();
+    if (vs.isHorizontalMode?.()) return null;
+    const total = Number(vs.getTotalHeight()) || 0;
+    const pages = pageCount();
+    if (!total || !pages) return null;
+    const zoom = studio.canvas.getViewportManager().getZoom();
+    const w = studio.wasm;
+    const starts: number[] = [];
+    for (let p = 0; p < pages; p++) {
+      const r = w.getPositionOfPage(p);
+      starts.push(r?.ok ? bodyKey(r.sec ?? 0, r.para ?? 0) : (starts[p - 1] ?? 0));
+    }
+    let budget = precise;
+    const y = paras.map(({ sec, para }) => {
+      if (budget > 0) {
+        budget--;
+        try {
+          const r = w.getCursorRect(sec, para, 0);
+          if (r && Number.isFinite(r.y) && r.pageIndex >= 0 && r.pageIndex < pages) return vs.getPageOffset(r.pageIndex) + r.y * zoom;
+        } catch {
+          /* estimate below */
+        }
+      }
+      const key = bodyKey(sec, para);
+      let lo = 0;
+      let hi = pages - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (starts[mid]! <= key) lo = mid;
+        else hi = mid - 1;
+      }
+      const from = starts[lo]!;
+      const next = starts.slice(lo + 1).find((k) => k > from);
+      // only within one section: keys of different sections are not comparable by distance
+      const frac = next !== undefined && Math.floor(next / 1e7) === Math.floor(from / 1e7) && key >= from ? Math.min(0.95, (key - from) / (next - from)) : 0;
+      return vs.getPageOffset(lo) + frac * vs.getPageHeight(lo);
+    });
+    return { total, y };
+  } catch {
+    return null;
+  }
+}
+
 /** Key of the body paragraph that holds (or anchors) an address; null for headers/footers. */
 export function bodyKeyOf(a: ParaAddr): number | null {
   if (isHfAddr(a)) return null;
