@@ -97,8 +97,10 @@ export type RelayStatus = 'connecting' | 'connected' | 'retrying' | 'refused' | 
 export interface RelayState {
   address: string;
   status: RelayStatus;
-  /** The session port on the relay (while connected). */
+  /** The port participants use on the relay (while connected). */
   port?: number;
+  /** This session's room on the relay (links go under /s/<room>/). */
+  room?: string;
   /** Invite link through the relay. */
   url?: string;
   /** The relay's app version (from assigned / refused). */
@@ -190,7 +192,7 @@ export class RelayClient {
   }
 
   state(): RelayState {
-    const url = this.st.status === 'connected' && this.target && this.st.port ? this.opts.http.inviteUrlAt(`${this.target.host}:${this.st.port}`) : undefined;
+    const url = this.st.status === 'connected' && this.target && this.st.port && this.st.room ? this.opts.http.inviteUrlAt(`${this.target.host}:${this.st.port}`, `/s/${this.st.room}`) : undefined;
     return { ...this.st, ...(url ? { url } : {}) };
   }
 
@@ -221,7 +223,7 @@ export class RelayClient {
     this.ws?.close(1000, 'host stopped');
     this.ws = null;
     this.cipher = null;
-    this.set({ status: 'stopped' }, ['port']);
+    this.set({ status: 'stopped' }, ['port', 'room']);
   }
 
   sendFrame(type: number, id: number, payload: Uint8Array): void {
@@ -323,7 +325,7 @@ export class RelayClient {
       this.cipher = null;
       this.dropSockets();
       if (this.stopped || this.st.status === 'refused') return;
-      this.set({ status: 'retrying' }, ['port']);
+      this.set({ status: 'retrying' }, ['port', 'room']);
       this.retry = setTimeout(() => this.connect(), this.delay);
       this.retry.unref?.();
       this.delay = Math.min(this.delay * 2, this.opts.retryMs?.[1] ?? 30_000);
@@ -337,8 +339,8 @@ export class RelayClient {
         if (!a) return;
         this.resume = a.resume;
         this.delay = this.opts.retryMs?.[0] ?? 1000;
-        this.set({ status: 'connected', port: a.port, relay: a.relay, policy: a.policy, llm: a.llm === true, train: a.train === true }, ['error', 'reason']);
-        this.opts.log?.(`relay ${this.opts.address}: session port ${a.port}`);
+        this.set({ status: 'connected', port: a.port, room: a.room, relay: a.relay, policy: a.policy, llm: a.llm === true, train: a.train === true }, ['error', 'reason']);
+        this.opts.log?.(`relay ${this.opts.address}: room ${a.room} on port ${a.port}`);
         return;
       }
       case TUN_REFUSED: {
@@ -346,11 +348,11 @@ export class RelayClient {
         const reason = r?.reason ?? 'bad-request';
         this.opts.log?.(`relay ${this.opts.address} refused: ${reason}`);
         if (reason === 'full' || reason === 'busy') {
-          // try again later: a port may come free
+          // try again later: a session may end
           this.set({ reason, ...(r?.relay ? { relay: r.relay } : {}) });
           return;
         }
-        this.set({ status: 'refused', reason, ...(r?.relay ? { relay: r.relay } : {}) }, ['port']);
+        this.set({ status: 'refused', reason, ...(r?.relay ? { relay: r.relay } : {}) }, ['port', 'room']);
         this.resume = undefined;
         return;
       }

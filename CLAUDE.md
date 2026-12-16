@@ -55,7 +55,12 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - Relay server ("우체부", `docs/relay-server.md`, `rhwp-cowork.exe --relay`, launched by `rhwp-cowork-relay.bat`): an allowlist
   gateway, not a byte pipe. It forwards only `relayRoute()` (`packages/protocol/src/relay.ts`): its own hash-checked editor and
   join page, the two join-page JSON calls (answers rebuilt by `checkInviteBody`/`checkJoinBody`, the cookie header built by the
-  relay) and `/ws` (hello, then sealed binary frames only). Never pass files, headers or executables from a host, never let a
+  relay) and `/ws` (hello, then sealed binary frames only). Since 0.9.0 (user decision 2026-12-17) every session shares one
+  port (`--port 7800`; `--session-port` splits participants off, an old `--ports A-B` means `--session-port A`,
+  `--max-sessions` default 100): the relay gives each host a room (12 hex) and a session's requests live under `/s/<room>/`
+  (`roomPath`/`roomBase`; join page, `api/invite`, `api/join`, `edit/` page, `ws`), cookies `Path=/s/<room>/`; the editor's
+  and join page's other files stay absolute (`/edit/...`, `/join/...`) and shared. Editor code must build session URLs with
+  `roomBase(location.pathname)` (WebSocket, the per-room sessionStorage key) and the join page with its own prefix. Never pass files, headers or executables from a host, never let a
   relayed request reach `/host` or `/api/admin` (the host side calls `CoworkHttp.relayApi`/`attachRelayed`, never 127.0.0.1),
   and keep `#k=` out of the relay. The registration port also serves a download page (`GET /`, `download.html` +
   `download.js` from its own hash list, ES5) and `/relay/app` only to `--allow-clients`/`--allow-hosts` addresses,
@@ -144,7 +149,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - New HwpDocument methods after an rhwp upgrade: classify them in `packages/client/src/op-catalog.ts` (unknown mutations fall back to
   class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
 - Dev host: `npm run host -- <doc.hwp> [--relay 127.0.0.1:7800]` (serves `packages/client/dist`, prints host and invite URLs).
-- Dev relay: `npm run relay -- [--port 7800] [--ports 7801-7899] [--vllm-url=http://h:8000] [--relay-log-level debug]` (serves `packages/client/dist` without a hash list).
+- Dev relay: `npm run relay -- [--port 7800] [--session-port 7801] [--vllm-url=http://h:8000] [--relay-log-level debug]` (serves `packages/client/dist` without a hash list).
 - `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json` and copies `rhwp-cowork-relay.bat`;
   its last step (`electron-crypto-check.sh`) checks direct and relayed encrypted joins inside the packaged Electron.
 - Training data from a relay's record: `node scripts/export-training.ts <train.sqlite> --format kto|dpo|sft|stats [--out f.jsonl]`

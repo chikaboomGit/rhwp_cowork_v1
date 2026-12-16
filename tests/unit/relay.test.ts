@@ -22,6 +22,7 @@ import {
   parsePortRange,
   pickCookie,
   relayRoute,
+  roomBase,
   TUN_API,
   TUN_API_RESULT,
   TUN_ASSIGNED,
@@ -110,12 +111,42 @@ test('relay wire rules: versions, ports, address ranges, routes, schemas', () =>
   assert.equal(parseCidrList('10.1.0.0/33'), null);
   assert.equal(parseCidrList('10.1.0'), null);
 
-  assert.deepEqual(relayRoute('GET', '/j/abcDEF_-12'), { t: 'join-page' });
+  // 0.9.0: a session's requests go under /s/<room>/, the relay's own files are shared
+  const room = '0123456789ab';
+  assert.deepEqual(relayRoute('GET', `/s/${room}/j/abcDEF_-12`), { t: 'join-page', room });
+  assert.deepEqual(relayRoute('GET', `/s/${room}`), { t: 'join-page', room });
+  assert.deepEqual(relayRoute('GET', `/s/${room}/edit/`), { t: 'edit-page', room, file: '' });
+  assert.deepEqual(relayRoute('GET', `/s/${room}/api/invite/abc`), { t: 'invite', room, path: '/api/invite/abc' });
+  assert.deepEqual(relayRoute('POST', `/s/${room}/api/join`), { t: 'join', room, path: '/api/join' });
   assert.deepEqual(relayRoute('GET', '/edit/assets/a.js'), { t: 'edit', file: 'assets/a.js' });
-  assert.deepEqual(relayRoute('POST', '/api/join'), { t: 'join' });
-  for (const [m, p] of [['GET', '/host'], ['GET', '/api/admin/state'], ['POST', '/api/admin/end'], ['GET', '/api/me'], ['PUT', '/api/join'], ['GET', '/ws'], ['DELETE', '/'], ['GET', '/etc/passwd']]) {
+  assert.deepEqual(relayRoute('GET', '/'), { t: 'download-page' });
+  assert.deepEqual(relayRoute('GET', '/join/join.js'), { t: 'join-file', file: 'join.js' });
+  for (const [m, p] of [
+    ['GET', '/host'],
+    ['GET', '/api/admin/state'],
+    ['POST', '/api/admin/end'],
+    ['GET', '/api/me'],
+    ['PUT', '/api/join'],
+    ['GET', '/ws'],
+    ['DELETE', '/'],
+    ['GET', '/etc/passwd'],
+    ['GET', '/j/abcDEF_-12'], // links without a room are the old (0.8) shape
+    ['POST', '/api/join'],
+    ['GET', `/s/${room}/host`],
+    ['GET', `/s/${room}/api/admin/state`],
+    ['POST', `/s/${room}/api/admin/end`],
+    ['GET', `/s/${room}/api/me`],
+    ['PUT', `/s/${room}/api/join`],
+    ['GET', `/s/${room}/join/join.js`],
+    ['GET', '/s/0123456789AB/j/abc'], // rooms are lower-case hex
+    ['GET', '/s/0123/j/abc'],
+  ]) {
     assert.equal(relayRoute(m!, p!), null, `${m} ${p}`);
   }
+  assert.equal(roomBase(`/s/${room}/edit/`), `/s/${room}`);
+  assert.equal(roomBase(`/s/${room}`), `/s/${room}`);
+  assert.equal(roomBase('/edit/'), '');
+  assert.equal(roomBase(`/s/${room}x/edit/`), '');
 
   assert.deepEqual(checkInviteBody({ status: 'ok', doc: '보고서.hwp', expiresAt: 5, app: true, extra: '<script>' }, false), { status: 'ok', app: false, doc: '보고서.hwp', expiresAt: 5 });
   assert.deepEqual(checkInviteBody({ status: 'invalid-token', app: false }, true), { status: 'invalid-token', app: true });
@@ -143,19 +174,29 @@ test('relay wire rules: versions, ports, address ranges, routes, schemas', () =>
 });
 
 test('relay settings: command line, settings file and the .bat launcher', () => {
-  const r = relayConfig(['--relay', '--port', '7810', '--ports=7811-7812', '--allow-hosts', '10.1.0.0/16']);
+  const r = relayConfig(['--relay', '--port', '7810', '--allow-hosts', '10.1.0.0/16']);
   assert.ok(r.ok);
   assert.equal(r.config.port, 7810);
-  assert.deepEqual(r.config.ports, { from: 7811, to: 7812 });
+  assert.equal(r.config.sessionPort, 7810, 'sessions share the registration port (0.9.0)');
+  assert.equal(r.config.maxSessions, 100);
   assert.equal(r.config.allowHosts.length, 1);
   assert.equal(r.config.policy, 'same');
+  const own = relayConfig(['--port', '7800', '--session-port', '7801', '--max-sessions', '300']);
+  assert.ok(own.ok);
+  assert.equal(own.config.sessionPort, 7801);
+  assert.equal(own.config.maxSessions, 300);
+  // an old launcher's --ports keeps its firewall opening: its first port takes the sessions
+  const old = relayConfig(['--relay', '--port', '7800', '--ports', '7801-7899']);
+  assert.ok(old.ok);
+  assert.equal(old.config.sessionPort, 7801);
   // the command line wins over the settings file
-  const f = relayConfig(['--port', '7900'], { port: 7950, ports: '7951-7960', maxSessionsPerHost: 5 });
+  const f = relayConfig(['--port', '7900'], { port: 7950, sessionPort: '7951', maxSessionsPerHost: 5, maxSessions: 20 });
   assert.ok(f.ok);
   assert.equal(f.config.port, 7900);
-  assert.deepEqual(f.config.ports, { from: 7951, to: 7960 });
+  assert.equal(f.config.sessionPort, 7951);
   assert.equal(f.config.maxSessionsPerHost, 5);
-  for (const bad of [['--port', '80'], ['--ports', '7800-7900', '--port', '7850'], ['--port'], ['--allow-clients', 'nope'], ['--version-policy', 'any'], ['--version-policy', 'verified']]) {
+  assert.equal(f.config.maxSessions, 20);
+  for (const bad of [['--port', '80'], ['--session-port', '80'], ['--ports', '7900-7800'], ['--max-sessions', '0'], ['--max-sessions', '5000'], ['--port'], ['--allow-clients', 'nope'], ['--version-policy', 'any'], ['--version-policy', 'verified']]) {
     assert.equal(relayConfig(bad).ok, false, bad.join(' '));
   }
 
@@ -168,7 +209,8 @@ test('relay settings: command line, settings file and the .bat launcher', () => 
   const c = relayConfig(args);
   assert.ok(c.ok);
   assert.equal(c.config.port, 7800);
-  assert.deepEqual(c.config.ports, { from: 7801, to: 7899 });
+  assert.equal(c.config.sessionPort, 7800, 'the launcher keeps everything on 7800');
+  assert.equal(c.config.maxSessions, 100);
 });
 
 // --------------------------------------------------------- trust server
@@ -242,11 +284,12 @@ interface Rig {
   host: HostSession;
   root: string;
   relayEdit: string;
-  ports: { control: number; from: number; to: number };
+  /** The relay's port (registration and, 0.9.0, every session). */
+  port: number;
   close(): Promise<void>;
 }
 
-async function rig(opts: Partial<RelayServerOptions> = {}, hostApp = APP, portsCount = 3): Promise<Rig> {
+async function rig(opts: Partial<RelayServerOptions> = {}, hostApp = APP): Promise<Rig> {
   const root = mkdtempSync(join(tmpdir(), 'cowork-relay-'));
   const relayEdit = join(root, 'relay-editor');
   mkdirSync(join(relayEdit, 'assets'), { recursive: true });
@@ -255,10 +298,9 @@ async function rig(opts: Partial<RelayServerOptions> = {}, hostApp = APP, portsC
   const hostEdit = join(root, 'host-editor');
   mkdirSync(hostEdit);
   writeFileSync(join(hostEdit, 'index.html'), '<!doctype html><title>HOST editor</title>');
-  const base = await freeRange(portsCount + 1);
+  const base = await freeRange(2);
   const relay = new RelayServer({
     port: base,
-    ports: { from: base + 1, to: base + portsCount },
     bind: '127.0.0.1',
     app: APP,
     roots: { edit: relayEdit, join: join(repo, 'packages/join-page') },
@@ -282,7 +324,7 @@ async function rig(opts: Partial<RelayServerOptions> = {}, hostApp = APP, portsC
     host,
     root,
     relayEdit,
-    ports: { control: base, from: base + 1, to: base + portsCount },
+    port: base,
     close: async () => {
       await host.close();
       await relay.close();
@@ -291,15 +333,17 @@ async function rig(opts: Partial<RelayServerOptions> = {}, hostApp = APP, portsC
   };
 }
 
-const relayState = (h: HostSession) => h.relay.state() as { status: string; port?: number; url?: string; reason?: string; relay?: string };
+const relayState = (h: HostSession) => h.relay.state() as { status: string; port?: number; room?: string; url?: string; reason?: string; relay?: string };
 
 test('through the relay: join page, join, the relay editor, encrypted WebSocket; nothing else passes', async () => {
   const r = await rig();
   const sockets: WebSocket[] = [];
   try {
     const st = await waitFor('relay connected', () => (relayState(r.host).status === 'connected' ? relayState(r.host) : undefined));
-    assert.equal(st.port, r.ports.from);
-    const base = `http://127.0.0.1:${st.port}`;
+    assert.equal(st.port, r.port, 'sessions share the registration port (0.9.0)');
+    assert.match(st.room ?? '', /^[0-9a-f]{12}$/);
+    const origin = `http://127.0.0.1:${st.port}`;
+    const base = `${origin}/s/${st.room}`;
     const { token, key } = r.host.auth.inviteInfo();
     assert.equal(st.url, `${base}/j/${token}#k=${key}`);
     assert.equal((r.host.http.adminState().relay as { url: string }).url, st.url, 'the share panel sees the relay link');
@@ -315,28 +359,47 @@ test('through the relay: join page, join, the relay editor, encrypted WebSocket;
     res = await fetch(`${base}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, name: '김민수' }) });
     assert.equal(res.status, 200);
     const setCookie = res.headers.get('set-cookie') ?? '';
-    assert.match(setCookie, new RegExp(`^${r.host.http.cookieName}=[A-Za-z0-9_-]+; HttpOnly; SameSite=Strict; Path=/$`));
+    assert.match(setCookie, new RegExp(`^${r.host.http.cookieName}=[A-Za-z0-9_-]+; HttpOnly; SameSite=Strict; Path=/s/${st.room}/$`), 'the cookie stays in its room');
     const cookie = setCookie.split(';')[0]!;
     const p = r.host.auth.all().find((x) => x.name === '김민수')!;
     assert.equal(p.ip, '127.0.0.1');
 
-    // the editor comes from the relay's own files, never from the host
-    assert.equal((await fetch(`${base}/edit/`, { redirect: 'manual' })).status, 302);
+    // the editor page comes from the relay's own files (never from the host), inside the room
+    let moved = await fetch(`${base}/edit/`, { redirect: 'manual' });
+    assert.equal(moved.status, 302);
+    assert.equal(moved.headers.get('location'), `/s/${st.room}/`, 'no session: back to the room');
+    moved = await fetch(`${base}/`, { headers: { cookie }, redirect: 'manual' });
+    assert.equal(moved.headers.get('location'), `/s/${st.room}/edit/`, 'a session goes on to the editor');
+    assert.equal((await fetch(`${base}/edit`, { headers: { cookie }, redirect: 'manual' })).headers.get('location'), `/s/${st.room}/edit/`);
     res = await fetch(`${base}/edit/`, { headers: { cookie } });
     assert.match(await res.text(), /relay editor/);
     assert.match(res.headers.get('content-security-policy') ?? '', /wasm-unsafe-eval/);
-    res = await fetch(`${base}/edit/assets/app-1.js`, { headers: { cookie } });
+    // the editor's other files are shared by every room (absolute /edit/...)
+    res = await fetch(`${origin}/edit/assets/app-1.js`);
+    assert.equal(res.status, 200);
     assert.match(res.headers.get('cache-control') ?? '', /immutable/);
-    assert.equal((await fetch(`${base}/edit/../../etc/passwd`, { headers: { cookie } })).status, 404);
+    assert.equal((await fetch(`${origin}/edit/`, { redirect: 'manual' })).headers.get('location'), '/', 'the editor page only inside a room');
+    assert.equal((await fetch(`${base}/edit/assets/app-1.js`, { headers: { cookie } })).status, 404, 'files are not served under a room');
+    assert.equal((await fetch(`${origin}/edit/../../etc/passwd`)).status, 404);
+    // a room that does not exist (any more): the link no longer works, nothing reaches a host
+    const gone = `${origin}/s/ffffffffffff`;
+    assert.deepEqual(await (await fetch(`${gone}/api/invite/${token}`)).json(), { status: 'invalid-token', app: false });
+    assert.deepEqual(await (await fetch(`${gone}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, name: '박지훈' }) })).json(), { ok: false, reason: 'invalid-token' });
+    assert.equal(r.host.auth.all().filter((x) => x.name === '박지훈').length, 0);
 
-    // refused without asking the host (admin, host sign-in, other paths and methods)
-    assert.equal((await fetch(`${base}${new URL(r.host.hostUrl).pathname}${new URL(r.host.hostUrl).search}`, { redirect: 'manual' })).status, 404);
+    // refused without asking the host (admin, host sign-in, other paths and methods, old links)
+    const hostPath = `${new URL(r.host.hostUrl).pathname}${new URL(r.host.hostUrl).search}`;
+    assert.equal((await fetch(`${origin}${hostPath}`, { redirect: 'manual' })).status, 404);
+    assert.equal((await fetch(`${base}${hostPath}`, { redirect: 'manual' })).status, 404);
     assert.equal((await fetch(`${base}/api/admin/state`, { headers: { 'x-admin-key': r.host.auth.adminKey, cookie } })).status, 404);
+    assert.equal((await fetch(`${origin}/api/admin/state`, { headers: { 'x-admin-key': r.host.auth.adminKey, cookie } })).status, 404);
     assert.equal((await fetch(`${base}/api/me`, { headers: { cookie } })).status, 404);
+    assert.equal((await fetch(`${origin}/j/${token}`)).status, 404, 'links without a room are the 0.8 shape');
     assert.equal((await fetch(`${base}/`, { method: 'PUT' })).status, 405);
-    assert.equal((await fetch(`${base}/download/app`)).status, 404, 'no confirmed exe');
-    const version = (await (await fetch(`${base}/relay/version`)).json()) as { app: string; exe: boolean };
+    assert.equal((await fetch(`${origin}/download/app`)).status, 404, 'no confirmed exe');
+    const version = (await (await fetch(`${origin}/relay/version`)).json()) as { app: string; exe: boolean };
     assert.deepEqual(version, { app: APP, exe: false });
+    assert.match(await (await fetch(`${origin}/`)).text(), /download\.js/, 'the download page on the shared port');
 
     // oversized headers and bodies
     assert.match(await rawHttp(st.port!, `GET / HTTP/1.1\r\nHost: x\r\nX-Big: ${'a'.repeat(20000)}\r\n\r\n`), /^HTTP\/1\.1 431/);
@@ -344,8 +407,8 @@ test('through the relay: join page, join, the relay editor, encrypted WebSocket;
     assert.equal(res.status, 413);
 
     // the encrypted WebSocket through the tunnel
-    const wsUrl = `ws://127.0.0.1:${st.port}/ws`;
-    const good = secureSocket(wsUrl, { cookie, origin: base }, fromBase64Url(key)!);
+    const wsUrl = `ws://127.0.0.1:${st.port}/s/${st.room}/ws`;
+    const good = secureSocket(wsUrl, { cookie, origin }, fromBase64Url(key)!);
     sockets.push(good.ws);
     const welcome = await good.until(() => good.texts.find((m) => m.t === 'welcome'));
     assert.equal(welcome.t, 'welcome');
@@ -363,10 +426,18 @@ test('through the relay: join page, join, the relay editor, encrypted WebSocket;
         ws.on('error', () => undefined);
       });
     assert.equal(await refusedUpgrade({ cookie, origin: 'http://evil.example' }), 403);
-    assert.equal(await refusedUpgrade({ origin: base }), 401);
+    assert.equal(await refusedUpgrade({ origin }), 401);
+    const wrongRoom = (path: string) =>
+      new Promise<number>((done) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${st.port}${path}`, { headers: { cookie, origin } });
+        ws.on('unexpected-response', (_req, res2) => done(res2.statusCode ?? 0));
+        ws.on('error', () => undefined);
+      });
+    assert.equal(await wrongRoom('/ws'), 404, 'no WebSocket outside a room');
+    assert.equal(await wrongRoom('/s/ffffffffffff/ws'), 404);
     const closedWith = (first: (ws: WebSocket) => void) =>
       new Promise<number>((done) => {
-        const ws = new WebSocket(wsUrl, { headers: { cookie, origin: base } });
+        const ws = new WebSocket(wsUrl, { headers: { cookie, origin } });
         sockets.push(ws);
         ws.on('open', () => first(ws));
         ws.on('close', (code) => done(code));
@@ -387,7 +458,7 @@ test('through the relay: join page, join, the relay editor, encrypted WebSocket;
   }
 });
 
-test('relay: version policy, reconnect to the same port, grace period, full', async () => {
+test('relay: version policy, reconnect to the same room, sessions side by side on one port, grace period, full', async () => {
   // a host of another version is refused with the relay's version (update hint)
   const other = await rig({}, '0.7.0');
   try {
@@ -398,41 +469,112 @@ test('relay: version policy, reconnect to the same port, grace period, full', as
     await other.close();
   }
 
-  const r = await rig({ graceMs: 400 }, APP, 1);
-  try {
-    const st = await waitFor('connected', () => (relayState(r.host).status === 'connected' ? relayState(r.host) : undefined));
-    // the tunnel drops: the host comes back on the same port (links stay valid)
-    assert.ok(r.relay.disconnectHost(st.port!));
-    await waitFor('retrying', () => relayState(r.host).status !== 'connected');
-    const back = await waitFor('back', () => (relayState(r.host).status === 'connected' ? relayState(r.host) : undefined));
-    assert.equal(back.port, st.port);
-
-    // only one port: a second host (another session) gets "full"
-    const docPath = join(r.root, '두번째.hwp');
+  // the grace period outlasts the host's first retry (1 s)
+  const r = await rig({ graceMs: 2500, maxSessions: 2, registerPerMinute: 60 }); // every host here is 127.0.0.1
+  const hosts: HostSession[] = [];
+  const another = async (name: string) => {
+    const docPath = join(r.root, `${name}.hwp`);
     writeFileSync(docPath, HWP);
-    const second = await startHost({
+    const h = await startHost({
       docPath,
-      sessionsRoot: join(r.root, 'sessions2'),
+      sessionsRoot: join(r.root, `sessions-${name}`),
       editorDir: r.relayEdit,
       joinDir: join(repo, 'packages/join-page'),
       port: 0,
       bind: '127.0.0.1',
       appVersion: APP,
-      relay: `127.0.0.1:${r.ports.control}`,
+      relay: `127.0.0.1:${r.port}`,
     });
-    try {
-      await waitFor('full', () => relayState(second).reason === 'full');
-    } finally {
-      await second.close();
-    }
+    hosts.push(h);
+    return h;
+  };
+  const joinRoom = async (base: string, h: HostSession, name: string) => {
+    const res = await fetch(`${base}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: h.auth.inviteInfo().token, name }) });
+    assert.equal(res.status, 200, name);
+    return (res.headers.get('set-cookie') ?? '').split(';')[0]!;
+  };
+  try {
+    const st = await waitFor('connected', () => (relayState(r.host).status === 'connected' ? relayState(r.host) : undefined));
+    // the tunnel drops: the host comes back in the same room (links stay valid)
+    assert.ok(r.relay.disconnectHost(st.room!));
+    await waitFor('retrying', () => relayState(r.host).status !== 'connected');
+    const back = await waitFor('back', () => (relayState(r.host).status === 'connected' ? relayState(r.host) : undefined));
+    assert.equal(back.room, st.room);
+    assert.equal(back.url, st.url);
 
-    // the host stops: after the grace period the port is closed
+    // a second session on the same port, in its own room; each room reaches only its own host
+    const second = await another('두번째');
+    const st2 = await waitFor('second connected', () => (relayState(second).status === 'connected' ? relayState(second) : undefined));
+    assert.equal(st2.port, st.port, 'one port for both sessions');
+    assert.notEqual(st2.room, st.room);
+    const origin = `http://127.0.0.1:${r.port}`;
+    const base1 = `${origin}/s/${st.room}`;
+    const base2 = `${origin}/s/${st2.room}`;
+    assert.equal(((await (await fetch(`${base2}/api/invite/${second.auth.inviteInfo().token}`)).json()) as { doc: string }).doc, '두번째.hwp');
+    assert.equal(((await (await fetch(`${base1}/api/invite/${second.auth.inviteInfo().token}`)).json()) as { status: string }).status, 'invalid-token', "another room's token is not this room's");
+    const c1 = await joinRoom(base1, r.host, '김민수');
+    const c2 = await joinRoom(base2, second, '김민수');
+    assert.equal(r.host.auth.all().filter((x) => x.name === '김민수').length, 1);
+    assert.equal(second.auth.all().filter((x) => x.name === '김민수').length, 1);
+    // a cookie of one room does not open the other (other name, other path)
+    assert.equal((await fetch(`${base2}/edit/`, { headers: { cookie: c1 }, redirect: 'manual' })).status, 302);
+    assert.equal((await fetch(`${base2}/edit/`, { headers: { cookie: c2 } })).status, 200);
+    const upgradeWith = (base: string, cookie: string) =>
+      new Promise<number>((done) => {
+        const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/ws`, { headers: { cookie, origin } });
+        ws.on('unexpected-response', (_q, res2) => done(res2.statusCode ?? 0));
+        ws.on('upgrade', () => {
+          done(101);
+          ws.terminate();
+        });
+        ws.on('error', () => undefined);
+      });
+    assert.equal(await upgradeWith(base2, c1), 401, "room 1's cookie in room 2");
+    assert.equal(await upgradeWith(base2, c2), 101);
+    assert.equal(r.relay.list().length, 2);
+
+    // --max-sessions 2: a third session waits ("full")
+    const third = await another('세번째');
+    await waitFor('full', () => relayState(third).reason === 'full');
+
+    // the first host stops: during the grace period its room answers 503, then the room is gone;
+    // the other room goes on
     r.host.relay.disconnect();
-    const base = `http://127.0.0.1:${st.port}`;
-    assert.equal((await fetch(`${base}/api/invite/x`)).status, 503, 'host away during the grace period');
-    await sleep(700);
-    await assert.rejects(fetch(`${base}/`));
-    assert.deepEqual(r.relay.list(), []);
+    await waitFor('host away', () => r.relay.list().some((x) => x.room === st.room && !x.connected));
+    assert.equal((await fetch(`${base1}/api/invite/x`)).status, 503, 'host away during the grace period');
+    await waitFor('room closed', () => !r.relay.list().some((x) => x.room === st.room));
+    assert.deepEqual(await (await fetch(`${base1}/api/invite/${r.host.auth.inviteInfo().token}`)).json(), { status: 'invalid-token', app: false });
+    assert.equal((await fetch(`${base2}/edit/`, { headers: { cookie: c2 } })).status, 200);
+    // the waiting host gets the free place
+    await waitFor('third connected', () => relayState(third).status === 'connected', 15_000);
+    assert.equal(r.relay.list().length, 2);
+  } finally {
+    for (const h of hosts) await h.close();
+    await r.close();
+  }
+});
+
+test('relay --session-port: rooms on their own port, registration only on the first', async () => {
+  const r = await rig({ sessionPort: 0 }); // 0: any free port, of its own
+  try {
+    const st = await waitFor('connected', () => (relayState(r.host).status === 'connected' ? relayState(r.host) : undefined));
+    const sessionPort = r.relay.sessionPort;
+    assert.ok(sessionPort !== r.port && sessionPort > 0);
+    assert.equal(st.port, sessionPort, 'links name the session port');
+    const { token } = r.host.auth.inviteInfo();
+    assert.equal((await fetch(`http://127.0.0.1:${sessionPort}/s/${st.room}/api/invite/${token}`)).status, 200);
+    assert.equal((await fetch(`http://127.0.0.1:${r.port}/s/${st.room}/api/invite/${token}`)).status, 404, 'no rooms on the registration port');
+    const tunnelThere = await new Promise<number>((done) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${sessionPort}/tunnel`);
+      ws.on('unexpected-response', (_q, res) => done(res.statusCode ?? 0));
+      ws.on('open', () => {
+        done(101);
+        ws.terminate();
+      });
+      ws.on('error', () => undefined);
+    });
+    assert.equal(tunnelThere, 404, 'hosts register only on --port');
+    assert.equal((await fetch(`http://127.0.0.1:${sessionPort}/relay/version`)).status, 200);
   } finally {
     await r.close();
   }
@@ -452,7 +594,6 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
   const relayLines: string[] = [];
   const relay = new RelayServer({
     port: base,
-    ports: { from: base + 1, to: base + 1 },
     bind: '127.0.0.1',
     app: APP,
     roots: { edit: root, join: join(repo, 'packages/join-page') },
@@ -484,7 +625,7 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
     const hs = new TunnelHandshake('host');
     tunnel.send(hs.hello);
     let keys: TunnelCipher | null = null;
-    let port = 0;
+    let room = '';
     tunnel.on('message', (data) => {
       const bytes = new Uint8Array(data as Buffer);
       if (!keys) {
@@ -493,12 +634,12 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
         return;
       }
       const f = decodeTunnel(keys.open(bytes))!;
-      if (f.type === TUN_ASSIGNED) port = (parseJsonObject(f.payload) as { port: number }).port;
+      if (f.type === TUN_ASSIGNED) room = (parseJsonObject(f.payload) as { room: string }).room;
       if (f.type === TUN_API) tunnel.send(keys.seal(encodeTunnel(TUN_API_RESULT, f.id, jsonBytes({ status: 200, body: { status: 'ok', doc: '<img src=x onerror=alert(1)>'.repeat(20), expiresAt: 1 } }))));
     });
     const tunnelClosed = new Promise((ok) => tunnel.on('close', ok));
-    await waitFor('assigned', () => port);
-    const res = await fetch(`http://127.0.0.1:${port}/api/invite/abc`);
+    await waitFor('assigned', () => room);
+    const res = await fetch(`http://127.0.0.1:${base}/s/${room}/api/invite/abc`);
     assert.equal(res.status, 502);
     await tunnelClosed;
     assert.deepEqual(relay.list(), [], 'the session is ended');
@@ -521,7 +662,6 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
   const base2 = await freeRange(2);
   const relay2 = new RelayServer({
     port: base2,
-    ports: { from: base2 + 1, to: base2 + 1 },
     bind: '127.0.0.1',
     app: APP,
     roots: { edit: root2, join: join(repo, 'packages/join-page') },
@@ -538,14 +678,14 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
   }
 });
 
-test('relay registration port: the download page for people without the program (0.8.2)', async () => {
+test('relay port: the download page for people without the program (0.8.2)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'cowork-relay-dl-'));
   const relays: RelayServer[] = [];
   const start = async (extra: Partial<RelayServerOptions> = {}) => {
     const roots = { edit: root, join: join(repo, 'packages/join-page') };
     const base = await freeRange(2);
     const lines: string[] = [];
-    const relay = new RelayServer({ port: base, ports: { from: base + 1, to: base + 1 }, bind: '127.0.0.1', app: APP, roots, manifest: await buildManifest(APP, roots), log: (l) => lines.push(l), ...extra });
+    const relay = new RelayServer({ port: base, bind: '127.0.0.1', app: APP, roots, manifest: await buildManifest(APP, roots), log: (l) => lines.push(l), ...extra });
     relays.push(relay);
     await relay.start();
     return { url: `http://127.0.0.1:${base}`, lines };
@@ -563,8 +703,10 @@ test('relay registration port: the download page for people without the program 
       assert.ok(html.includes('전용 프로그램 받기') && html.includes('href="/relay/app"') && html.includes('/join/download.js'), path);
       assert.ok(!html.includes('세션') && !html.includes('127.0.0.1'), 'nothing about sessions or hosts');
     }
-    for (const path of ['/join/join.css', '/join/download.js']) assert.equal((await fetch(url + path)).status, 200, path);
-    for (const path of ['/join/join.js', '/join/index.html', '/edit/index.html', '/join/../join/join.js', '/j/abc']) assert.equal((await fetch(url + path)).status, 404, path);
+    // 0.9.0: the join page's files are shared by every room on this port; the editor page lives in rooms
+    for (const path of ['/join/join.css', '/join/download.js', '/join/join.js']) assert.equal((await fetch(url + path)).status, 200, path);
+    for (const path of ['/j/abc', '/join/nothing.js', '/ws']) assert.equal((await fetch(url + path)).status, 404, path);
+    assert.equal((await fetch(`${url}/edit/index.html`, { redirect: 'manual' })).status, 302);
     // not confirmed by a trust server: the page says so (exe false), the exe is not given
     assert.deepEqual(await (await fetch(`${url}/relay/version`)).json(), { app: APP, exe: false });
     assert.equal((await fetch(`${url}/relay/app`)).status, 404);
@@ -589,7 +731,7 @@ test('relay refuses to start when its own files differ from its hash list', asyn
     const m = await buildManifest(APP, { edit: root, join: join(repo, 'packages/join-page') });
     writeFileSync(join(root, 'index.html'), 'editor (changed)');
     const base = await freeRange(2);
-    const relay = new RelayServer({ port: base, ports: { from: base + 1, to: base + 1 }, bind: '127.0.0.1', app: APP, roots: { edit: root, join: join(repo, 'packages/join-page') }, manifest: m });
+    const relay = new RelayServer({ port: base, bind: '127.0.0.1', app: APP, roots: { edit: root, join: join(repo, 'packages/join-page') }, manifest: m });
     await assert.rejects(relay.start(), /손상/);
     await relay.close();
   } finally {

@@ -14,8 +14,16 @@ test('desktop join links', () => {
   const wrappedKey = `rhwp-cowork://join?u=${encodeURIComponent(`http://192.168.0.10:7700/j/${t}#k=${k}`)}`;
   assert.equal(joinUrlOf(wrappedKey), `http://192.168.0.10:7700/j/${t}?shell=desktop#k=${k}`);
   assert.equal(joinUrlOf(`http://192.168.0.10:7700/j/${t}#k=short`), `http://192.168.0.10:7700/j/${t}?shell=desktop`);
+  // relay links carry the session's room (0.9.0)
+  const relayed = `http://relay.corp:7800/s/0123456789ab/j/${t}#k=${k}`;
+  assert.equal(joinUrlOf(relayed), `http://relay.corp:7800/s/0123456789ab/j/${t}?shell=desktop#k=${k}`);
+  assert.equal(joinUrlOf(`rhwp-cowork://join?u=${encodeURIComponent(relayed)}`), `http://relay.corp:7800/s/0123456789ab/j/${t}?shell=desktop#k=${k}`);
   // refused: other schemes, other paths, credentials, short tokens, nested schemes
   for (const bad of [
+    `http://relay.corp:7800/s/0123456789AB/j/${t}`,
+    `http://relay.corp:7800/s/0123/j/${t}`,
+    `http://relay.corp:7800/x/0123456789ab/j/${t}`,
+    `http://relay.corp:7800/s/0123456789ab/edit/`,
     `https://example.com/j/${t}`,
     `file:///C:/j/${t}`,
     `javascript:alert(1)//j/${t}`,

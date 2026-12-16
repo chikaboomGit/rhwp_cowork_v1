@@ -11,7 +11,7 @@
 //   rhwp-cowork.exe --firewall           add an inbound firewall rule (run as administrator)
 //   rhwp-cowork.exe --hangul-check 문서.hwp
 //                                        check the Hangul import of a DRM document step by step (report only)
-//   rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899] ...
+//   rhwp-cowork.exe --relay [--port 7800] [--session-port 7801] [--max-sessions 100] ...
 //                                        relay server ("우체부", docs/relay-server.md): tray only, no window
 //                                        (rhwp-cowork-relay.bat next to the exe starts it)
 //   rhwp-cowork.exe --check-trust        fetch this version's manifest from the trust server and report
@@ -106,7 +106,7 @@ interface Settings {
   relayDefault: string;
   /** Offer updates from a relay that has a newer version (docs/relay-server.md). */
   autoUpdate: boolean;
-  /** Relay mode settings (--relay): port, ports, bind, versionPolicy, allowHosts, ... (relay-config.ts). */
+  /** Relay mode settings (--relay): port, sessionPort, maxSessions, bind, versionPolicy, allowHosts, ... (relay-config.ts). */
   relayServer?: Record<string, unknown>;
   /** Hosts keep a word dictionary (userData/autocomplete-local.sqlite) and suggest from it when no model answers. */
   localSuggest: boolean;
@@ -1141,7 +1141,8 @@ async function runRelay(args: string[]): Promise<void> {
   const trust: TrustConfig = c.manifestUrl !== undefined ? { manifestUrl: c.manifestUrl, allowHttp: TRUST.allowHttp } : TRUST;
   const relay = new RelayServer({
     port: c.port,
-    ports: c.ports,
+    sessionPort: c.sessionPort,
+    maxSessions: c.maxSessions,
     bind: c.bind,
     app: app.getVersion(),
     policy: c.policy,
@@ -1191,17 +1192,20 @@ async function runRelay(args: string[]): Promise<void> {
   }
   const refresh = () => {
     const list = relay.list();
-    tray.setToolTip(`${title} (포트 ${c.port}, 세션 ${list.length}개)`);
+    tray.setToolTip(`${title} (포트 ${c.sessionPort === c.port ? c.port : `${c.port}·${c.sessionPort}`}, 공동편집 ${list.length}개)`);
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: `${title} ${app.getVersion()}`, enabled: false },
-        { label: `등록 포트 ${c.port}, 세션 포트 ${c.ports.from}-${c.ports.to}`, enabled: false },
+        { label: c.sessionPort === c.port ? `포트 ${c.port} (등록과 공동편집), 최대 ${c.maxSessions}개` : `등록 포트 ${c.port}, 공동편집 포트 ${c.sessionPort}, 최대 ${c.maxSessions}개`, enabled: false },
         { label: `업데이트 제공: ${relay.exeOffered ? '예(검증됨)' : '아니요(검증 서버 확인 전)'}`, enabled: false },
         { label: `자동완성(모델 서버): ${llmState}`, enabled: false },
         { label: `학습 기록: ${train ? '켜짐(호스트가 끄지 않은 공동편집)' : '꺼짐'}`, enabled: false },
         { type: 'separator' },
         ...(list.length
-          ? list.map((s) => ({ label: `포트 ${s.port} — 호스트 ${s.hostIp}${s.connected ? '' : ' (연결 끊김)'}, 참여자 ${s.participants}명`, enabled: false }))
+          ? [
+              ...list.slice(0, 20).map((s) => ({ label: `공동편집 ${s.room.slice(0, 4)}… — 호스트 ${s.hostIp}${s.connected ? '' : ' (연결 끊김)'}, 참여자 ${s.participants}명`, enabled: false })),
+              ...(list.length > 20 ? [{ label: `외 ${list.length - 20}개`, enabled: false }] : []),
+            ]
           : [{ label: '진행 중인 공동편집 없음', enabled: false }]),
         { type: 'separator' },
         { label: '로그 폴더 열기', click: () => void shell.openPath(dirname(logPath)) },

@@ -95,7 +95,7 @@
 ## 5. 중계 서버 설정과 로그
 
 ```
-rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
+rhwp-cowork.exe --relay [--port 7800] [--max-sessions 100]   (0.9.0: 공동편집은 모두 이 포트 하나, docs/relay-server.md)
     --vllm-url=https://<모델 서버>:8000  (= 로 붙여 씀, 아래. http도 됨. 다른 PC면 https 권장, 6절. /v1은 붙여도 되고 안 붙여도 됨)
     [--vllm-key <키> | 환경 변수 RHWP_VLLM_KEY] [--vllm-model <이름>]  (없으면 /v1/models의 첫 모델)
     [--vllm-timeout 8] [--vllm-max-concurrency 8]

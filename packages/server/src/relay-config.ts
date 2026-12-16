@@ -1,6 +1,8 @@
 // Relay server settings (docs/relay-server.md) from the command line and the settings file.
-//   rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899] [--bind 0.0.0.0] [--version-policy same]
-//                   [--max-sessions-per-host 3] [--allow-hosts 10.1.0.0/16,...] [--allow-clients ...]
+//   rhwp-cowork.exe --relay [--port 7800] [--session-port 7801] [--bind 0.0.0.0] [--version-policy same]
+//                   [--max-sessions 100] [--max-sessions-per-host 3] [--allow-hosts 10.1.0.0/16,...] [--allow-clients ...]
+// 0.9.0: every session is served on one port (by default the registration port, 7800), told apart by
+// its room (/s/<room>/...). The old --ports range is still read: its first port becomes --session-port.
 //                   [--manifest-url=https://...]
 //                   [--vllm-url=http://10.0.0.5:8000] [--vllm-key <key>] [--vllm-model <name>]
 //                   [--vllm-timeout 8] [--vllm-max-concurrency 8] [--relay-log-file <path>] [--relay-log-level info]
@@ -11,8 +13,8 @@
 // our code runs (exit code 255, no window, no log) when any argument follows one that looks like a
 // URL (electronRefusesArgs). The log flags carry `relay-` so they are not Chromium's --log-file /
 // --log-level (the old names are refused with a hint).
-// The same keys may sit in rhwp-cowork.json under "relayServer" (port, ports, bind, versionPolicy,
-// maxSessionsPerHost, allowHosts, allowClients, manifestUrl, vllmUrl, vllmModel, vllmTimeout,
+// The same keys may sit in rhwp-cowork.json under "relayServer" (port, sessionPort, ports, bind, versionPolicy,
+// maxSessions, maxSessionsPerHost, allowHosts, allowClients, manifestUrl, vllmUrl, vllmModel, vllmTimeout,
 // vllmMaxConcurrency, vllmN, vllmTemperature, vllmTopP, vllmMinP, vllmLogprobs, suggestMinSupport, suggestMinProb,
 // suggestFloorProb, logFile, logLevel, trainDb, trainRetentionDays, trainMaxMb); the command line wins. The model server's key is taken
 // from --vllm-key or the environment variable RHWP_VLLM_KEY, never from the settings file.
@@ -20,12 +22,11 @@
 
 import {
   DEFAULT_RELAY_PORT,
-  DEFAULT_RELAY_PORTS,
+  DEFAULT_RELAY_MAX_SESSIONS,
   parseCidrList,
   parsePort,
   parsePortRange,
   type Cidr,
-  type PortRange,
   type VersionPolicy,
 } from '../../protocol/src/index.ts';
 import { COMPLETE_MAX_SAMPLES } from '../../protocol/src/index.ts';
@@ -33,7 +34,9 @@ import { DEFAULT_SAMPLES, llmBaseUrl, type LlmConfig, type LogLevel, type Sugges
 
 export interface RelayConfig {
   port: number;
-  ports: PortRange;
+  /** Port for participants; equal to `port` unless --session-port (or an old --ports) moves them. */
+  sessionPort: number;
+  maxSessions: number;
   bind: string;
   policy: VersionPolicy;
   maxSessionsPerHost: number;
@@ -52,7 +55,9 @@ export interface RelayConfig {
 
 const FLAGS = [
   '--port',
+  '--session-port',
   '--ports',
+  '--max-sessions',
   '--bind',
   '--version-policy',
   '--max-sessions-per-host',
@@ -177,10 +182,24 @@ export function relayConfig(
   const port = portText === undefined ? DEFAULT_RELAY_PORT : parsePort(portText);
   if (port === null) return { ok: false, error: `--port ${portText}: 1024~65535 사이의 포트 번호여야 합니다.` };
 
+  // 0.9.0: every session shares one port. Old launchers' "--ports 7801-7899" keep their firewall
+  // opening: the first port of the range becomes the session port.
+  let sessionPort = port;
+  const sessionText = pick('--session-port', 'sessionPort');
   const rangeText = pick('--ports', 'ports');
-  const ports = rangeText === undefined ? DEFAULT_RELAY_PORTS : parsePortRange(rangeText);
-  if (!ports) return { ok: false, error: `--ports ${rangeText}: "7801-7899"처럼 1024~65535 안의 범위(최대 1000개)여야 합니다.` };
-  if (port >= ports.from && port <= ports.to) return { ok: false, error: `--port ${port}는 --ports ${ports.from}-${ports.to} 범위 밖이어야 합니다.` };
+  if (sessionText !== undefined) {
+    const p = parsePort(sessionText);
+    if (p === null) return { ok: false, error: `--session-port ${sessionText}: 1024~65535 사이의 포트 번호여야 합니다.` };
+    sessionPort = p;
+  } else if (rangeText !== undefined) {
+    const range = parsePortRange(rangeText);
+    if (!range) return { ok: false, error: `--ports ${rangeText}: "7801-7899"처럼 1024~65535 안의 범위여야 합니다(0.9.0부터는 첫 포트만 씁니다).` };
+    sessionPort = range.from;
+  }
+
+  const maxSessionsText = pick('--max-sessions', 'maxSessions') ?? String(DEFAULT_RELAY_MAX_SESSIONS);
+  const maxSessions = /^\d{1,4}$/.test(maxSessionsText) ? Number(maxSessionsText) : NaN;
+  if (!(maxSessions >= 1 && maxSessions <= 1000)) return { ok: false, error: `--max-sessions ${maxSessionsText}: 1~1000이어야 합니다.` };
 
   const bind = pick('--bind', 'bind') ?? '0.0.0.0';
   if (!/^[0-9a-fA-F.:]+$/.test(bind)) return { ok: false, error: `--bind ${bind}: IP 주소여야 합니다.` };
@@ -246,7 +265,8 @@ export function relayConfig(
     ok: true,
     config: {
       port,
-      ports,
+      sessionPort,
+      maxSessions,
       bind,
       policy: policyText,
       maxSessionsPerHost: max,

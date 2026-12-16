@@ -1,6 +1,6 @@
 // Standalone relay server for development and tests (the product runs it as rhwp-cowork.exe --relay).
 //
-//   npm run relay -- [--port 7800] [--ports 7801-7899] [--bind 0.0.0.0] [--allow-hosts ...]
+//   npm run relay -- [--port 7800] [--session-port 7801] [--max-sessions 100] [--bind 0.0.0.0] [--allow-hosts ...]
 //        [--allow-clients ...] [--max-sessions-per-host 3] [--version-policy same]
 //        [--manifest-url=https://...] [--editor dir] [--join dir] [--app version]
 //        [--vllm-url=http://h:8000 [--vllm-key k | env RHWP_VLLM_KEY] [--vllm-model m] [--train-db f]] [--relay-log-file f] [--relay-log-level debug]
@@ -59,7 +59,8 @@ if (train) {
 }
 const relay = new RelayServer({
   port: c.port,
-  ports: c.ports,
+  sessionPort: c.sessionPort,
+  maxSessions: c.maxSessions,
   bind: c.bind,
   app,
   policy: c.policy,

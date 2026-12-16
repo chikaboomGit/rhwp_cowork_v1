@@ -1,6 +1,8 @@
 @echo off
 rem rhwp-cowork relay server. Change only the numbers below (see the user manual).
-rem --port: hosts register here. --ports: one port per co-editing session.
+rem --port: hosts register here, and every co-editing session uses the same port (0.9.0).
+rem To give participants a port of their own, add --session-port 7801 (both ports must be open).
+rem --max-sessions: co-editing sessions at one time (default 100).
 rem
 rem Autocomplete (optional, docs/autocomplete.md): add to the start line
 rem   --vllm-url=https://<model server>:8000 --vllm-model <model name>
@@ -15,4 +17,4 @@ rem --suggest-min-prob / --suggest-floor-prob set quality bars; without bars sco
 rem --relay-log-level debug writes one line per request into the log (sizes and times, never text).
 rem --relay-log-file D:\logs\relay.log puts the log elsewhere (default: tray menu, log folder).
 set RHWP_VLLM_KEY=
-start "" "%~dp0rhwp-cowork.exe" --relay --port 7800 --ports 7801-7899
+start "" "%~dp0rhwp-cowork.exe" --relay --port 7800 --max-sessions 100

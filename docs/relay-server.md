@@ -1,9 +1,9 @@
 # 중계 서버 ("우체부" 서버, 다른 망 연결)
 
-상태: `same` 정책 구현·자체 시험 끝남, 직원 PC(Windows) 확인 전. `verified` 정책은 아직 구현하지 않음 (2026-12-15)
+상태: `same` 정책 구현·자체 시험 끝남, 0.9.0에서 한 포트에 여러 공동편집(방)으로 바꿈(2026-12-17), 직원 PC(Windows) 확인 전. `verified` 정책은 아직 구현하지 않음 (2026-12-15)
 무엇을: 층·부서가 달라 참여자 PC가 호스트 PC에 바로 닿지 않을 때, 사내 서버에서 켜 둔 중계 서버가 연결을 이어 준다. 직접 연결(P2P)은 그대로 둔다.
 어떻게:
-- 호스트가 중계 서버로 나가는 WebSocket 터널 하나를 연다. 중계 서버는 세션마다 포트 하나를 열고, 참여자 요청 가운데 **정해진 것만** 형식을 검사해 터널로 넘긴다.
+- 호스트가 중계 서버로 나가는 WebSocket 터널 하나를 연다. 중계 서버는 세션마다 방 번호를 주고(0.9.0, 모든 세션이 포트 하나를 같이 씀), 참여자 요청 가운데 **정해진 것만** 형식을 검사해 터널로 넘긴다.
 - 편집기와 참여 페이지는 중계 서버가 **자기 exe 안의, 해시로 확인한 파일**로 내려 준다. 그래서 호스트는 중계 서버와 같은 버전이어야 한다.
 - 실시간 통신은 지금의 링크 키 종단 간 암호화(`docs/lan-encryption.md`) 그대로다. 호스트↔중계 서버 터널도 연결마다 키를 맞춰 암호화한다(3.3, 2026-12-16).
 
@@ -18,7 +18,7 @@
 | 항목 | 정한 것 | 버린 것과 이유 |
 |---|---|---|
 | 중계 방식 | HTTP·WebSocket을 해석하는 **허용 목록 관문**. 호스트는 나가는 터널 하나 | 바이트를 그대로 넘기는 터널(형식을 검사할 수 없음), 중계 서버로 127.0.0.1에 다시 접속(관리 API가 열림) |
-| 세션 구분 | 세션마다 포트 하나(기본 7801~7899) | 경로 앞에 `/r/<방>/`(편집기·참여 페이지가 절대 경로) |
+| 세션 구분 | **0.9.0부터** 한 포트에서 경로 앞 `/s/<방>/`(방 = 중계 서버가 주는 12 hex)로 가른다(사용자 결정 2026-12-17: 방화벽이 7800~7810만 열려도 10개 넘는 공동편집). 편집기·참여 페이지의 나머지 파일은 `/edit/…`, `/join/…` 절대 경로 그대로 모든 방이 같이 쓴다 | 0.8.x: 세션마다 포트 하나(7801~7899, 포트 수만큼만 동시에 열림) |
 | 편집기 출처 | 중계 서버 exe 안의 파일. 시작할 때 exe 안의 해시 목록(manifest)으로 확인하고, 목록에 있는 파일만 내려 줌 | 호스트가 보낸 파일 넘기기(등록 키가 없어 악의적인 호스트가 사내 주소로 코드를 퍼뜨릴 수 있음) |
 | 버전 정책 | 기본 `same`: 중계 서버와 같은 버전 호스트만 등록. 다르면 업데이트 유도 | 아무 버전이나(편집기와 허브 형식이 안 맞음) |
 | 검증 해시 | 신뢰 서버 `https://otmgt.fss.or.kr/rhwp/manifests/<버전>.json`(Apache 정적 파일, 담당자가 반입·업로드). https만 | 중계 서버를 거쳐 받기(바꿔치기 가능) |
@@ -32,22 +32,38 @@
 ### 3.1 구성
 
 ```
-[참여자 PC, 다른 망]                 [사내 서버: rhwp-cowork.exe --relay]            [호스트 PC]
- http://<중계>:7801/j/<토큰>#k=…  ─▶  세션 포트 7801 (허용 목록 관문)  ◀── 터널 ─── relay-client.ts
-                                      등록 포트 7800: /tunnel, /relay/version, /relay/app, 받기 페이지 /   (나가는 연결)
+[참여자 PC, 다른 망]                          [사내 서버: rhwp-cowork.exe --relay]                 [호스트 PC]
+ http://<중계>:7800/s/<방>/j/<토큰>#k=…  ─▶  포트 7800 (허용 목록 관문)                  ◀── 터널 ─── relay-client.ts
+                                               /s/<방>/…   방마다 한 공동편집                              (나가는 연결)
+                                               /tunnel, /relay/version, /relay/app, 받기 페이지 /, /edit/…, /join/… (공용)
 ```
+
+- `--session-port 7801`을 주면 방(`/s/…`)은 7801에서만, `/tunnel`은 7800에서만 받는다. 공용 파일·받기 페이지·`/relay/version`은 두 포트 모두.
+- 0.8.x bat의 `--ports 7801-7899`는 `--session-port 7801`로 읽는다(방화벽 설정을 그대로 쓰도록).
 
 ### 3.2 무엇이 지나가나 (`packages/protocol/src/relay.ts` `relayRoute`)
 
+방(`/s/<방>/…`, 한 공동편집)의 요청. 호스트에는 방 뒤의 경로(`/api/invite/<토큰>`, `/api/join`)만 넘긴다. 방은 `--allow-clients` 주소만.
+
 | 요청 | 처리 |
 |---|---|
-| `GET /`, `/index.html`, `/j/<토큰>`, `/join/<파일>` | 중계 서버 자기 참여 페이지. 세션 쿠키가 있으면 `/`는 `/edit/`로 302 |
-| `GET /edit/…` | 중계 서버 자기 편집기. 세션 쿠키 형식이 없으면 `/`로 302 |
-| `GET /api/invite/<토큰>` | 터널로 호스트에 묻는다. 답은 `checkInviteBody`로 다시 만든다(`status` 열거값, `doc` ≤ 255자, `expiresAt` 수, `app`은 중계 서버 것) |
-| `POST /api/join` | `Content-Type: application/json`, 본문 16KB 이하. 답은 `checkJoinBody`(`{ok:true, redirect:'/edit/'}` 또는 `{ok:false, reason}`). `Set-Cookie`는 중계 서버가 `rc_sid_<8hex>=<값>; HttpOnly; SameSite=Strict; Path=/`로 만든다 |
-| `GET /ws` | Origin이 `http://<Host>`와 같고 쿠키 형식이 맞아야 한다. 호스트가 그 쿠키의 참여자를 받아들일 때만 업그레이드한다. 양쪽 모두 첫 메시지는 hello 텍스트(≤ 256B), 그 뒤는 17B 이상 256MB 이하(호스트와 같음)의 바이너리만. 닫기 코드는 1000·1001·4000~4999만 넘긴다 |
+| `GET /s/<방>/`, `/s/<방>/index.html`, `/s/<방>/j/<토큰>` | 중계 서버 자기 참여 페이지. 그 방의 세션 쿠키가 있으면 `/s/<방>/`는 `/s/<방>/edit/`로 302. 참여 페이지(`join.js`)는 자기 주소에서 방을 읽어 아래 호출과 이동에 붙인다 |
+| `GET /s/<방>/edit/` | 중계 서버 자기 편집기 첫 페이지(`EDITOR_CSP`). 그 방의 쿠키가 없으면 `/s/<방>/`로 302 |
+| `GET /s/<방>/api/invite/<토큰>` | 터널로 그 방의 호스트에 묻는다. 답은 `checkInviteBody`로 다시 만든다(`status` 열거값, `doc` ≤ 255자, `expiresAt` 수, `app`은 중계 서버 것) |
+| `POST /s/<방>/api/join` | `Content-Type: application/json`, 본문 16KB 이하. 답은 `checkJoinBody`(`{ok:true, redirect:'/edit/'}` 또는 `{ok:false, reason}`; 참여 페이지가 방을 앞에 붙여 이동). `Set-Cookie`는 중계 서버가 `rc_sid_<8hex>=<값>; HttpOnly; SameSite=Strict; Path=/s/<방>/`로 만든다 |
+| `GET /s/<방>/ws` | Origin이 `http://<Host>`와 같고 그 방의 쿠키 형식이 맞아야 한다. 호스트가 그 쿠키의 참여자를 받아들일 때만 업그레이드한다. 양쪽 모두 첫 메시지는 hello 텍스트(≤ 256B), 그 뒤는 17B 이상 256MB 이하(호스트와 같음)의 바이너리만. 닫기 코드는 1000·1001·4000~4999만 넘긴다. 한 방에 200개까지 |
+| 없는(끝난) 방 | 초대 확인은 `{status:'invalid-token'}`, 참여는 `{ok:false, reason:'invalid-token'}`, 편집기는 방으로 302, WebSocket은 404. 어느 호스트에도 묻지 않는다 |
+
+모든 방이 같이 쓰는 것(`--allow-clients`나 `--allow-hosts` 주소, `/relay/version`은 누구나):
+
+| 요청 | 처리 |
+|---|---|
+| `GET /`, `/index.html`, `/download` | 받기 페이지(`join/download.html`) |
+| `GET /join/<파일>` | 참여 페이지 파일(해시 목록에 있는 것만) |
+| `GET /edit/<파일>` | 편집기 파일(`/edit/assets/…`는 `immutable`). 편집기 첫 페이지(`/edit/`, `/edit/index.html`)는 방 안에서만이라 `/`로 302 |
 | `GET /relay/version`, `/relay/app`, `/download/app` | `{app, exe}`와 중계 서버 자기 exe. exe는 신뢰 서버의 해시와 맞을 때만 내주고, IP별로 동시에 하나씩 |
-| 그 밖(`/host`, `/api/admin/*`, `/api/me`, 다른 경로·메서드) | 404/405. 호스트에 묻지 않는다 |
+| `GET /tunnel` (WebSocket) | 호스트 등록(3.3). `--session-port`를 쓰면 등록 포트에서만 |
+| 그 밖(`/host`, `/api/admin/*`, `/api/me`, `/j/<토큰>` 같은 방 없는 0.8 링크, 다른 경로·메서드) | 404/405. 호스트에 묻지 않는다 |
 
 - 호스트가 규칙을 어기면(스키마 밖 답, hello·암호 프레임이 아닌 메시지, 모르는 터널 프레임) 그 세션을 끝내고 호스트 IP를 30분 막는다.
 - 참여자가 규칙을 어기면(잘못된 hello, 평문 프레임, 요청 상한 초과) 경고를 하나씩 쌓는다. 10분 안에 10번이면 30분 막는다.
@@ -69,24 +85,28 @@
   - WebSocket: `wsOpen{cookie, ip}`, `wsAccept`, `wsRefuse`, `wsMsg(종류 1B ‖ 데이터)`, `wsClose{code}`
   - 자동완성(중계 서버에 모델 서버가 있을 때, `docs/autocomplete.md`): `llmReq{prefix, suffix}`, `llmChunk`(UTF-8 글), `llmEnd{ok, reason?}`, `llmCancel`. `assigned.llm`으로 제공 여부를 알린다.
 - 호스트 쪽은 받은 요청을 `CoworkHttp.relayApi()`와 `attachRelayed()`에 직접 넘긴다. 가짜 소켓이나 127.0.0.1 재접속이 없으므로 `/host`와 관리 API에 닿을 길이 없다.
-- 끊기면 1초에서 30초까지 늘려 가며 다시 연결한다. 등록 때 받은 128비트 재연결 토큰으로 2분 안에는 같은 포트를 다시 받는다. 그동안 참여자 요청에는 503, WebSocket에는 1013을 준다.
+- 끊기면 1초에서 30초까지 늘려 가며 다시 연결한다. 등록 때 받은 128비트 재연결 토큰으로 2분 안에는 같은 방을 다시 받는다. 그동안 참여자 요청에는 503, WebSocket에는 1013을 준다.
 - 흐름별 크레딧은 두지 않았다(계획과 다름). `same` 정책에서는 파일이 터널을 지나지 않고, WebSocket 메시지 크기는 256MB(호스트와 같음)로 막혀 있다. 대신 참여자 쪽 송신 버퍼가 128MB를 넘으면 그 연결을 닫고, 터널 버퍼가 256MB를 넘으면 그때 메시지를 보낸 참여자 연결을 1013으로 닫는다(편집기가 다시 연결함).
 
-### 3.4 세션별 쿠키 이름 (`http.ts`)
+### 3.4 세션별 쿠키와 브라우저 저장소 (`http.ts`, 0.9.0)
 
-- 쿠키는 포트를 가리지 않는다. 그래서 같은 중계 서버의 두 세션이 서로 덮어쓰지 않도록, 쿠키 이름을 세션마다 `rc_sid_<8hex>`로 다르게 한다(`CoworkHttp.cookieName`).
-- 직접 연결도 같은 이름을 쓴다. 호스트는 등록할 때 이 이름을 알려 주고, 중계 서버는 이 쿠키만 넘긴다.
+- 쿠키 이름은 세션마다 `rc_sid_<8hex>`다(`CoworkHttp.cookieName`). 직접 연결도 같은 이름을 쓴다. 호스트는 등록할 때 이 이름을 알려 주고, 중계 서버는 그 방에서 이 쿠키만 넘긴다.
+- 중계 서버에서는 쿠키를 `Path=/s/<방>/`로 준다. 브라우저는 그 방의 요청에만 그 방의 쿠키를 보내므로, 한 브라우저가 여러 공동편집에 들어가도 섞이지 않는다.
+- 모든 방이 출처(`http://<중계>:7800`) 하나를 같이 쓰므로 브라우저 저장소를 점검했다(2026-12-17).
+  - localStorage: 이름·색(`rhwp-cowork-name`/`-color`), 하이라이트 보기, 자동완성 끄기, 글꼴 목록 서명, 모양 복사. 같이 써도 되는 개인 설정이다(이름 기억이 방마다 따로이던 0.8.x의 미결이 풀림).
+  - sessionStorage: 링크 키를 방마다 다른 이름(`rhwp-cowork-key:/s/<방>`)으로 둔다(`secure-channel.ts`). 같은 탭에서 다른 공동편집으로 갔다가 돌아와도 키가 바뀌지 않는다.
+  - IndexedDB: rhwp-studio의 자동 저장은 이미 꺼져 있다. 문서 이력(편집 > 문서 이력, Ctrl+Shift+H)은 문서 전체를 이 브라우저에 남기므로 공동편집 중에는 막는다(`edit:document-history`, 참여자 PC에 문서 사본을 남기지 않는 원칙과 같음). 최근 문서 목록에는 문서 이름만 남고, 그 목록을 여는 명령은 이미 막혀 있다.
 
 ### 3.5 포트와 공격 방어 (`relay-server.ts`, `relay-config.ts`)
 
-- **명령줄**: `--relay [--port 7800] [--ports 7801-7899] [--bind] [--max-sessions-per-host 3] [--allow-hosts CIDR,…] [--allow-clients CIDR,…] [--manifest-url=https://…]`. `rhwp-cowork.json`의 `relayServer`에도 같은 항목을 둘 수 있고, 명령줄이 우선한다. URL 값은 `=`로 붙여 쓴다: Windows Electron은 URL 같은 인자 뒤에 인자가 더 있으면 JS가 돌기 전에 exe를 끝낸다(종료 코드 255, 창·로그 없음, `electronRefusesArgs`, `docs/autocomplete.md` 5절).
-- **등록 포트의 받기 페이지(0.8.2)**: `GET /`, `/index.html`, `/download`는 자기 해시 목록의 `join/download.html`(ES5, IE11, `JOIN_CSP`, `no-store`), `/join/join.css`·`/join/download.js`는 그 두 파일만 낸다(참여 페이지의 다른 파일은 세션 포트에서만). 페이지와 `/relay/app`은 `--allow-clients`나 `--allow-hosts`에 든 주소에만(빈 목록은 누구나), 차단된 주소는 403. `/relay/version`은 그대로 공개. 페이지에는 세션 수·호스트 주소·링크를 싣지 않는다. exe를 내줄 때만 `download app <ip> (<크기> B)`를 로그에 남긴다. 참여자 망에 7800을 열면 `--allow-hosts`를 꼭 쓴다.
+- **명령줄**: `--relay [--port 7800] [--session-port 7801] [--max-sessions 100] [--bind] [--max-sessions-per-host 3] [--allow-hosts CIDR,…] [--allow-clients CIDR,…] [--manifest-url=https://…]`. `rhwp-cowork.json`의 `relayServer`에도 같은 항목을 둘 수 있고, 명령줄이 우선한다. URL 값은 `=`로 붙여 쓴다: Windows Electron은 URL 같은 인자 뒤에 인자가 더 있으면 JS가 돌기 전에 exe를 끝낸다(종료 코드 255, 창·로그 없음, `electronRefusesArgs`, `docs/autocomplete.md` 5절).
+- **등록 포트의 받기 페이지(0.8.2)**: `GET /`, `/index.html`, `/download`는 자기 해시 목록의 `join/download.html`(ES5, IE11, `JOIN_CSP`, `no-store`), 참여 페이지·편집기 파일(`/join/…`, `/edit/…`)도 같은 주소 조건으로 낸다(0.9.0, 방들이 같이 씀). 페이지와 `/relay/app`은 `--allow-clients`나 `--allow-hosts`에 든 주소에만(빈 목록은 누구나), 차단된 주소는 403. `/relay/version`은 그대로 공개. 페이지에는 세션 수·호스트 주소·링크를 싣지 않는다. exe를 내줄 때만 `download app <ip> (<크기> B)`를 로그에 남긴다. 참여자 망에 7800을 열면 `--allow-hosts`를 꼭 쓴다.
 - **학습용 기록(`--train-db`, 0.8.2)**: `TUN_LLM_FEEDBACK`(34)으로 호스트가 편집기의 피드백을 보낸다. 중계 서버는 1분 안에 자기가 답한 요청에만, 보여 준 글이 자기 출력을 `cleanCompletion`한 것의 앞부분일 때만 한 줄을 쓴다(`train-store.ts`, `docs/autocomplete.md` 10절). 호스트가 끄지 않은 세션만(처음에는 켜짐, 2026-12-16), DRM 문서는 제외. 로그에는 수락률만. 학습 데이터로 꺼내는 법은 `docs/autocomplete-data.md`, 다시 학습해 `--vllm-model`로 바꾸는 절차는 `docs/자동완성-모델-학습.md`.
 - **추천 고르기(0.8.4)**: 중계 서버가 `n`개(`--vllm-n`, 기본 8)를 뽑아 3개만 흘려보내고(`TUN_LLM_CHUNK`의 첫 바이트는 칸 번호), 끝에 보일 목록을 `TUN_LLM_END{ok, final, gated?}`로 보낸다. 호스트는 3개 미만이면 사전으로 채운다. 요청에는 Ctrl+Space 표시(`explicit`)가 붙는다. 인자 `--vllm-temperature`, `--vllm-top-p`, `--vllm-min-p`, `--vllm-logprobs on|off`, `--suggest-min-support`, `--suggest-min-prob`, `--suggest-floor-prob`(`docs/autocomplete.md` 13절). 1분 요약에 상자 줄 수 분포가 숫자로만 남는다.
 - **입장 승인(0.8.5)**: 승인 대기는 암호화된 연결 안에서 이루어진다(`entry`, `bye{denied|expired}`). 그래서 중계 서버가 새로 다룰 것은 없고, 참여 답의 이유 목록(`JOIN_REASONS`)에 `denied`만 더했다. 호스트가 보는 접속 주소는 중계 서버가 넘긴 참여자 주소다.
-- **등록 포트**: `/tunnel` WebSocket만 받는다. 등록은 10초 안에 해야 하고, IP별 분당 5회, IP별 세션 3개, 전체는 범위 크기까지다. 터널 메시지는 256MB가 상한이고, 20초 ping으로 끊긴 터널을 정리한다.
-- **세션 포트**: 헤더 8KB(넘으면 431), 헤더 시간 10초, 요청 30초, keep-alive 5초, GET·POST만 받는다. IP별 동시 연결 20개, 포트별 200개, API는 IP별 분당 120회이고, 30초 ping으로 끊긴 연결을 정리한다.
-- **로그**: 기본 `userData/relay.log`(`--relay-log-file`로 바꿈, 5MB마다 3개까지 교체, `--relay-log-level error|info|debug`; 예전 `--log-file`/`--log-level`은 Chromium 스위치와 겹쳐 거절)에 등록, 거절, 차단, 포트 반납과 자동완성 요청 기록(크기·시간·결과)만 남긴다. 내용·쿠키·키·문서 글·추천 글은 남기지 않는다.
+- **등록(`/tunnel`)**: `--allow-hosts` 주소만. 등록은 10초 안에 해야 하고, IP별 분당 5회, IP별 세션 3개, 전체는 `--max-sessions`(기본 100, 최대 1000)까지다(넘으면 `full`, 호스트는 다시 시도). 방 번호는 중계 서버가 무작위로 주고, 재연결 토큰으로 2분 안에는 같은 방을 다시 받는다. 터널 메시지는 256MB가 상한이고, 20초 ping으로 끊긴 터널을 정리한다.
+- **방을 받는 포트**: 헤더 8KB(넘으면 431), 헤더 시간 10초, 요청 30초, keep-alive 5초, GET·POST만 받는다. IP별 동시 연결 20개, 전체 2000개(TCP 단계에서 끊음), 방마다 WebSocket 200개, API는 IP별 분당 120회(모든 방 합계)이고, 30초 ping으로 끊긴 연결을 정리한다. 주소 목록과 차단은 요청마다 403으로 답한다(`/relay/version`은 누구나 받아야 하므로).
+- **로그**: 기본 `userData/relay.log`(`--relay-log-file`로 바꿈, 5MB마다 3개까지 교체, `--relay-log-level error|info|debug`; 예전 `--log-file`/`--log-level`은 Chromium 스위치와 겹쳐 거절)에 등록(방 번호), 거절, 차단, 방 닫힘과 자동완성 요청 기록(크기·시간·결과)만 남긴다. 내용·쿠키·키·문서 글·추천 글은 남기지 않는다.
 
 ### 3.6 해시 목록과 신뢰 서버 (`asset-manifest.ts`, `manifest-source.ts`)
 
@@ -147,6 +167,7 @@
 | `scripts/electron-crypto-check.ts` | 패키징된 Electron에서 직접 연결과 중계 경유 암호 참여를 모두 확인(암호 터널 포함) |
 | `tests/unit/relay.test.ts`, `updater.test.ts` (새), `tunnel-cipher.test.ts` (새), `helpers/secure-socket.ts` (새), `http.test.ts` | 아래 검증 |
 | `tests/e2e/coedit.e2e.ts` | `--relay`: 김민수·박지훈은 중계로, 이영희는 직접 연결로 |
+| 0.9.0 (2026-12-17): `relay.ts`(`roomPath`, `roomBase`, 방 경로, `AssignedMsg.room`, 쿠키 경로), `relay-server.ts`(세션이 서버를 갖지 않고 방이 됨, 공용 요청 처리, `--session-port`), `relay-config.ts`, `relay-client.ts`·`http.ts`(링크에 `/s/<방>`), `join.js`, `session.ts`·`secure-channel.ts`(방 경로, 방별 키), `main.ts`(문서 이력 막기), `links.ts`, bat, 트레이 | 한 포트에 여러 공동편집 |
 
 ## 5. 검증
 
@@ -171,6 +192,15 @@
 - e2e: 직접 연결, `--relay`, `--relay --blank` 각 1회 모두 전 단계 통과. 중계 경유로 큰 붙여넣기(2000문단), 표, 확인본, 저장까지 확인했다.
 - `electron-crypto-check`(Node에서 먼저 실행): 직접 연결과 중계 경유 모두 OK. 패키징된 Electron 안의 결과는 빌드 기록에 있다.
 
+한 포트에 여러 공동편집(0.9.0, 2026-12-17, 실측):
+- `npm test` 153건 통과. `relay.test.ts` 10건:
+  - 경로 규칙: 방 경로와 공용 경로, 방 없는 0.8 링크·대문자·짧은 방·방 안의 `/host`·`/api/admin`·`/join/` 거절, `roomBase`
+  - 설정: 기본은 `sessionPort = port`, `--session-port`, 옛 `--ports`의 첫 포트, `--max-sessions` 범위, bat(7800 하나, 100개)
+  - 한 방: 링크 `http://…:<포트>/s/<방>/j/…`, 쿠키 `Path=/s/<방>/`, 편집기 첫 페이지는 방 안에서만(쿠키 없으면 방으로 302, 있으면 편집기로), 공용 `/edit/assets/…`는 쿠키 없이, 없는 방은 `invalid-token`이고 호스트에 닿지 않음, 방 밖의 WebSocket 404
+  - 두 방이 한 포트에: 다른 방의 토큰은 `invalid-token`, 같은 이름이 두 방에 따로 참여, 한 방의 쿠키로 다른 방의 편집기·WebSocket이 열리지 않음(302, 401), `--max-sessions 2`에서 세 번째는 `full`로 기다렸다가 한 방이 닫히면 들어옴, 터널이 끊겨도 같은 방으로 돌아옴
+  - `--session-port`: 방은 그 포트에서만, 등록은 등록 포트에서만
+- e2e: 직접 연결 36 ✔, `--relay` 39 ✔(김민수·박지훈이 `/s/<방>/`로 참여·승인·편집·자동완성).
+
 터널 암호(2026-12-16, 실측):
 - `tunnel-cipher.test.ts` 3건: 양쪽 키가 맞음, 방향이 다르면 안 풀림, 위조·손상·반복·순서 바뀜·짧은 메시지 거절, 다른 버전·잘못된 키·0 키 hello 거절.
 - `relay.test.ts`: 버전 1 호스트는 평문 `refused{version}`을 받음. 가짜 호스트도 키 교환 뒤 봉인해서 말해야 등록됨.
@@ -193,7 +223,8 @@
   - 지금 `--version-policy verified`는 "아직 지원하지 않음"으로 거절한다.
 - 완전 자동 바꿔 끼우기(실행 중인 exe 교체)는 Windows 실기 확인 뒤 따로 정한다.
 - manifest 서명(Ed25519)
-- 브라우저 참여자의 이름 기억은 origin(포트)마다 따로다.
+- 브라우저 참여자의 이름 기억은 직접 연결의 origin(호스트 주소)마다 따로다. 같은 중계 서버의 공동편집끼리는 0.9.0부터 같이 쓴다.
+- `verified` 정책의 `rc_ack_<포트>` 쿠키는 0.9.0 구조에서 `rc_ack_<방>`(Path=/s/<방>/)로 바꿔야 한다.
 
 ## 7. 경과
 
@@ -201,3 +232,4 @@
 - 2026-12-15: 포트 지정, 공격 방어, 정해진 형식만 전달, 해시 검사(신뢰 서버 URL `https://otmgt.fss.or.kr/rhwp/manifests/`), 자동 업데이트(중간안), 검증 서버 중단 시 경고 후 승인, P2P 유지, 같은 버전만 허용, bat 실행을 차례로 정하고 계획 승인.
 - 2026-12-15: `same` 정책까지 구현·시험. `verified` 정책은 미구현으로 남김.
 - 2026-12-16: 터널 암호화(A안: 연결마다 X25519 + ChaCha20, 키 고정 없음)를 정하고 구현. 터널 버전 2. 검증은 `docs/autocomplete.md` 6절과 아래 "터널 암호" 참고.
+- 2026-12-17: 방화벽이 7800~7810만 열려도 10개 넘는 공동편집을 쓰도록 한 포트에서 방(`/s/<방>/`)으로 가르기로 정함(사용자). 0.9.0. 터널 버전은 2 그대로(다른 버전 호스트는 지금처럼 `refused{version}`으로 업데이트 안내).

@@ -15,6 +15,7 @@ import {
   KEY_BYTES,
   KEY_FRAGMENT,
   packPlain,
+  roomBase,
   TAG_BYTES,
   unpackPlain,
   type Plain,
@@ -52,13 +53,21 @@ export class ClientChannel {
   }
 }
 
-const STORE = 'rhwp-cowork-key';
+/**
+ * sessionStorage entry of this page's key. Every room of a relay shares one origin (0.9.0), so the
+ * key is kept per room: going back to another session in the same tab finds that session's key.
+ */
+function storeName(): string {
+  const room = roomBase(location.pathname);
+  return room ? `rhwp-cowork-key:${room}` : 'rhwp-cowork-key';
+}
 
 /**
  * The session key of this tab: taken from the address (`#k=...`, left by the join page or the
  * host sign-in), kept in sessionStorage for reloads and removed from the address bar.
  */
 export function takeSessionKey(): Uint8Array | null {
+  const STORE = storeName();
   const m = KEY_FRAGMENT.exec(location.hash);
   if (m) {
     try {

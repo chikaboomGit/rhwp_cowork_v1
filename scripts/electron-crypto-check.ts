@@ -21,13 +21,14 @@ const HWP = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 7, 7
 const APP = '0.0.1';
 
 /** Join through `base` (the host or a relay port) and receive the document over the encrypted WebSocket. */
-async function joinAndReceive(host: HostSession, base: string): Promise<Uint8Array> {
-  const r = await fetch(`${base}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: host.auth.inviteInfo().token, name: `check-${Math.random()}` }) });
+/** `room` is "/s/<room>" through a relay (0.9.0), '' directly. */
+async function joinAndReceive(host: HostSession, base: string, room = ''): Promise<Uint8Array> {
+  const r = await fetch(`${base}${room}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: host.auth.inviteInfo().token, name: `check-${Math.random()}` }) });
   const cookie = (r.headers.get('set-cookie') ?? '').split(';')[0]!;
   if (!cookie) throw new Error(`join through ${base} failed (${r.status})`);
   const key = fromBase64Url(host.auth.inviteInfo().key)!;
   return new Promise<Uint8Array>((done, fail) => {
-    const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/ws`, { headers: { cookie, origin: base } });
+    const ws = new WebSocket(`${base.replace(/^http/, 'ws')}${room}/ws`, { headers: { cookie, origin: base } });
     const cn = ClientChannel.nonce();
     let ch: ClientChannel | null = null;
     const timer = setTimeout(() => fail(new Error('timeout')), 10_000);
@@ -119,20 +120,20 @@ async function main(): Promise<string> {
   writeFileSync(join(root, 'editor', 'index.html'), 'x');
   writeFileSync(join(root, 'doc.hwp'), HWP);
   const roots = { edit: join(root, 'editor'), join: root };
-  const relay = new RelayServer({ port: 0, ports: { from: 47811, to: 47819 }, bind: '127.0.0.1', app: APP, roots, manifest: await buildManifest(APP, roots) });
+  const relay = new RelayServer({ port: 0, bind: '127.0.0.1', app: APP, roots, manifest: await buildManifest(APP, roots) });
   await relay.start();
   const host = await startHost({ docPath: join(root, 'doc.hwp'), sessionsRoot: join(root, 's'), editorDir: roots.edit, joinDir: root, port: 0, bind: '127.0.0.1', appVersion: APP, relay: `127.0.0.1:${relay.controlPort}` });
   try {
     const direct = await joinAndReceive(host, `http://127.0.0.1:${host.port}`);
     if (Buffer.compare(Buffer.from(direct), Buffer.from(HWP)) !== 0) return 'FAIL document differs';
     const end = Date.now() + 10_000;
-    let port: number | undefined;
-    while (!port && Date.now() < end) {
-      port = (host.relay.state() as { port?: number }).port;
-      if (!port) await new Promise((r) => setTimeout(r, 50));
+    let st: { port?: number; room?: string } = {};
+    while (!st.room && Date.now() < end) {
+      st = host.relay.state() as { port?: number; room?: string };
+      if (!st.room) await new Promise((r) => setTimeout(r, 50));
     }
-    if (!port) return 'FAIL the host did not register on the relay';
-    const relayed = await joinAndReceive(host, `http://127.0.0.1:${port}`);
+    if (!st.port || !st.room) return 'FAIL the host did not register on the relay';
+    const relayed = await joinAndReceive(host, `http://127.0.0.1:${st.port}`, `/s/${st.room}`);
     if (Buffer.compare(Buffer.from(relayed), Buffer.from(HWP)) !== 0) return 'FAIL document differs through the relay';
     return `OK encrypted join works, directly and through the relay (encrypted tunnel); autocomplete stream and cancel work; word dictionary (node:sqlite) works (node ${process.versions.node}, openssl ${process.versions.openssl})`;
   } finally {

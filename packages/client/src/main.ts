@@ -140,7 +140,9 @@ const autocomplete = new Autocomplete({
   digestSource,
 };
 
-const BLOCKED_COMMANDS = new Set(['file:new-doc', 'file:open', 'file:open-recent', 'edit:compare-documents']);
+// edit:document-history keeps whole-document snapshots in this browser's IndexedDB: no local copies of
+// the shared document on participant PCs, and a relay's sessions share one origin (0.9.0)
+const BLOCKED_COMMANDS = new Set(['file:new-doc', 'file:open', 'file:open-recent', 'edit:compare-documents', 'edit:document-history']);
 
 installStudioHooks({
   beforeOperation: (desc, rerun) => (started ? gates.beforeOperation(desc, rerun) : true),
@@ -157,7 +159,7 @@ installStudioHooks({
     }
     if (!started) return true;
     if (BLOCKED_COMMANDS.has(id)) {
-      toast('공동편집 중에는 다른 문서를 열 수 없습니다.');
+      toast(id === 'edit:document-history' ? '공동편집 중에는 문서 이력을 쓸 수 없습니다. 버전은 호스트가 공유 패널의 [현재 버전 확인]으로 남깁니다.' : '공동편집 중에는 다른 문서를 열 수 없습니다.');
       return false;
     }
     if (id === 'file:save') {

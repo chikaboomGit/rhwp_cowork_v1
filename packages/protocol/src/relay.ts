@@ -65,7 +65,24 @@ export const MAX_JOIN_BODY = 16 * 1024;
 export const CLOSE_TRY_AGAIN = 1013;
 
 export const DEFAULT_RELAY_PORT = 7800;
-export const DEFAULT_RELAY_PORTS = { from: 7801, to: 7899 };
+/** Co-editing sessions on one relay at one time (0.9.0: they share one port, told apart by room). */
+export const DEFAULT_RELAY_MAX_SESSIONS = 100;
+
+// ------------------------------------------------------------------- rooms
+//
+// 0.9.0: every session of a relay shares one port. The relay gives each registered host a room
+// (12 hex) and everything of that session goes under /s/<room>/: the join page /s/<room>/j/<token>,
+// /s/<room>/api/invite/<token>, /s/<room>/api/join, the editor page /s/<room>/edit/ and
+// /s/<room>/ws. The editor's and join page's other files (/edit/assets/..., /join/...) are the
+// relay's own and shared by all rooms. Cookies are scoped to Path=/s/<room>/.
+
+export const ROOM_RE = /^[0-9a-f]{12}$/;
+
+/** "/s/<room>" when `pathname` lies in a relay room, else '' (direct links have no prefix). */
+export function roomBase(pathname: string): string {
+  const m = /^\/s\/([0-9a-f]{12})(?:\/|$)/.exec(pathname);
+  return m ? `/s/${m[1]}` : '';
+}
 
 // ------------------------------------------------------------------ framing
 
@@ -153,13 +170,14 @@ export function compareVersions(a: string, b: string): number {
 
 // ------------------------------------------------------------------ cookies
 
-/** Per-session cookie name (http.ts): ports of one relay share cookies, so each session has its own. */
+/** Per-session cookie name (http.ts); on a relay the cookie is also scoped to its room (Path=/s/<room>/). */
 export const SESSION_COOKIE_NAME_RE = /^rc_sid_[0-9a-f]{8}$/;
 /** Session ids are newSecret(24): 32 base64url characters. */
 export const SESSION_COOKIE_VALUE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 
-export function sessionCookieHeader(name: string, value: string): string {
-  return `${name}=${value}; HttpOnly; SameSite=Strict; Path=/`;
+/** `path` is "/" on the host itself and "/s/<room>/" on a relay (the cookie stays in its room). */
+export function sessionCookieHeader(name: string, value: string, path = '/'): string {
+  return `${name}=${value}; HttpOnly; SameSite=Strict; Path=${path}`;
 }
 
 /** The value of cookie `name` in a Cookie header when it has the session id shape, else null. */
@@ -183,12 +201,15 @@ export interface RegisterMsg {
   app: string;
   /** The host's session cookie name (rc_sid_<8 hex>): the only cookie the relay passes on. */
   cookie: string;
-  /** Reconnect token from an earlier `assigned`, to get the same port back. */
+  /** Reconnect token from an earlier `assigned`, to get the same room back. */
   resume?: string;
 }
 
 export interface AssignedMsg {
+  /** The port participants use (shared by every session of the relay). */
   port: number;
+  /** This session's room: links are http://<relay>:<port>/s/<room>/j/<token>#k=... */
+  room: string;
   resume: string;
   /** The relay's own app version (the update check compares against it). */
   relay: string;
@@ -216,9 +237,10 @@ export function parseRegister(o: Record<string, unknown> | null): RegisterMsg | 
 }
 
 export function parseAssigned(o: Record<string, unknown> | null): AssignedMsg | null {
-  if (!o || !isPort(o.port) || typeof o.resume !== 'string' || typeof o.relay !== 'string' || !APP_VERSION_RE.test(o.relay)) return null;
+  if (!o || !isPort(o.port) || typeof o.room !== 'string' || !ROOM_RE.test(o.room)) return null;
+  if (typeof o.resume !== 'string' || typeof o.relay !== 'string' || !APP_VERSION_RE.test(o.relay)) return null;
   if (o.policy !== 'same' && o.policy !== 'verified') return null;
-  return { port: o.port, resume: o.resume, relay: o.relay, policy: o.policy, ...(o.llm === true ? { llm: true } : {}), ...(o.llm === true && o.train === true ? { train: true } : {}) };
+  return { port: o.port, room: o.room, resume: o.resume, relay: o.relay, policy: o.policy, ...(o.llm === true ? { llm: true } : {}), ...(o.llm === true && o.train === true ? { train: true } : {}) };
 }
 
 /** TUN_LLM_CHUNK payload: which suggestion (model choice index) and its new text. */
@@ -381,22 +403,40 @@ export function relayCloseCode(code: unknown): number {
 // ------------------------------------------------------------------ routes
 
 export type RelayRoute =
-  | { t: 'join-page' } // GET / and /j/<token>: the join page (or /edit/ with a session)
+  // one session, under /s/<room>/ (the path after the room is what the host sees)
+  | { t: 'join-page'; room: string } // GET /s/<room>/ and /s/<room>/j/<token>: the join page (or the editor with a session)
+  | { t: 'edit-page'; room: string; file: string } // GET /s/<room>/edit/...: the editor page
+  | { t: 'invite'; room: string; path: string } // GET /s/<room>/api/invite/<token>
+  | { t: 'join'; room: string; path: string } // POST /s/<room>/api/join
+  // shared by every session: the relay's own files and its version
+  | { t: 'download-page' } // GET /, /index.html, /download: "전용 프로그램 받기"
   | { t: 'join-file'; file: string } // GET /join/<file>
-  | { t: 'edit'; file: string } // GET /edit/... (file relative to the editor build, '' = index.html)
-  | { t: 'invite' } // GET /api/invite/<token>
-  | { t: 'join' } // POST /api/join
+  | { t: 'edit'; file: string } // GET /edit/<file>: editor files (the page itself only inside a room)
   | { t: 'app' } // GET /download/app, /relay/app: the relay's own exe
   | { t: 'version' }; // GET /relay/version
 
+/** The room of /s/<room>/... and the path after it ('/' for /s/<room>); null outside rooms. */
+export function roomPath(path: string): { room: string; rest: string } | null {
+  const m = /^\/s\/([0-9a-f]{12})(\/.*)?$/.exec(path);
+  return m ? { room: m[1]!, rest: m[2] ?? '/' } : null;
+}
+
 /** What the relay does with a request; null = refuse (404/405) without asking the host. */
 export function relayRoute(method: string, path: string): RelayRoute | null {
-  if (method === 'POST') return path === '/api/join' ? { t: 'join' } : null;
+  if (method !== 'GET' && method !== 'POST') return null;
+  const inRoom = roomPath(path);
+  if (inRoom) {
+    const { room, rest } = inRoom;
+    if (method === 'POST') return rest === '/api/join' ? { t: 'join', room, path: rest } : null;
+    if (rest === '/' || rest === '/index.html' || /^\/j\/[A-Za-z0-9_-]{1,128}$/.test(rest)) return { t: 'join-page', room };
+    if (rest === '/edit' || rest.startsWith('/edit/')) return { t: 'edit-page', room, file: rest.slice('/edit/'.length) };
+    if (INVITE_PATH.test(rest)) return { t: 'invite', room, path: rest };
+    return null;
+  }
   if (method !== 'GET') return null;
-  if (path === '/' || path === '/index.html' || /^\/j\/[A-Za-z0-9_-]{1,128}$/.test(path)) return { t: 'join-page' };
+  if (path === '/' || path === '/index.html' || path === '/download') return { t: 'download-page' };
   if (path.startsWith('/join/')) return { t: 'join-file', file: path.slice('/join/'.length) };
-  if (path === '/edit' || path.startsWith('/edit/')) return { t: 'edit', file: path.slice('/edit/'.length) };
-  if (INVITE_PATH.test(path)) return { t: 'invite' };
+  if (path.startsWith('/edit/')) return { t: 'edit', file: path.slice('/edit/'.length) };
   if (path === '/download/app' || path === '/relay/app') return { t: 'app' };
   if (path === '/relay/version') return { t: 'version' };
   return null;

@@ -33,6 +33,7 @@ import {
   type ServerMsg,
   type Step,
   type UserInfo,
+  roomBase,
 } from '../../protocol/src/index.ts';
 import type { CompletionProvider, CompletionResult } from './autocomplete.ts';
 import { ClientChannel } from './secure-channel.ts';
@@ -242,7 +243,8 @@ export class CoworkSession {
       return;
     }
     this.emit({ t: 'status', state: 'connecting' });
-    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+    // on a relay the session lives under /s/<room>/ (0.9.0); directly at the root
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${roomBase(location.pathname)}/ws`);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
     this.channel = null;

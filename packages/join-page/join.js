@@ -46,8 +46,11 @@
     return m ? decodeURIComponent(m[1]) : '';
   }
 
-  var match = /^\/j\/([A-Za-z0-9_-]+)/.exec(window.location.pathname);
-  var token = match ? match[1] : '';
+  // Relay links carry the co-editing session ("room") in front: /s/<room>/j/<token> (0.9.0).
+  // Every call of this page goes under the same prefix; direct links have none.
+  var match = /^((?:\/s\/[0-9a-f]{12})?)\/j\/([A-Za-z0-9_-]+)/.exec(window.location.pathname);
+  var base = match ? match[1] : '';
+  var token = match ? match[2] : '';
   // The session key rides in the fragment (never sent to the server); it goes on to the editor.
   var keyFrag = /^#k=[A-Za-z0-9_-]{43}$/.test(window.location.hash) ? window.location.hash : '';
   var desktop = query('shell') === 'desktop' || /rhwp-cowork/i.test(navigator.userAgent);
@@ -91,7 +94,7 @@
     $('this-url').onclick = function () { this.select(); };
   }
 
-  request('GET', '/api/invite/' + encodeURIComponent(token), null, function (status, data) {
+  request('GET', base + '/api/invite/' + encodeURIComponent(token), null, function (status, data) {
     if (!data) {
       text('doc', '호스트 PC에 연결할 수 없습니다. 호스트가 실행 중인지, 같은 네트워크인지 확인하세요.');
       return;
@@ -138,11 +141,11 @@
     hide('error');
     var body = { token: token, name: name };
     if (savedColor) body.color = savedColor;
-    request('POST', '/api/join', body, function (status, data) {
+    request('POST', base + '/api/join', body, function (status, data) {
       if (data && data.ok) {
         try { window.localStorage.setItem('rhwp-cowork-name', name); } catch (e) { /* ignore */ }
         if (shellProfile) shellProfile.set({ name: name });
-        window.location.href = (data.redirect || '/edit/') + keyFrag;
+        window.location.href = base + (data.redirect || '/edit/') + keyFrag;
         return;
       }
       $('go').disabled = false;

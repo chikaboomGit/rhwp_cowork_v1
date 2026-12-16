@@ -490,6 +490,12 @@ async function emptyLineFontSizeChecks(h: Peer, peers: Peer[]): Promise<void> {
       for (const p of peers) if ((await size(p, para)) !== want) return false;
       return true;
     });
+  // no suggestion box here: with one open, ↑ would choose a suggestion instead of moving the caret
+  const boxOpen = await h.page.evaluate(() => {
+    localStorage.setItem('rc_autocomplete_off', '1');
+    return Boolean(document.getElementById('rc-suggest')?.offsetParent);
+  });
+  if (boxOpen) await h.page.keyboard.press('Escape');
   await h.page.keyboard.press('Enter');
   await h.page.keyboard.type('줄간격 위');
   await h.page.keyboard.press('Enter');
@@ -538,6 +544,7 @@ async function emptyLineFontSizeChecks(h: Peer, peers: Peer[]): Promise<void> {
   });
   await converge(peers);
   console.log(`✔ Ctrl+] / Ctrl+[ on an empty line: ${s0 / 100} → ${(s0 + 400) / 100} → ${(s0 - 400) / 100} pt for everyone, the next line moved ${Math.round(below1 - below0)} px down then above its place; Ctrl+Z took back one step; on a line with text two presses made the next typing two points larger`);
+  await h.page.evaluate(() => localStorage.removeItem('rc_autocomplete_off'));
 }
 
 /**
@@ -691,7 +698,7 @@ async function main(): Promise<void> {
   let relay: RelayServer | null = null;
   let model: Awaited<ReturnType<typeof fakeModel>> | null = null;
   let train: TrainStore | null = null;
-  /** Where 김민수 and 박지훈 join: the relay's session port with --relay, else the host. */
+  /** Where 김민수 and 박지훈 join: the relay's room (http://relay:port/s/<room>) with --relay, else the host. */
   let viaBase = base;
   if (values.relay) {
     const relayPort = 17800 + Math.floor(Math.random() * 1000) * 3;
@@ -703,7 +710,6 @@ async function main(): Promise<void> {
       llm,
       train,
       port: relayPort,
-      ports: { from: relayPort + 1, to: relayPort + 2 },
       bind: '127.0.0.1',
       app: '0.7.1',
       roots: { edit: join(repo, 'packages/client/dist'), join: join(repo, 'packages/join-page') },
@@ -712,11 +718,13 @@ async function main(): Promise<void> {
     await relay.start();
     host.relay.connect(`127.0.0.1:${relayPort}`);
     const st = await waitFor('relay connected', async () => {
-      const r = host.relay.state() as { status: string; port?: number };
+      const r = host.relay.state() as { status: string; port?: number; room?: string; url?: string };
       return r.status === 'connected' ? r : null;
     });
-    viaBase = `http://127.0.0.1:${st.port}`;
-    console.log(`✔ host registered on the relay (session port ${st.port})`);
+    assert.equal(st.port, relayPort, 'sessions share the registration port (0.9.0)');
+    assert.match(st.url ?? '', new RegExp(`^http://127\\.0\\.0\\.1:${relayPort}/s/[0-9a-f]{12}/j/[\\w-]+#k=`));
+    viaBase = `http://127.0.0.1:${st.port}/s/${st.room}`;
+    console.log(`✔ host registered on the relay (room ${st.room} on port ${st.port})`);
   }
   const browser = await puppeteer.launch({
     executablePath: findChrome(),

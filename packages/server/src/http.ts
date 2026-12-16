@@ -296,10 +296,10 @@ export class CoworkHttp {
     return `http://${primaryLanAddress(this.lan)}:${this.port}/j/${inv.token}#k=${inv.key}`;
   }
 
-  /** The invite link through another address (the relay's session port, `host:port`). */
-  inviteUrlAt(hostPort: string): string {
+  /** The invite link through another address (a relay: `host:port` and the room `/s/<room>`). */
+  inviteUrlAt(hostPort: string, prefix = ''): string {
     const inv = this.hub.auth.inviteInfo();
-    return `http://${hostPort}/j/${inv.token}#k=${inv.key}`;
+    return `http://${hostPort}${prefix}/j/${inv.token}#k=${inv.key}`;
   }
 
   /** The host editor's sign-in (the 302 to /edit/ keeps the fragment). */

@@ -281,7 +281,7 @@ test('relay with a model server key: Electron argument rule, settings, start and
   const c = relayConfig(['--relay', '--port', String(base), `--ports=${base + 1}-${base + 1}`, '--bind', '127.0.0.1', `--vllm-url=${v.url}`, '--vllm-model', MODEL, '--relay-log-level', 'debug'], {}, { RHWP_VLLM_KEY: 'abc123' });
   assert.ok(c.ok && c.config.llm);
   const g = new LlmGateway(c.config.llm, nodeFetch, llog);
-  const relay = new RelayServer({ port: c.config.port, ports: c.config.ports, bind: c.config.bind, app: '0.8.2', roots: { edit: root, join: join(repo, 'packages/join-page') }, llm: g, log: (l) => llog('info', l) });
+  const relay = new RelayServer({ port: c.config.port, sessionPort: c.config.sessionPort, bind: c.config.bind, app: '0.8.2', roots: { edit: root, join: join(repo, 'packages/join-page') }, llm: g, log: (l) => llog('info', l) });
   try {
     await within('relay start', relay.start());
     const check = await within('model check', g.check());
@@ -387,7 +387,6 @@ test('autocomplete end to end: editor -> host -> relay -> model server; cancel r
   const relayBase = await freeRange(2);
   const relay = new RelayServer({
     port: relayBase,
-    ports: { from: relayBase + 1, to: relayBase + 1 },
     bind: '127.0.0.1',
     app: '0.8.0',
     roots: { edit: join(root, 'edit'), join: join(repo, 'packages/join-page') },
@@ -486,8 +485,8 @@ test('training record: feedback shape, what was written instead, settings, the s
   }
   assert.equal(parseLlmFeedback({ outcome: 'accepted', shown: 'x', user: 'Kim' }), null, 'users are hex tags, never names');
   assert.deepEqual(parseLlmFeedback({ outcome: 'accepted', shown: 'x', user: 'a1b2c3d4e5f6' }), { outcome: 'accepted', shown: 'x', user: 'a1b2c3d4e5f6' });
-  assert.equal(parseAssigned({ port: 7801, resume: 'r', relay: '0.8.2', policy: 'same', train: true })?.train, undefined, 'no record without a model');
-  assert.equal(parseAssigned({ port: 7801, resume: 'r', relay: '0.8.2', policy: 'same', llm: true, train: true })?.train, true);
+  assert.equal(parseAssigned({ port: 7801, room: '0123456789ab', resume: 'r', relay: '0.8.2', policy: 'same', train: true })?.train, undefined, 'no record without a model');
+  assert.equal(parseAssigned({ port: 7801, room: '0123456789ab', resume: 'r', relay: '0.8.2', policy: 'same', llm: true, train: true })?.train, true);
 
   assert.equal(followupOf('회의 결과를 ', '회의 결과를 보고함', 7), '보고함');
   assert.equal(followupOf('표 제목 끝', '표 제목 바꿈 끝', 4), ' 바꿈');
@@ -541,7 +540,6 @@ test('training record end to end: only with the host consent, the relay checks w
   const relayBase = await freeRange(3);
   const relay = new RelayServer({
     port: relayBase,
-    ports: { from: relayBase + 1, to: relayBase + 2 },
     bind: '127.0.0.1',
     app: '0.8.2',
     roots: { edit: join(root, 'edit'), join: join(repo, 'packages/join-page') },
@@ -683,7 +681,7 @@ test('suggestion pick through the relay (0.8.4): floor for automatic requests, C
   const relayLog: string[] = [];
   const g = new LlmGateway({ url: v.url, model: MODEL, timeoutMs: 5000, logprobs: true, suggest: { floorProb: 0.5 } }, nodeFetch, (_l, line) => relayLog.push(line));
   const relayBase = await freeRange(2);
-  const relay = new RelayServer({ port: relayBase, ports: { from: relayBase + 1, to: relayBase + 1 }, bind: '127.0.0.1', app: '0.8.4', roots: { edit: join(root, 'edit'), join: join(repo, 'packages/join-page') }, llm: g, log: (l) => relayLog.push(l) });
+  const relay = new RelayServer({ port: relayBase, bind: '127.0.0.1', app: '0.8.4', roots: { edit: join(root, 'edit'), join: join(repo, 'packages/join-page') }, llm: g, log: (l) => relayLog.push(l) });
   let host: Awaited<ReturnType<typeof startHost>> | null = null;
   let sock: { ws: { terminate(): void } } | null = null;
   try {
