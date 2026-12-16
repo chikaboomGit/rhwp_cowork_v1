@@ -336,6 +336,17 @@ export function rankCompletions(raws: readonly string[], prefix: string, suffix:
 
 /** Version of buildCompletionMessages: stored with each record so the prompt can be rebuilt. */
 export const PROMPT_VERSION = 1;
+
+/**
+ * The prompt of a given version (null when unknown), for rebuilding the exact prompt of a recorded
+ * suggestion when training (scripts/export-training.ts). When buildCompletionMessages changes, raise
+ * PROMPT_VERSION and keep the old wording here under its old number.
+ */
+export function promptMessages(version: number, ctx: CompletionContext): ChatMessage[] | null {
+  if (version === 1) return buildCompletionMessages(ctx);
+  return null;
+}
+
 /** Longest "written instead" text kept (code points). */
 export const FEEDBACK_MAX_FOLLOWUP = 120;
 

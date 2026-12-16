@@ -79,6 +79,9 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   stored on the relay, and only when the relay has `--train-db` AND the host has not turned it off for the session (share panel,
   on by default since user decision 2026-12-16, the host can turn it off; never DRM sessions). The relay writes a row only for its own answered requests whose shown text is a
   prefix of its own `cleanCompletion`; users are per-session hash tags, no names or addresses; logs stay text-free.
+  Phase C (`scripts/export-training.ts`, outside the product, `docs/autocomplete-data.md`, `docs/자동완성-모델-학습.md`) turns
+  the record into TRL JSONL (kto/dpo/sft) and per-model acceptance (`stats`, text-free); it rebuilds each prompt with
+  `promptMessages(prompt_version)`, so when `buildCompletionMessages` changes, raise `PROMPT_VERSION` and keep the old wording there.
   Relay logging: `--relay-log-file`, `--relay-log-level error|info|debug` (not `--log-*`: Chromium switches); never log
   document text, suggestions or keys. Start failures go to relay.log and an error dialog, never a silent exit.
 - Windows Electron ends the exe before any JS (exit code 255, no window, no log) when any argument follows a URL-like
@@ -133,4 +136,6 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - Dev relay: `npm run relay -- [--port 7800] [--ports 7801-7899] [--vllm-url=http://h:8000] [--relay-log-level debug]` (serves `packages/client/dist` without a hash list).
 - `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json` and copies `rhwp-cowork-relay.bat`;
   its last step (`electron-crypto-check.sh`) checks direct and relayed encrypted joins inside the packaged Electron.
+- Training data from a relay's record: `node scripts/export-training.ts <train.sqlite> --format kto|dpo|sft|stats [--out f.jsonl]`
+  (read-only; `--since`/`--until`/`--model`, `--eval-share 0.1 --eval-out eval.jsonl`).
 - A local Node 24 may live in the git-ignored `.tools/node/bin` (survives reboots, unlike temp dirs).

@@ -232,7 +232,7 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
     - 형식 검사, `followupOf`, 설정, 저장소(읽기 전용 동시 열기, 보관 기간 삭제)
     - 끝에서 끝: 허용 전에는 기록 없음, 허용 뒤 `ignored`와 `accepted` 한 줄씩. 중계 서버가 만들지 않은 글, 두 번째 보고, 모르는 id는 쓰지 않음. 허용을 끄면 멈춤. DRM 문서는 제공하지 않음. 로그에 글이 없음
   - e2e `--relay`: 허용하면 모든 편집기가 "기록 중"이 되고, Tab과 Esc가 각각 `accepted`(`kept=1`)와 `dismissed` 줄이 된다.
-- **C단계(남음)**: `scripts/export-training.mjs`로 KTO/DPO/SFT JSONL을 만들고, Unsloth 운영 문서를 쓴다.
+- **C단계**: 12절(내보내기와 다시 학습).
 
 ## 11. 추천 5개와 Ctrl+Space (0.8.3, 사용자 요청 2026-12-16)
 
@@ -246,3 +246,13 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
 - **학습 기록**: 피드백에 `rank`(고른 것의 순번, 0이 맨 위)와 `offered`(보인 개수)를 더한다(`checkFeedback`). 중계 서버는 보인 글이 **자기 표본 중 하나**를 정리한 것의 앞부분인지 확인하고, 그 표본을 `raw`로, 자기가 매긴 목록을 `candidates`(JSON 배열, 위부터)로, `rank`를 함께 쓴다(스키마 2: 기존 파일은 열 때 열을 더하고 `v_events`를 다시 만든다). 고른 것과 고르지 않은 것이 함께 남으므로 나중에 선호 학습(DPO 등)의 쌍으로 쓸 수 있다.
 - **모델 서버 부하**: 요청마다 최대 5배의 토큰을 만든다. 첫 글자 지연과 GPU 사용량을 실기에서 확인한다.
 - **검증**: 단위 `complete.test.ts`(n, 선택지 번호, 순서, 조각 형식, rank 검사), `local-suggest.test.ts`(사전 여러 개), `autocomplete.test.ts`(중계 서버를 거친 두 번째 추천과 `rank`·`candidates` 기록). e2e 직접 연결: 추천 3개가 줄마다 보이고 ↓↓↑로 둘째를 골라 Tab이 모두에게 반영, 자동 추천을 끄고 Ctrl+Space로 바로 추천. `--relay`: 가짜 모델의 두 번째 표본을 ↓로 골라 넣으면 기록에 `rank 1`.
+
+## 12. 학습 데이터 내보내기와 다시 학습 (C단계, 2026-12-16)
+
+- `scripts/export-training.ts`(제품 밖, Node 24): 학습 기록을 읽기 전용으로 읽어 TRL 대화형 JSONL을 만든다.
+  - `--format kto`(좋음/나쁨), `dpo`(대신 쓴 글 > 추천, 고른 추천 > 함께 보인 다른 추천), `sft`
+  - `stats`: 모델별 수락률, 글 없음
+  - 거르기: `--since`/`--until`/`--model`. 세션 단위 평가 나누기: `--eval-share`/`--eval-out`. 같은 줄 빼기
+- 프롬프트는 기록의 `prompt_version`으로 다시 만든다(`promptMessages`, `complete.ts`). 프롬프트 문구를 바꾸면 판을 올리고 옛 문구를 남긴다.
+- 스키마, 신호 규칙, 명령: `docs/autocomplete-data.md`. Unsloth 학습 → vLLM `--enable-lora` → 중계 서버 `--vllm-model` → 수락률 비교 절차: `docs/자동완성-모델-학습.md`. 특히 Gemma 템플릿의 trim이 추천 앞 띄어쓰기를 지우는지 점검한다(4절).
+- 검증: `tests/unit/export-training.test.ts`(신호 판단, 세 형식, 겹치는 후보, 평가 나누기, 명령줄, `TrainStore`가 쓴 파일로부터 끝에서 끝, `stats`에 글 없음, 스키마 1 파일).
