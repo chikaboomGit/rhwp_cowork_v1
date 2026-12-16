@@ -6,8 +6,10 @@
 // persists everything through DocStore. The server never runs the document
 // engine itself.
 
+import { createHash } from 'node:crypto';
 import {
   AttributionLayer,
+  checkFeedback,
   blobRefs,
   checkCompletionContext,
   decodeFrame,
@@ -134,6 +136,13 @@ export class CoworkHub {
   /** Paragraphs taken from lexiconSeed in this session (a cap). */
   private seeded = 0;
   private llmShown: CompletionSource = 'off';
+  /** Training record (docs/autocomplete.md 10): the host's consent, what editors were told, answered requests. */
+  private trainOn = false;
+  private trainShown = { offered: false, on: false };
+  private answered = new Map<string, { ref: number; at: number }>();
+  private feedbackRate = new Map<string, { n: number; since: number }>();
+  /** Users appear in the record only as hash(salt, id): no names, not linkable across sessions. */
+  private readonly trainSalt = newSecret(16);
   private completions = new Map<string, { id: string; cancel: () => void }>();
   private completionAt = new Map<string, number>();
   private freeze: FreezeState | null = null;
@@ -285,6 +294,7 @@ export class CoworkHub {
   private dropUserState(userId: string): void {
     this.cancelCompletion(userId);
     this.local?.forget(userId);
+    this.feedbackRate.delete(userId);
     this.completionAt.delete(userId);
     const hadLocks = this.seqr.locks.held(userId).length > 0;
     this.seqr.locks.release(userId);
@@ -334,6 +344,7 @@ export class CoworkHub {
     });
     conn.sendBinary(encodeFrame({ kind: 'doc', id: 'base', seq: this.seqr.baseSeq }, this.baseBytes));
     if (this.llmShown !== 'off') this.sendTo(conn, this.llmMsg());
+    if (this.trainShown.offered) this.sendTo(conn, { t: 'train', ...this.trainShown });
   }
 
   private sendTo(conn: HubConn, msg: ServerMsg): void {
@@ -452,6 +463,13 @@ export class CoworkHub {
       case 'lexiconSeed':
         this.onLexiconSeed(userId, msg.texts);
         return;
+      case 'completeFeedback':
+        this.onFeedback(userId, msg);
+        return;
+      case 'trainConsent':
+        if (this.auth.get(userId)?.role !== 'host') return;
+        this.setTrainConsent(msg.on === true);
+        return;
       case 'ping':
         this.send(userId, { t: 'pong' });
         return;
@@ -482,10 +500,57 @@ export class CoworkHub {
 
   /** Re-read where suggestions come from and tell the editors when it changed. */
   llmChanged(): void {
+    this.trainChanged();
     const source: CompletionSource = this.llm?.available() ? 'model' : this.local ? 'local' : 'off';
     if (source === this.llmShown) return;
     this.llmShown = source;
     this.broadcast(this.llmMsg());
+  }
+
+  /** The host allows (or stops) recording suggestion choices for training in this session. */
+  setTrainConsent(on: boolean): void {
+    this.trainOn = on;
+    this.trainChanged();
+  }
+
+  /** Recording is offered (the relay keeps a record, not a DRM document) / on (the host allowed it). */
+  get training(): { offered: boolean; on: boolean } {
+    return { ...this.trainShown };
+  }
+
+  private trainChanged(): void {
+    const offered = Boolean(this.llm?.trains?.()) && !this.store.meta.drm;
+    const on = offered && this.trainOn;
+    if (offered === this.trainShown.offered && on === this.trainShown.on) return;
+    this.trainShown = { offered, on };
+    this.broadcast({ t: 'train', offered, on });
+  }
+
+  /** An editor's feedback on a suggestion the model gave it: to the relay's record, if allowed. */
+  private onFeedback(userId: string, msg: Extract<ClientMsg, { t: 'completeFeedback' }>): void {
+    if (typeof msg.id !== 'string') return;
+    const key = `${userId}\u0000${msg.id}`;
+    const a = this.answered.get(key);
+    this.answered.delete(key);
+    if (!a || !this.trainShown.on || !this.llm?.feedback) return;
+    const now = this.now();
+    if (now - a.at > 60_000) return;
+    const r = this.feedbackRate.get(userId);
+    if (!r || now - r.since > 60_000) this.feedbackRate.set(userId, { n: 1, since: now });
+    else if (++r.n > 60) return;
+    const fb = checkFeedback(msg);
+    if (!fb) return;
+    const user = createHash('sha256').update(`${this.trainSalt}:${userId}`).digest('hex').slice(0, 12);
+    this.llm.feedback(a.ref, { ...fb, user });
+  }
+
+  private rememberAnswer(userId: string, id: string, ref: number): void {
+    const now = this.now();
+    for (const [k, v] of this.answered) {
+      if (now - v.at <= 60_000 && this.answered.size < 2000) break;
+      this.answered.delete(k);
+    }
+    this.answered.set(`${userId}\u0000${id}`, { ref, at: now });
   }
 
   private onComplete(userId: string, msg: Extract<ClientMsg, { t: 'complete' }>): void {
@@ -513,9 +578,10 @@ export class CoworkHub {
         sent = true;
         this.send(userId, { t: 'completeChunk', id, text });
       },
-      (ok, reason) => {
+      (ok, reason, ref) => {
         if (this.completions.get(userId) !== entry) return;
         this.completions.delete(userId);
+        if (ok && ref !== undefined) this.rememberAnswer(userId, id, ref);
         // the model could not answer: the dictionary does, in the same request
         if (!ok && !sent && this.local && reason !== 'bad-request') return this.answerLocally(userId, id, ctx);
         end(ok, reason);

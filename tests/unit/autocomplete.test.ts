@@ -8,12 +8,25 @@ import { connect as netConnect, createServer as netServer, type AddressInfo } fr
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { COMPLETE_MAX_PREFIX, CURSOR_MARK, fromBase64Url, type ServerMsg } from '../../packages/protocol/src/index.ts';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  checkFeedback,
+  cleanCompletion,
+  commonStart,
+  COMPLETE_MAX_PREFIX,
+  CURSOR_MARK,
+  followupOf,
+  fromBase64Url,
+  parseAssigned,
+  parseLlmFeedback,
+  type ServerMsg,
+} from '../../packages/protocol/src/index.ts';
 import { startHost } from '../../packages/server/src/index.ts';
 import { LlmGateway, llmBaseUrl, type LlmFetch, type LogLevel } from '../../packages/server/src/llm-gateway.ts';
 import { createLogFile } from '../../packages/server/src/log-file.ts';
 import { batArguments, electronRefusesArgs, relayConfig, urlLikeArg } from '../../packages/server/src/relay-config.ts';
 import { RelayServer } from '../../packages/server/src/relay-server.ts';
+import { TrainStore } from '../../packages/server/src/train-store.ts';
 import { secureSocket } from './helpers/secure-socket.ts';
 
 const repo = resolve(import.meta.dirname, '../..');
@@ -451,3 +464,185 @@ test('autocomplete end to end: editor -> host -> relay -> model server; cancel r
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+// ----------------------------------------------------------- training record (docs/autocomplete.md 10)
+
+test('training record: feedback shape, what was written instead, settings, the store', () => {
+  assert.deepEqual(checkFeedback({ outcome: 'ignored', shown: '보고드립니다', followup: '보고함', typedMatch: 2 }), { outcome: 'ignored', shown: '보고드립니다', followup: '보고함', typedMatch: 2 });
+  for (const bad of [{ outcome: 'liked', shown: 'x' }, { outcome: 'accepted', shown: '' }, { outcome: 'accepted', shown: 'x'.repeat(81) }, { outcome: 'ignored', shown: 'x', followup: 'y'.repeat(121) }, { outcome: 'accepted', shown: 'x', kept: 'yes' }, { outcome: 'ignored', shown: 'x', typedMatch: -1 }]) {
+    assert.equal(checkFeedback(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseLlmFeedback({ outcome: 'accepted', shown: 'x', user: 'Kim' }), null, 'users are hex tags, never names');
+  assert.deepEqual(parseLlmFeedback({ outcome: 'accepted', shown: 'x', user: 'a1b2c3d4e5f6' }), { outcome: 'accepted', shown: 'x', user: 'a1b2c3d4e5f6' });
+  assert.equal(parseAssigned({ port: 7801, resume: 'r', relay: '0.8.2', policy: 'same', train: true })?.train, undefined, 'no record without a model');
+  assert.equal(parseAssigned({ port: 7801, resume: 'r', relay: '0.8.2', policy: 'same', llm: true, train: true })?.train, true);
+
+  assert.equal(followupOf('회의 결과를 ', '회의 결과를 보고함', 7), '보고함');
+  assert.equal(followupOf('표 제목 끝', '표 제목 바꿈 끝', 4), ' 바꿈');
+  assert.equal(followupOf('회의 결과를 ', '회의 결과를 ', 7), '', 'nothing written (or the accepted text undone)');
+  assert.equal(followupOf('회의 결과를 ', '다른 문단', 7), null);
+  assert.equal(commonStart('보고드림', '보고드립니다'), 3);
+
+  const r = relayConfig(['--vllm-url=http://h:8000', '--train-db', 'train/choices.sqlite', '--train-retention-days', '90']);
+  assert.ok(r.ok);
+  assert.deepEqual(r.config.train, { path: 'train/choices.sqlite', retentionDays: 90, maxMb: 2048 });
+  assert.equal(relayConfig(['--train-db', 'x.sqlite']).ok, false, 'a record needs a model');
+  assert.equal(relayConfig(['--vllm-url=http://h', '--train-db', 'x', '--train-max-mb', '1']).ok, false);
+  assert.equal(relayConfig(['--vllm-url=http://h', '--train-retention-days', '9']).ok, false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'cowork-train-'));
+  try {
+    let now = 1_000_000_000_000;
+    const path = join(dir, 'train.sqlite');
+    const t = TrainStore.open(path, { now: () => now, retentionDays: 30 })!;
+    const row = { session: 's', user: 'u', model: MODEL, promptVersion: 1, prefix: '회의 결과를 ', suffix: '', raw: '보고드립니다.', shown: '보고드립니다.' };
+    t.add({ ...row, ts: now - 40 * 86_400_000, outcome: 'accepted', kept: true, undone: false });
+    t.add({ ...row, ts: now, outcome: 'ignored', followup: '보고함', typedMatch: 2, firstMs: 120, totalMs: 300, finish: 'stop' });
+    assert.equal(t.count(), 2);
+    assert.match(t.summary()!, /accepted 1, dismissed 0, ignored 1, expired 0 \(50% accepted\)/);
+    assert.equal(t.summary(), null);
+    // another program reads it while it is open
+    const reader = new DatabaseSync(path, { readOnly: true });
+    const got = reader.prepare('SELECT outcome, followup, typed_match, kept FROM v_events ORDER BY id').all() as Array<Record<string, unknown>>;
+    assert.deepEqual(got.map((x) => [x.outcome, x.followup, x.typed_match, x.kept]), [
+      ['accepted', null, null, 1],
+      ['ignored', '보고함', 2, null],
+    ]);
+    reader.close();
+    t.close();
+    now += 86_400_000;
+    const t2 = TrainStore.open(path, { now: () => now, retentionDays: 30 })!;
+    assert.equal(t2.count(), 1, 'rows past the retention period go');
+    t2.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('training record end to end: only with the host consent, the relay checks what was shown, no names, no DRM', async () => {
+  const v = await fakeVllm();
+  const root = mkdtempSync(join(tmpdir(), 'cowork-train-e2e-'));
+  const relayLog: string[] = [];
+  const g = new LlmGateway({ url: v.url, model: MODEL, timeoutMs: 5000 }, nodeFetch, (_l, line) => relayLog.push(line));
+  const dbPath = join(root, 'train.sqlite');
+  const train = TrainStore.open(dbPath)!;
+  const relayBase = await freeRange(3);
+  const relay = new RelayServer({
+    port: relayBase,
+    ports: { from: relayBase + 1, to: relayBase + 2 },
+    bind: '127.0.0.1',
+    app: '0.8.2',
+    roots: { edit: join(root, 'edit'), join: join(repo, 'packages/join-page') },
+    llm: g,
+    train,
+    log: (l) => relayLog.push(l),
+  });
+  const hosts: Array<Awaited<ReturnType<typeof startHost>>> = [];
+  const sockets: Array<{ ws: { terminate(): void } }> = [];
+  const rows = () => {
+    train.flush();
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db.prepare('SELECT * FROM v_events ORDER BY id').all() as Array<Record<string, unknown>>;
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    mkdirSync(join(root, 'edit'));
+    writeFileSync(join(root, 'edit', 'index.html'), 'x');
+    await relay.start();
+    const open = async (docBytes?: Uint8Array) => {
+      const docPath = join(root, `보고서${hosts.length}.hwp`);
+      writeFileSync(docPath, new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 5]));
+      const h = await startHost({ docPath, ...(docBytes ? { docBytes } : {}), sessionsRoot: join(root, 'sessions'), editorDir: join(root, 'edit'), joinDir: join(repo, 'packages/join-page'), port: 0, bind: '127.0.0.1', appVersion: '0.8.2', relay: `127.0.0.1:${relayBase}` });
+      hosts.push(h);
+      const base = `http://127.0.0.1:${h.port}`;
+      const { token, key } = h.auth.inviteInfo();
+      const res = await fetch(`${base}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, name: '김민수' }) });
+      const cookie = (res.headers.get('set-cookie') ?? '').split(';')[0]!;
+      const s = secureSocket(`ws://127.0.0.1:${h.port}/ws`, { cookie, origin: base }, fromBase64Url(key)!);
+      sockets.push(s);
+      await within('welcome', s.until(() => s.texts.find((m) => m.t === 'welcome')));
+      await within('model offered', s.until(() => s.texts.find((m) => m.t === 'llm' && m.source === 'model')));
+      const of = <T extends ServerMsg['t']>(t: T, id?: string) => s.texts.filter((m): m is Extract<ServerMsg, { t: T }> => m.t === t && (id === undefined || (m as { id?: string }).id === id));
+      const ask = async (id: string, prefix: string) => {
+        await sleep(200);
+        s.send({ t: 'complete', id, prefix, suffix: '' });
+        await within('answer', s.until(() => of('completeEnd', id)[0]));
+        return of('completeChunk', id).map((m) => m.text).join('');
+      };
+      return { h, s, of, ask };
+    };
+
+    const a = await open();
+    // offered (the relay keeps a record), not on until the host allows it
+    await within('train offered', a.s.until(() => a.of('train').find((m) => m.offered)));
+    assert.deepEqual(a.of('train').at(-1), { t: 'train', offered: true, on: false });
+    let raw = await a.ask('c1', '2026년 정기 회의');
+    a.s.send({ t: 'completeFeedback', id: 'c1', outcome: 'accepted', shown: '결과를 보고드립니다.', kept: true, undone: false });
+    await sleep(300);
+    assert.equal(rows().length, 0, 'no consent, no row');
+
+    a.h.hub.setTrainConsent(true);
+    await within('train on', a.s.until(() => a.of('train').find((m) => m.on)));
+    raw = await a.ask('c2', '2026년 정기 회의');
+    assert.equal(raw, '회의 결과를 보고드립니다.');
+    const shown = cleanShown(raw, '2026년 정기 회의');
+    a.s.send({ t: 'completeFeedback', id: 'c2', outcome: 'ignored', shown, followup: '결과 보고', typedMatch: 2 });
+    await waitFor('row', () => rows().length === 1);
+    const r0 = rows()[0]!;
+    assert.equal(r0.outcome, 'ignored');
+    assert.equal(r0.prefix, '2026년 정기 회의');
+    assert.equal(r0.raw, '회의 결과를 보고드립니다.');
+    assert.equal(r0.shown, shown);
+    assert.equal(r0.followup, '결과 보고');
+    assert.equal(r0.model, MODEL);
+    assert.equal(r0.prompt_version, 1);
+    assert.match(String(r0.user), /^[0-9a-f]{12}$/);
+    assert.ok(!JSON.stringify(r0).includes('김민수'), 'no names in the record');
+
+    // a shown text the relay did not produce, a second report, an unknown id: no rows
+    await a.ask('c3', '2026년 정기 회의');
+    a.s.send({ t: 'completeFeedback', id: 'c3', outcome: 'accepted', shown: '아무 글이나 기록해 주세요' });
+    a.s.send({ t: 'completeFeedback', id: 'c2', outcome: 'accepted', shown });
+    a.s.send({ t: 'completeFeedback', id: 'nope', outcome: 'accepted', shown });
+    await a.ask('c4', '2026년 정기 회의');
+    a.s.send({ t: 'completeFeedback', id: 'c4', outcome: 'accepted', shown, kept: true, undone: false });
+    await waitFor('second row', () => rows().length === 2);
+    assert.deepEqual(rows().map((x) => x.outcome), ['ignored', 'accepted']);
+
+    // the host stops it: no more rows
+    a.h.hub.setTrainConsent(false);
+    await within('train off', a.s.until(() => a.of('train').filter((m) => !m.on).length >= 2));
+    await a.ask('c5', '2026년 정기 회의');
+    a.s.send({ t: 'completeFeedback', id: 'c5', outcome: 'dismissed', shown });
+    await sleep(300);
+    assert.equal(rows().length, 2);
+
+    // a DRM document (taken from Hangul): never offered, even when the host says yes
+    const d = await open(new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 7]));
+    d.h.hub.setTrainConsent(true);
+    await d.ask('d1', '2026년 정기 회의');
+    d.s.send({ t: 'completeFeedback', id: 'd1', outcome: 'accepted', shown });
+    await sleep(300);
+    assert.equal(d.of('train').filter((m) => m.offered).length, 0);
+    assert.equal(rows().length, 2);
+
+    const log = relayLog.join('\n');
+    assert.ok(!log.includes('회의') && !log.includes('결과 보고'), 'the relay log has no text');
+  } finally {
+    for (const x of sockets) x.ws.terminate();
+    for (const h of hosts) await h.close();
+    await relay.close();
+    train.close();
+    await v.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** What the editor shows for a model answer (the same clean-up the relay checks against). */
+function cleanShown(raw: string, prefix: string): string {
+  return cleanCompletion(raw, prefix, '');
+}

@@ -266,3 +266,76 @@ export function cleanCompletion(raw: string, prefix: string, suffix: string, opt
   }
   return /[\p{L}\p{N}]/u.test(s) ? s : '';
 }
+
+// ---------------------------------------------------------------- feedback
+//
+// What became of a suggestion that was shown (docs/autocomplete.md 10), recorded by the relay for
+// training when it runs with --train-db and the host allowed it for the session. The editor
+// observes, the host passes it on, the relay joins it with the request it answered itself.
+
+/** Version of buildCompletionMessages: stored with each record so the prompt can be rebuilt. */
+export const PROMPT_VERSION = 1;
+/** Longest "written instead" text kept (code points). */
+export const FEEDBACK_MAX_FOLLOWUP = 120;
+
+export type FeedbackOutcome = 'accepted' | 'dismissed' | 'ignored' | 'expired';
+const OUTCOMES: readonly string[] = ['accepted', 'dismissed', 'ignored', 'expired'];
+
+export interface CompletionFeedback {
+  outcome: FeedbackOutcome;
+  /** The suggestion as shown (cleaned). */
+  shown: string;
+  /** What was written at the caret instead (not for accepted ones). */
+  followup?: string;
+  /** Accepted: still in the paragraph when the observation ended / taken out again (Ctrl+Z). */
+  kept?: boolean;
+  undone?: boolean;
+  /** Not accepted, but this many of its first characters were typed by hand. */
+  typedMatch?: number;
+}
+
+/** A feedback message within the limits, or null. */
+export function checkFeedback(o: unknown): CompletionFeedback | null {
+  if (!o || typeof o !== 'object') return null;
+  const r = o as Record<string, unknown>;
+  if (typeof r.outcome !== 'string' || !OUTCOMES.includes(r.outcome)) return null;
+  if (typeof r.shown !== 'string' || !r.shown || codePoints(r.shown) > COMPLETE_MAX_OUTPUT) return null;
+  const fb: CompletionFeedback = { outcome: r.outcome as FeedbackOutcome, shown: r.shown };
+  if (r.followup !== undefined) {
+    if (typeof r.followup !== 'string' || codePoints(r.followup) > FEEDBACK_MAX_FOLLOWUP) return null;
+    fb.followup = r.followup;
+  }
+  for (const k of ['kept', 'undone'] as const) {
+    if (r[k] === undefined) continue;
+    if (typeof r[k] !== 'boolean') return null;
+    fb[k] = r[k] as boolean;
+  }
+  if (r.typedMatch !== undefined) {
+    if (!Number.isInteger(r.typedMatch) || (r.typedMatch as number) < 0 || (r.typedMatch as number) > COMPLETE_MAX_OUTPUT) return null;
+    fb.typedMatch = r.typedMatch as number;
+  }
+  return fb;
+}
+
+/**
+ * The text written at code-point `offset` of paragraph `before`, now that it reads `after` (both
+ * sides of the caret unchanged), or null when the paragraph changed some other way.
+ */
+export function followupOf(before: string, after: string, offset: number): string | null {
+  const b = [...before];
+  const a = [...after];
+  if (offset < 0 || offset > b.length || a.length < b.length) return null;
+  for (let i = 0; i < offset; i++) if (a[i] !== b[i]) return null;
+  const tail = b.length - offset;
+  for (let j = 0; j < tail; j++) if (a[a.length - tail + j] !== b[offset + j]) return null;
+  return a.slice(offset, a.length - tail).join('');
+}
+
+/** Code points `a` and `b` share at their start. */
+export function commonStart(a: string, b: string): number {
+  const x = [...a];
+  const y = [...b];
+  let n = 0;
+  while (n < x.length && n < y.length && x[n] === y[n]) n++;
+  return n;
+}

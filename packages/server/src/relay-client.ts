@@ -17,6 +17,7 @@ import {
   parseAssigned,
   parseJsonObject,
   parseLlmEnd,
+  type LlmFeedbackMsg,
   parsePort,
   parseRefused,
   RELAY_MAX_TUNNEL_FRAME,
@@ -27,6 +28,7 @@ import {
   TUN_LLM_CANCEL,
   TUN_LLM_CHUNK,
   TUN_LLM_END,
+  TUN_LLM_FEEDBACK,
   TUN_LLM_REQ,
   TUN_REFUSED,
   TUN_REGISTER,
@@ -65,7 +67,12 @@ export function parseRelayAddress(s: string): { host: string; port: number } | n
  */
 export interface LlmUpstream {
   available(): boolean;
-  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string) => void): () => void;
+  /** `ref` (answered requests): what feedback() names the request by. */
+  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void;
+  /** The upstream keeps a training record of suggestion choices (docs/autocomplete.md 10). */
+  trains?(): boolean;
+  /** What became of answered request `ref`. */
+  feedback?(ref: number, fb: LlmFeedbackMsg): void;
 }
 
 export type RelayStatus = 'connecting' | 'connected' | 'retrying' | 'refused' | 'stopped';
@@ -86,6 +93,8 @@ export interface RelayState {
   error?: string;
   /** The relay offers autocomplete. */
   llm?: boolean;
+  /** The relay records suggestion choices for training (--train-db). */
+  train?: boolean;
 }
 
 export interface RelayClientOptions {
@@ -153,7 +162,7 @@ export class RelayClient {
   private delay: number;
   private stopped = false;
   private sockets = new Map<number, RelayedSocket>();
-  private llmReqs = new Map<number, { onDelta: (text: string) => void; onEnd: (ok: boolean, reason?: string) => void }>();
+  private llmReqs = new Map<number, { onDelta: (text: string) => void; onEnd: (ok: boolean, reason?: string, ref?: number) => void }>();
   private nextLlm = 1;
 
   constructor(opts: RelayClientOptions) {
@@ -219,8 +228,18 @@ export class RelayClient {
     return this.st.status === 'connected' && this.st.llm === true && this.ws?.readyState === WebSocket.OPEN;
   }
 
+  /** The relay keeps a training record (LlmUpstream.trains). */
+  trains(): boolean {
+    return this.llmAvailable() && this.st.train === true;
+  }
+
+  /** Feedback on an answered request (LlmUpstream.feedback). */
+  feedback(ref: number, fb: LlmFeedbackMsg): void {
+    if (this.trains()) this.sendFrame(TUN_LLM_FEEDBACK, ref, jsonBytes(fb));
+  }
+
   /** Ask the relay for a completion (LlmUpstream.complete). */
-  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string) => void): () => void {
+  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void {
     if (!this.llmAvailable()) {
       queueMicrotask(() => onEnd(false, 'unavailable'));
       return () => {};
@@ -296,7 +315,7 @@ export class RelayClient {
         if (!a) return;
         this.resume = a.resume;
         this.delay = this.opts.retryMs?.[0] ?? 1000;
-        this.set({ status: 'connected', port: a.port, relay: a.relay, policy: a.policy, llm: a.llm === true }, ['error', 'reason']);
+        this.set({ status: 'connected', port: a.port, relay: a.relay, policy: a.policy, llm: a.llm === true, train: a.train === true }, ['error', 'reason']);
         this.opts.log?.(`relay ${this.opts.address}: session port ${a.port}`);
         return;
       }
@@ -351,7 +370,7 @@ export class RelayClient {
         if (!r) return;
         this.llmReqs.delete(id);
         const e = parseLlmEnd(parseJsonObject(payload));
-        r.onEnd(e?.ok ?? false, e?.reason ?? (e ? undefined : 'error'));
+        r.onEnd(e?.ok ?? false, e?.reason ?? (e ? undefined : 'error'), e?.ok ? id : undefined);
         return;
       }
       default:
@@ -398,7 +417,15 @@ export class RelayLink implements RelayControl, LlmUpstream {
     return this.client?.llmAvailable() ?? false;
   }
 
-  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string) => void): () => void {
+  trains(): boolean {
+    return this.client?.trains() ?? false;
+  }
+
+  feedback(ref: number, fb: LlmFeedbackMsg): void {
+    this.client?.feedback(ref, fb);
+  }
+
+  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void {
     if (!this.client) {
       queueMicrotask(() => onEnd(false, 'unavailable'));
       return () => {};

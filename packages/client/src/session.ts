@@ -61,7 +61,9 @@ export type SessionEvent =
   /** A large remote edit (e.g. a long paste) is about to be applied / has been applied. */
   | { t: 'remoteBusy'; phase: 'start' | 'end'; author: string; bytes: number }
   /** Autocomplete became available / unavailable, or its source changed (model / the host's dictionary). */
-  | { t: 'llm'; available: boolean };
+  | { t: 'llm'; available: boolean }
+  /** Recording suggestion choices for training was offered / allowed / stopped (docs/autocomplete.md 10). */
+  | { t: 'train' };
 
 const utf8 = new TextEncoder();
 const utf8d = new TextDecoder();
@@ -117,6 +119,7 @@ export class CoworkSession {
   /** Where suggestions come from now, and whether the host's dictionary learns this session. */
   private llmSource: CompletionSource = 'off';
   private llmLearn = false;
+  private train = { offered: false, on: false };
   private completion: PendingCompletion | null = null;
   private completionSeq = 0;
 
@@ -128,13 +131,35 @@ export class CoworkSession {
       const c: PendingCompletion = { id: `c${++this.completionSeq}`, raw: '', onText, onEnd };
       this.completion = c;
       this.send({ t: 'complete', id: c.id, prefix: ctx.prefix, suffix: ctx.suffix });
-      return () => {
-        if (this.completion !== c) return;
-        this.completion = null;
-        this.send({ t: 'completeCancel', id: c.id });
+      return {
+        id: c.id,
+        cancel: () => {
+          if (this.completion !== c) return;
+          this.completion = null;
+          this.send({ t: 'completeCancel', id: c.id });
+        },
       };
     },
+    recording: () => this.train.on && this.online,
+    feedback: (id, fb) => {
+      if (this.train.on && this.online) this.send({ t: 'completeFeedback', id, ...fb });
+    },
   };
+
+  /** The relay keeps a training record and this is not a DRM document: the host may allow recording. */
+  get trainOffered(): boolean {
+    return this.train.offered;
+  }
+
+  /** Suggestion choices of this session are recorded for training (the host allowed it). */
+  get trainRecording(): boolean {
+    return this.train.on;
+  }
+
+  /** Host: allow or stop recording suggestion choices in this session. */
+  setTrainConsent(on: boolean): void {
+    this.send({ t: 'trainConsent', on });
+  }
 
   get autocompleteAvailable(): boolean {
     return this.llmAvailable;
@@ -240,6 +265,10 @@ export class CoworkSession {
       this.channel = null;
       this.sync = null;
       this.dropCompletion(false);
+      if (this.train.offered) {
+        this.train = { offered: false, on: false };
+        this.emit({ t: 'train' });
+      }
       if (this.llmAvailable) {
         this.llmAvailable = false;
         this.llmSource = 'off';
@@ -476,6 +505,10 @@ export class CoworkSession {
         this.emit({ t: 'llm', available: msg.available });
         return;
       }
+      case 'train':
+        this.train = { offered: msg.offered === true, on: msg.offered === true && msg.on === true };
+        this.emit({ t: 'train' });
+        return;
       case 'completeChunk': {
         const c = this.completion;
         if (!c || c.id !== msg.id || typeof msg.text !== 'string') return;

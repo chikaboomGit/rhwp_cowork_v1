@@ -38,6 +38,14 @@ export interface LlmResponse {
 /** fetch() as far as it is used here (Electron net.fetch in the packaged relay, Node fetch otherwise). */
 export type LlmFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal: AbortSignal }) => Promise<LlmResponse>;
 
+/** How an answered request went (the training record keeps it, train-store.ts). */
+export interface LlmDone {
+  model: string;
+  firstMs?: number;
+  totalMs: number;
+  finish?: string;
+}
+
 export type LogLevel = 'error' | 'info' | 'debug';
 export type LevelLog = (level: LogLevel, line: string) => void;
 
@@ -124,7 +132,7 @@ export class LlmGateway {
    * Stream a completion for `ctx` (unchecked input from a host). `onDelta` gets each new piece of
    * text; `onEnd` is called once unless cancelled. Returns the cancel function.
    */
-  complete(host: string, raw: unknown, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: LlmEndReason) => void): () => void {
+  complete(host: string, raw: unknown, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: LlmEndReason, done?: LlmDone) => void): () => void {
     const id = ++this.seq;
     const ctx = checkCompletionContext(raw);
     const later = (ok: boolean, reason?: LlmEndReason) => queueMicrotask(() => onEnd(ok, reason));
@@ -161,7 +169,7 @@ export class LlmGateway {
     void this.run(id, host, ctx, ctrl, onDelta).then(
       (r) => {
         finish();
-        if (!cancelled) onEnd(r.ok, r.reason);
+        if (!cancelled) onEnd(r.ok, r.reason, r.done);
       },
       () => {
         finish();
@@ -184,7 +192,7 @@ export class LlmGateway {
     return `llm: ${t.requests} request(s): ok ${t.ok}, cancelled ${t.cancelled}, timeout ${t.timeout}, error ${t.error}; refused busy ${t.busy}${avg}; running ${this.active}`;
   }
 
-  private async run(id: number, host: string, ctx: CompletionContext, ctrl: AbortController, onDelta: (text: string) => void): Promise<{ ok: boolean; reason?: LlmEndReason }> {
+  private async run(id: number, host: string, ctx: CompletionContext, ctrl: AbortController, onDelta: (text: string) => void): Promise<{ ok: boolean; reason?: LlmEndReason; done?: LlmDone }> {
     const t0 = Date.now();
     const timeout = AbortSignal.timeout(this.cfg.timeoutMs ?? 8_000);
     const signal = AbortSignal.any([ctrl.signal, timeout]);
@@ -193,6 +201,7 @@ export class LlmGateway {
     let bytes = 0;
     let finish = '';
     const sizes = `prefix ${[...ctx.prefix].length}, suffix ${[...ctx.suffix].length}`;
+    const info = (): LlmDone => ({ model: this.model!, totalMs: Date.now() - t0, ...(first ? { firstMs: first - t0 } : {}), ...(finish ? { finish } : {}) });
     const done = (outcome: string, kind: 'ok' | 'cancelled' | 'timeout' | 'error') => {
       this.stats[kind]++;
       if (first) {
@@ -232,17 +241,17 @@ export class LlmGateway {
             finish = d.finish ?? 'done';
             await reader.cancel().catch(() => {});
             done('ok', 'ok');
-            return { ok: true };
+            return { ok: true, done: info() };
           }
         }
         if (end) {
           done('ok (stream closed)', 'ok');
-          return { ok: true };
+          return { ok: true, done: info() };
         }
         if (bytes > MAX_STREAM_BYTES) {
           await reader.cancel().catch(() => {});
           done('stopped (too long)', 'ok');
-          return { ok: true };
+          return { ok: true, done: info() };
         }
       }
     } catch (err) {

@@ -24,8 +24,9 @@ import { startHost } from '../../packages/server/src/index.ts';
 const repo = resolve(import.meta.dirname, '../..');
 const HWP = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 5, 5, 5]);
 
-test('join page is plain ES5 (Internet Explorer 11)', () => {
-  const src = readFileSync(join(repo, 'packages/join-page/join.js'), 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
+test('join page and download page are plain ES5 (Internet Explorer 11)', () => {
+  for (const file of ['join.js', 'download.js']) {
+  const src = readFileSync(join(repo, 'packages/join-page', file), 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
   for (const [re, what] of [
     [/=>/, 'arrow function'],
     [/\b(let|const|class)\s/, 'let/const/class'],
@@ -34,7 +35,8 @@ test('join page is plain ES5 (Internet Explorer 11)', () => {
     [/\bfetch\(|\bPromise\.|async\s|await\s/, 'fetch/promise/async'],
     [/\?\.|\?\?/, 'optional chaining / nullish'],
   ] as const) {
-    assert.doesNotMatch(src, re, `join.js uses ${what}`);
+    assert.doesNotMatch(src, re, `${file} uses ${what}`);
+  }
   }
 });
 

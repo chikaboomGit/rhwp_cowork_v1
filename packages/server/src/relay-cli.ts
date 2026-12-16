@@ -3,7 +3,7 @@
 //   npm run relay -- [--port 7800] [--ports 7801-7899] [--bind 0.0.0.0] [--allow-hosts ...]
 //        [--allow-clients ...] [--max-sessions-per-host 3] [--version-policy same]
 //        [--manifest-url=https://...] [--editor dir] [--join dir] [--app version]
-//        [--vllm-url=http://h:8000 [--vllm-key k | env RHWP_VLLM_KEY] [--vllm-model m]] [--relay-log-file f] [--relay-log-level debug]
+//        [--vllm-url=http://h:8000 [--vllm-key k | env RHWP_VLLM_KEY] [--vllm-model m] [--train-db f]] [--relay-log-file f] [--relay-log-level debug]
 // Serves packages/client/dist and packages/join-page without a hash list (development run).
 
 import { readFileSync } from 'node:fs';
@@ -13,6 +13,7 @@ import { createLogFile } from './log-file.ts';
 import { makeFetchText, ManifestSource } from './manifest-source.ts';
 import { electronRefusesArgs, relayConfig, relayFlags } from './relay-config.ts';
 import { RelayServer } from './relay-server.ts';
+import { TrainStore } from './train-store.ts';
 
 const repo = resolve(import.meta.dirname, '../../..');
 const args = process.argv.slice(2);
@@ -47,6 +48,15 @@ if (c.llm) {
     if (line) log(line);
   }, 60_000).unref();
 }
+// the training record of suggestion choices (--train-db; docs/autocomplete.md 10)
+const train = c.train && llm ? TrainStore.open(resolve(c.train.path), { retentionDays: c.train.retentionDays, maxMb: c.train.maxMb, log }) : null;
+if (train) {
+  log(`train db ${train.path}, keep ${c.train!.retentionDays} days, at most ${c.train!.maxMb} MB`);
+  setInterval(() => {
+    const line = train.summary();
+    if (line) log(line);
+  }, 60_000).unref();
+}
 const relay = new RelayServer({
   port: c.port,
   ports: c.ports,
@@ -58,12 +68,14 @@ const relay = new RelayServer({
   allowHosts: c.allowHosts,
   allowClients: c.allowClients,
   llm,
+  train,
   source: c.manifestUrl ? new ManifestSource({ trust: { manifestUrl: c.manifestUrl, allowHttp: false }, fetchText: makeFetchText(fetch), log }) : undefined,
   log,
 });
 await relay.start();
 const stop = async () => {
   await relay.close();
+  train?.close();
   process.exit(0);
 };
 process.on('SIGINT', () => void stop());

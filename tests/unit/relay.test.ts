@@ -181,7 +181,7 @@ test('manifests: build, parse, trust server URL, lookups and the cache', async (
     writeFileSync(join(edit, 'index.html'), 'editor');
     writeFileSync(join(edit, 'assets', 'a-1.js'), 'x');
     const m = await buildManifest(APP, { edit, join: join(repo, 'packages/join-page') });
-    assert.deepEqual(Object.keys(m.files).sort(), ['edit/assets/a-1.js', 'edit/index.html', 'join/index.html', 'join/join.css', 'join/join.js']);
+    assert.deepEqual(Object.keys(m.files).sort(), ['edit/assets/a-1.js', 'edit/index.html', 'join/download.html', 'join/download.js', 'join/index.html', 'join/join.css', 'join/join.js']);
     assert.equal(m.files['edit/index.html']!.sha256, sha256Hex(new TextEncoder().encode('editor')));
     assert.deepEqual(parseManifest(JSON.stringify(m), APP), m);
     assert.equal(parseManifest(JSON.stringify(m), '0.7.2'), null, 'another version');
@@ -449,6 +449,7 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
     fetchText: async () => ({ status: 200, text: JSON.stringify(m) }),
   });
   const base = await freeRange(2);
+  const relayLines: string[] = [];
   const relay = new RelayServer({
     port: base,
     ports: { from: base + 1, to: base + 1 },
@@ -457,6 +458,7 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
     roots: { edit: root, join: join(repo, 'packages/join-page') },
     exePath: exe,
     source,
+    log: (l) => relayLines.push(l),
   });
   await relay.start();
   try {
@@ -465,6 +467,7 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
     assert.equal(v.exe, true);
     const dl = await fetch(`http://127.0.0.1:${base}/relay/app`);
     assert.equal(await dl.text(), 'MZ fake exe');
+    assert.ok(relayLines.some((l) => l === `download app 127.0.0.1 (${exeHash.size} B)`), 'downloads are logged');
 
     // a host of tunnel version 1 (plain registration) is told to update
     const old = new WebSocket(`ws://127.0.0.1:${base}/tunnel`);
@@ -532,6 +535,50 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
   } finally {
     await relay2.close();
     rmSync(root2, { recursive: true, force: true });
+  }
+});
+
+test('relay registration port: the download page for people without the program (0.8.2)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-relay-dl-'));
+  const relays: RelayServer[] = [];
+  const start = async (extra: Partial<RelayServerOptions> = {}) => {
+    const roots = { edit: root, join: join(repo, 'packages/join-page') };
+    const base = await freeRange(2);
+    const lines: string[] = [];
+    const relay = new RelayServer({ port: base, ports: { from: base + 1, to: base + 1 }, bind: '127.0.0.1', app: APP, roots, manifest: await buildManifest(APP, roots), log: (l) => lines.push(l), ...extra });
+    relays.push(relay);
+    await relay.start();
+    return { url: `http://127.0.0.1:${base}`, lines };
+  };
+  try {
+    writeFileSync(join(root, 'index.html'), 'editor');
+    const { url } = await start();
+    for (const path of ['/', '/index.html', '/download']) {
+      const r = await fetch(url + path);
+      assert.equal(r.status, 200, path);
+      assert.match(r.headers.get('content-type') ?? '', /text\/html/);
+      assert.equal(r.headers.get('cache-control'), 'no-store');
+      assert.match(r.headers.get('content-security-policy') ?? '', /script-src 'self'/);
+      const html = await r.text();
+      assert.ok(html.includes('전용 프로그램 받기') && html.includes('href="/relay/app"') && html.includes('/join/download.js'), path);
+      assert.ok(!html.includes('세션') && !html.includes('127.0.0.1'), 'nothing about sessions or hosts');
+    }
+    for (const path of ['/join/join.css', '/join/download.js']) assert.equal((await fetch(url + path)).status, 200, path);
+    for (const path of ['/join/join.js', '/join/index.html', '/edit/index.html', '/join/../join/join.js', '/j/abc']) assert.equal((await fetch(url + path)).status, 404, path);
+    // not confirmed by a trust server: the page says so (exe false), the exe is not given
+    assert.deepEqual(await (await fetch(`${url}/relay/version`)).json(), { app: APP, exe: false });
+    assert.equal((await fetch(`${url}/relay/app`)).status, 404);
+
+    // only addresses that may join or register get the page and the exe
+    const closed = await start({ allowClients: parseCidrList('10.0.0.0/8')!, allowHosts: parseCidrList('10.1.0.0/16')! });
+    assert.equal((await fetch(`${closed.url}/`)).status, 403);
+    assert.equal((await fetch(`${closed.url}/relay/app`)).status, 403);
+    assert.equal((await fetch(`${closed.url}/relay/version`)).status, 200, 'the version stays public (update checks)');
+    const hostsOnly = await start({ allowClients: parseCidrList('10.0.0.0/8')!, allowHosts: parseCidrList('127.0.0.1')! });
+    assert.equal((await fetch(`${hostsOnly.url}/`)).status, 200, 'a host address may get it too');
+  } finally {
+    for (const r of relays) await r.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

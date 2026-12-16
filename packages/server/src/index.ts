@@ -23,6 +23,7 @@ export { LlmGateway, llmBaseUrl, maskKey, type LevelLog, type LlmConfig, type Ll
 export { createLogFile } from './log-file.ts';
 export { RelayServer } from './relay-server.ts';
 export { LocalSuggest, type LocalSuggester } from './local-suggest.ts';
+export { TrainStore, type TrainRow } from './train-store.ts';
 export { electronRefusesArgs, relayConfig, urlLikeArg, type RelayConfig } from './relay-config.ts';
 export { ManifestSource, makeFetchText, manifestUrlOf, type TrustConfig } from './manifest-source.ts';
 export { parseManifest, buildManifest, type Manifest } from './asset-manifest.ts';

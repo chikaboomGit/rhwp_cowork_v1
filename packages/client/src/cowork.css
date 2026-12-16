@@ -376,3 +376,19 @@
 #rc-suggest.rc-suggest-local {
   border-style: dashed;
 }
+
+/* "모양 복사" dialog (format-copy.ts) */
+.rc-format-copy-group {
+  margin: 0 0 8px;
+  padding: 6px 10px 8px;
+  border: 1px solid #d1d5db;
+}
+.rc-format-copy-row {
+  display: block;
+  margin: 4px 0;
+}
+.rc-format-copy-hint {
+  margin: 8px 0 0;
+  color: #6b7280;
+  font-size: 12px;
+}

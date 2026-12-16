@@ -26,8 +26,13 @@ import { extname } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import {
+  checkCompletionContext,
   checkInviteBody,
   checkJoinBody,
+  cleanCompletion,
+  parseLlmFeedback,
+  PROMPT_VERSION,
+  type CompletionContext,
   CLOSE_BAD_HELLO,
   CLOSE_BAD_KEY,
   CLOSE_TRY_AGAIN,
@@ -55,6 +60,7 @@ import {
   TUN_LLM_CANCEL,
   TUN_LLM_CHUNK,
   TUN_LLM_END,
+  TUN_LLM_FEEDBACK,
   TUN_LLM_REQ,
   TUN_REFUSED,
   TUN_REGISTER,
@@ -72,7 +78,8 @@ import {
 } from '../../protocol/src/index.ts';
 import { manifestPath, verifyFiles, type Manifest, type ManifestRoots } from './asset-manifest.ts';
 import { EDITOR_CSP, JOIN_CSP, safeJoin, TYPES } from './http.ts';
-import type { LlmGateway } from './llm-gateway.ts';
+import type { LlmDone, LlmGateway } from './llm-gateway.ts';
+import type { TrainStore } from './train-store.ts';
 import type { ManifestSource } from './manifest-source.ts';
 import { TunnelHandshake, type TunnelCipher } from './tunnel-cipher.ts';
 
@@ -116,6 +123,8 @@ export interface RelayServerOptions {
   answerMs?: number;
   /** Model server for autocomplete (none: hosts are told it is not offered). */
   llm?: LlmGateway | null;
+  /** Training record of suggestion choices (--train-db; only with a model). */
+  train?: TrainStore | null;
   log?: (line: string) => void;
 }
 
@@ -225,6 +234,10 @@ class RelaySession {
   private conns = new Map<number, RelayedWs>();
   /** Running autocomplete requests of this host (tunnel id -> cancel). */
   private llmReqs = new Map<number, () => void>();
+  /** Answered requests kept a minute for the editor's feedback (training record only). */
+  private answered = new Map<number, { ctx: CompletionContext; raw: string; done: LlmDone; at: number }>();
+  /** Random per session: rows name sessions by this, never by port or address. */
+  private readonly trainTag = randomBytes(6).toString('hex');
   private sockets = new Set<Socket>();
   private perIp = new Map<string, number>();
   private apiRate: RateLimit;
@@ -394,6 +407,8 @@ class RelaySession {
       }
       case TUN_LLM_REQ:
         return this.completion(id, payload);
+      case TUN_LLM_FEEDBACK:
+        return this.feedback(id, payload);
       case TUN_LLM_CANCEL: {
         const cancel = this.llmReqs.get(id);
         this.llmReqs.delete(id);
@@ -411,19 +426,70 @@ class RelaySession {
     const end = (ok: boolean, reason?: string) => this.toHost(TUN_LLM_END, id, jsonBytes(reason ? { ok, reason } : { ok }));
     if (!llm) return void end(false, 'unavailable');
     this.llmReqs.get(id)?.(); // a reused id replaces the old request
+    const req = parseJsonObject(payload, 32 * 1024);
+    const ctx = this.relay.opts.train ? checkCompletionContext(req) : null;
+    let raw = '';
     const cancel = llm.complete(
       `port ${this.port}`,
-      parseJsonObject(payload, 32 * 1024),
+      req,
       (text) => {
-        if (this.llmReqs.get(id) === cancel) this.toHost(TUN_LLM_CHUNK, id, new TextEncoder().encode(text));
+        if (this.llmReqs.get(id) !== cancel) return;
+        if (ctx && raw.length < 4096) raw += text;
+        this.toHost(TUN_LLM_CHUNK, id, new TextEncoder().encode(text));
       },
-      (ok, reason) => {
+      (ok, reason, done) => {
         if (this.llmReqs.get(id) !== cancel) return;
         this.llmReqs.delete(id);
+        if (ok && ctx && done && raw) this.remember(id, { ctx, raw, done, at: Date.now() });
         end(ok, reason);
       },
     );
     this.llmReqs.set(id, cancel);
+  }
+
+  private remember(id: number, a: { ctx: CompletionContext; raw: string; done: LlmDone; at: number }): void {
+    const old = Date.now() - 60_000;
+    for (const [k, v] of this.answered) {
+      if (v.at >= old && this.answered.size < 500) break;
+      this.answered.delete(k);
+    }
+    this.answered.set(id, a);
+  }
+
+  /**
+   * The editor's feedback on answered request `id`: one row in the training record. The shown text
+   * must be (the start of) what the relay itself makes of the model's output, so a host cannot
+   * write arbitrary suggestions into the record; "written instead" is the user's own text.
+   */
+  private feedback(id: number, payload: Uint8Array): void {
+    const train = this.relay.opts.train;
+    const a = this.answered.get(id);
+    if (!train || !a) return;
+    this.answered.delete(id);
+    if (Date.now() - a.at > 60_000) return;
+    const fb = parseLlmFeedback(parseJsonObject(payload, 8 * 1024));
+    if (!fb) return;
+    const cleaned = cleanCompletion(a.raw, a.ctx.prefix, a.ctx.suffix);
+    if (!cleaned.startsWith(fb.shown)) return;
+    train.add({
+      ts: Date.now(),
+      session: this.trainTag,
+      user: fb.user,
+      model: a.done.model,
+      promptVersion: PROMPT_VERSION,
+      prefix: a.ctx.prefix,
+      suffix: a.ctx.suffix,
+      raw: a.raw,
+      shown: fb.shown,
+      outcome: fb.outcome,
+      ...(fb.kept !== undefined ? { kept: fb.kept } : {}),
+      ...(fb.undone !== undefined ? { undone: fb.undone } : {}),
+      ...(fb.typedMatch !== undefined ? { typedMatch: fb.typedMatch } : {}),
+      ...(fb.followup !== undefined && fb.outcome !== 'accepted' ? { followup: fb.followup } : {}),
+      ...(a.done.firstMs !== undefined ? { firstMs: a.done.firstMs } : {}),
+      totalMs: a.done.totalMs,
+      ...(a.done.finish ? { finish: a.done.finish } : {}),
+    });
   }
 
   private cancelCompletions(): void {
@@ -781,6 +847,7 @@ export class RelayServer {
       this.downloads.delete(ip);
       stream.destroy();
     });
+    this.log(`download app ${ip} (${st.size} B)`);
     stream.pipe(res);
   }
 
@@ -856,8 +923,18 @@ export class RelayServer {
     }
     if (req.method !== 'GET') return send(res, 405, 'method not allowed');
     if (path === '/relay/version') return this.version(res);
-    if (path === '/relay/app') return this.serveExe(req, res);
-    if (path === '/') return send(res, 200, `rhwp 공동편집 중계 서버 ${this.opts.app} (세션 ${this.sessions.size}개)`);
+    // the download page and the exe: addresses that may join (--allow-clients) or register
+    // (--allow-hosts); nothing about sessions or hosts is shown
+    const page = path === '/' || path === '/index.html' || path === '/download';
+    const file = path === '/join/join.css' || path === '/join/download.js' ? path.slice('/join/'.length) : null;
+    if (page || file || path === '/relay/app') {
+      const ip = ipOf(req.socket);
+      const o = this.opts;
+      if (this.banned(ip) || !(ipAllowed(ip, o.allowClients ?? []) || ipAllowed(ip, o.allowHosts ?? []))) return send(res, 403, 'forbidden');
+      if (path === '/relay/app') return this.serveExe(req, res);
+      if (page) return void this.serveOwn(res, 'join', 'download.html', JOIN_CSP, 'no-store');
+      return void this.serveOwn(res, 'join', file!, JOIN_CSP, 'no-cache');
+    }
     send(res, 404, 'not found');
   }
 
@@ -972,7 +1049,14 @@ export class RelayServer {
   }
 
   private assigned(ws: WebSocket, s: RelaySession): void {
-    const msg: AssignedMsg = { port: s.port, resume: s.resume, relay: this.opts.app, policy: this.policy, ...(this.opts.llm ? { llm: true } : {}) };
+    const msg: AssignedMsg = {
+      port: s.port,
+      resume: s.resume,
+      relay: this.opts.app,
+      policy: this.policy,
+      ...(this.opts.llm ? { llm: true } : {}),
+      ...(this.opts.llm && this.opts.train ? { train: true } : {}),
+    };
     sendTunnel(ws, TUN_ASSIGNED, 0, jsonBytes(msg));
   }
 

@@ -227,6 +227,19 @@ export class SharePanel {
           : ' — 지금은 쓸 수 없음(호스트가 모델이 있는 중계 서버에 연결되어야 함)';
     out.push(h('label', { cls: 'rc-row' }, ac, ` 자동완성 추천 보기`, h('small', {}, acNote)));
 
+    // training record of suggestion choices (docs/autocomplete.md 10): the host decides per session
+    if (this.session.trainOffered) {
+      if (this.session.you?.role === 'host') {
+        const tr = h('input', { type: 'checkbox', checked: this.session.trainRecording });
+        tr.addEventListener('change', () => this.session.setTrainConsent(tr.checked));
+        out.push(
+          h('label', { cls: 'rc-row' }, tr, ' 학습용 기록 허용(이 공동편집)', h('small', {}, ' — 추천을 받았는지·버렸는지와 대신 쓴 글을 커서 앞뒤 글과 함께 중계 서버에 남김')),
+        );
+      } else if (this.session.trainRecording) {
+        out.push(h('div', { cls: 'rc-row' }, h('small', {}, '이 공동편집은 자동완성 추천의 선택(받음·버림, 대신 쓴 글)을 커서 앞뒤 글과 함께 중계 서버에 학습용으로 기록합니다.')));
+      }
+    }
+
     // confirmed versions
     const cps = this.session.checkpoints;
     const cpList = h('ul', { cls: 'rc-cps' });

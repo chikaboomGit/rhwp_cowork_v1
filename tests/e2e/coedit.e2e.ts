@@ -17,7 +17,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { CURSOR_MARK } from '../../packages/protocol/src/index.ts';
-import { LlmGateway, LocalSuggest, RelayServer, startHost, type HostSession, type LlmFetch } from '../../packages/server/src/index.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { LlmGateway, LocalSuggest, RelayServer, startHost, TrainStore, type HostSession, type LlmFetch } from '../../packages/server/src/index.ts';
 
 const repo = resolve(import.meta.dirname, '..', '..');
 const { values } = parseArgs({
@@ -359,6 +360,60 @@ async function fakeModel() {
   return { seen, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => server.close() };
 }
 
+/** Alt+C like Hangul (docs/모양-복사-계획.md): a dialog without a block, apply to blocks, the format stays copied. */
+async function formatCopyChecks(h: Peer, peers: Peer[]): Promise<void> {
+  const altC = async () => {
+    await h.page.keyboard.down('Alt');
+    await h.page.keyboard.press('KeyC');
+    await h.page.keyboard.up('Alt');
+  };
+  const shift = async (key: string, n: number) => {
+    await h.page.keyboard.down('Shift');
+    for (let i = 0; i < n; i++) await h.page.keyboard.press(key);
+    await h.page.keyboard.up('Shift');
+  };
+  await h.page.keyboard.press('Enter');
+  await ctrlKey(h, 'KeyB');
+  await h.page.keyboard.type('굵은');
+  await ctrlKey(h, 'KeyB');
+  await h.page.keyboard.type(' 보통 다른 끝'); // ends with a plain word: later steps start without bold
+  const para = (await caret(h))!.addr as unknown as { para: number };
+  await converge(peers);
+  // no block: the "모양 복사" dialog; copy the character format of the bold word
+  await h.page.keyboard.press('Home');
+  await h.page.keyboard.press('ArrowRight');
+  await altC();
+  await waitFor('format copy dialog', () => h.page.evaluate(() => [...document.querySelectorAll('.dialog-wrap .dialog-title')].some((e) => (e.textContent ?? '').startsWith('모양 복사'))));
+  await h.page.evaluate(() => {
+    (document.querySelector('input[name=rc-format-copy-body][value=char]') as HTMLInputElement).click();
+    (document.querySelector('.dialog-wrap .dialog-btn-primary') as HTMLButtonElement).click();
+  });
+  await waitFor('dialog closed', () => h.page.evaluate(() => !document.querySelector('.rc-format-copy')));
+  // a block on "다른", Alt+C; then on "보통", Alt+C again (the copied format stays)
+  await h.page.keyboard.press('End');
+  await h.page.keyboard.press('ArrowLeft');
+  await h.page.keyboard.press('ArrowLeft');
+  await shift('ArrowLeft', 2);
+  await altC();
+  await h.page.keyboard.press('Home');
+  for (let i = 0; i < 3; i++) await h.page.keyboard.press('ArrowRight');
+  await shift('ArrowRight', 2);
+  await altC();
+  await h.page.keyboard.press('End');
+  await waitFor('bold blocks everywhere', async () => {
+    for (const p of peers) {
+      const b = (await p.page.evaluate((n: number) => [0, 3, 4, 5, 6, 7, 9].map((i) => (window as Any).__rhwpCowork.boldAt(n, i)), para.para)) as Array<boolean | null>;
+      if (JSON.stringify(b) !== JSON.stringify([true, true, true, false, true, true, false])) return false;
+    }
+    return true;
+  }).catch(async (err) => {
+    for (const p of peers) console.error(`  ${p.name}:`, JSON.stringify(await p.page.evaluate((n: number) => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => (window as Any).__rhwpCowork.boldAt(n, i)), para.para)));
+    throw err;
+  });
+  await converge(peers);
+  console.log('✔ Alt+C: the format copy dialog without a block, applied to two blocks for everyone (the format stays copied)');
+}
+
 /**
  * No model: the host PC's word dictionary (docs/autocomplete.md 9) learns what is typed and
  * completes a word it has seen, marked as a dictionary suggestion; Tab puts it in for everyone.
@@ -401,6 +456,50 @@ async function autocompleteThroughRelay(h: Peer, peers: Peer[], model: Awaited<R
   console.log(`✔ autocomplete through the relay's model server (${model.seen.requests} request(s))`);
 }
 
+/**
+ * The training record (docs/autocomplete.md 10): once the host allows it, an accepted and a
+ * dismissed suggestion become rows in the relay's file, with what was shown.
+ */
+async function trainingThroughRelay(h: Peer, peers: Peer[], train: TrainStore): Promise<void> {
+  const rows = () => {
+    train.flush();
+    const db = new DatabaseSync(train.path, { readOnly: true });
+    try {
+      return db.prepare('SELECT outcome, shown, kept, prefix FROM v_events ORDER BY id').all() as Array<{ outcome: string; shown: string; kept: number | null; prefix: string }>;
+    } finally {
+      db.close();
+    }
+  };
+  await waitFor('recording offered', () => h.page.evaluate(() => (window as Any).__rhwpCowork.session.trainOffered));
+  assert.equal(rows().length, 0, 'nothing recorded before the host allows it');
+  await h.page.evaluate(() => (window as Any).__rhwpCowork.session.setTrainConsent(true));
+  await waitFor('recording on everywhere', async () => {
+    for (const p of peers) if (!(await p.page.evaluate(() => (window as Any).__rhwpCowork.session.trainRecording))) return false;
+    return true;
+  });
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('학습 기록 시험');
+  await waitFor('suggestion to accept', async () => (await ac(h)).suggestion.endsWith('보고함.'));
+  const hint = await h.page.evaluate(() => document.querySelector('#rc-suggest .rc-suggest-hint')?.textContent ?? '');
+  assert.ok(hint.endsWith('기록 중'), `the box says it is recorded: ${hint}`);
+  await h.page.keyboard.press('Tab');
+  await h.page.keyboard.press('Enter'); // leaving the paragraph ends the watch: the feedback goes out
+  await waitFor('accepted row', () => rows().some((r) => r.outcome === 'accepted'));
+  await h.page.keyboard.type('버림 시험');
+  await waitFor('suggestion to dismiss', async () => (await ac(h)).suggestion.endsWith('보고함.'));
+  await h.page.keyboard.press('Escape');
+  await h.page.keyboard.press('Enter');
+  await waitFor('dismissed row', () => rows().some((r) => r.outcome === 'dismissed'));
+  const r = rows();
+  const acc = r.find((x) => x.outcome === 'accepted')!;
+  assert.equal(acc.shown, ' 확인 결과를 보고함.');
+  assert.equal(acc.kept, 1, 'the accepted text was still there');
+  assert.ok(acc.prefix.endsWith('학습 기록 시험'));
+  await h.page.evaluate(() => (window as Any).__rhwpCowork.session.setTrainConsent(false));
+  await converge(peers);
+  console.log(`✔ training record: with the host's consent an accepted and a dismissed suggestion became ${r.length} row(s) on the relay`);
+}
+
 async function main(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
   const docPath = join(root, values.blank ? '공동문서.hwpx' : '공동문서.hwp');
@@ -421,6 +520,7 @@ async function main(): Promise<void> {
   const base = `http://127.0.0.1:${host.port}`;
   let relay: RelayServer | null = null;
   let model: Awaited<ReturnType<typeof fakeModel>> | null = null;
+  let train: TrainStore | null = null;
   /** Where 김민수 and 박지훈 join: the relay's session port with --relay, else the host. */
   let viaBase = base;
   if (values.relay) {
@@ -428,8 +528,10 @@ async function main(): Promise<void> {
     model = await fakeModel();
     const llm = new LlmGateway({ url: model.url, key: 'e2e-key' }, ((url, init) => fetch(url, init)) as LlmFetch, (_level, line) => console.log(`  [relay] ${line}`));
     await llm.check();
+    train = TrainStore.open(join(root, 'train.sqlite'));
     relay = new RelayServer({
       llm,
+      train,
       port: relayPort,
       ports: { from: relayPort + 1, to: relayPort + 2 },
       bind: '127.0.0.1',
@@ -654,11 +756,14 @@ async function main(): Promise<void> {
     assert.ok(text.includes('imesp x y'), `special spaces: ${JSON.stringify(text)}`);
     console.log('✔ Alt+Space / Ctrl+Alt+Space typed a fixed-width / non-breaking space');
 
+    await formatCopyChecks(h, peers);
+
     // autocomplete with the local test provider (docs/autocomplete.md, phase 1): a suggestion after a
     // pause, Tab puts it in through the typing path (shared, one undo step), Esc closes it, and nothing
     // is asked or shown while a Korean syllable is being composed
     await autocompleteChecks(h, peers);
     if (model) await autocompleteThroughRelay(h, peers, model);
+    if (model && train) await trainingThroughRelay(h, peers, train);
     else await dictionaryChecks(h, peers);
 
     // a large paste shows the progress dialog and reaches everyone (one batch with many paragraphs)
@@ -821,6 +926,7 @@ async function main(): Promise<void> {
     await browser.close();
     await host.close();
     await relay?.close();
+    train?.close();
     model?.close();
     if (!failed) rmSync(root, { recursive: true, force: true });
   }

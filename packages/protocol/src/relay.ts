@@ -23,6 +23,7 @@
 // relay builds the prompt itself and streams the model's text back. The relay reads this text; the
 // model server should be reached over https (--vllm-url https://...).
 
+import { checkFeedback, type CompletionFeedback } from './complete.ts';
 import { fromBase64Url, parseHello, TAG_BYTES, toBase64Url } from './secure.ts';
 
 /** Version of the tunnel protocol (not the app version). 2: encrypted tunnel. */
@@ -42,6 +43,7 @@ export const TUN_LLM_REQ = 30; // host -> relay  CompletionContext     (id = req
 export const TUN_LLM_CHUNK = 31; // relay -> host UTF-8 text (new model output)
 export const TUN_LLM_END = 32; // relay -> host  LlmEndMsg
 export const TUN_LLM_CANCEL = 33; // host -> relay {}
+export const TUN_LLM_FEEDBACK = 34; // host -> relay LlmFeedbackMsg   (id = the answered request)
 export const TUN_HELLO = 40; // both, plain     TunnelHello            (first frame of each side)
 
 /** X25519 public keys and the derived keys are 32 bytes. */
@@ -193,6 +195,8 @@ export interface AssignedMsg {
   policy: VersionPolicy;
   /** The relay answers autocomplete requests (TUN_LLM_REQ). */
   llm?: boolean;
+  /** The relay records suggestion choices for training (--train-db, TUN_LLM_FEEDBACK). */
+  train?: boolean;
 }
 
 export type RefusedReason = 'version' | 'unknown-version' | 'full' | 'busy' | 'blocked' | 'bad-request';
@@ -214,7 +218,16 @@ export function parseRegister(o: Record<string, unknown> | null): RegisterMsg | 
 export function parseAssigned(o: Record<string, unknown> | null): AssignedMsg | null {
   if (!o || !isPort(o.port) || typeof o.resume !== 'string' || typeof o.relay !== 'string' || !APP_VERSION_RE.test(o.relay)) return null;
   if (o.policy !== 'same' && o.policy !== 'verified') return null;
-  return { port: o.port, resume: o.resume, relay: o.relay, policy: o.policy, ...(o.llm === true ? { llm: true } : {}) };
+  return { port: o.port, resume: o.resume, relay: o.relay, policy: o.policy, ...(o.llm === true ? { llm: true } : {}), ...(o.llm === true && o.train === true ? { train: true } : {}) };
+}
+
+/** TUN_LLM_FEEDBACK payload: the editor's feedback and a per-session pseudonym of the user (no name). */
+export type LlmFeedbackMsg = CompletionFeedback & { user: string };
+
+export function parseLlmFeedback(o: Record<string, unknown> | null): LlmFeedbackMsg | null {
+  const fb = checkFeedback(o);
+  if (!fb || typeof o?.user !== 'string' || !/^[0-9a-f]{8,16}$/.test(o.user)) return null;
+  return { ...fb, user: o.user };
 }
 
 /** Why a completion ended without text. */

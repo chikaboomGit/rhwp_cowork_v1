@@ -31,6 +31,7 @@ import {
 import { CoworkSession, type EditorPort } from './session.ts';
 import { takeSessionKey } from './secure-channel.ts';
 import { loadSavedProfile, saveProfile, type ShellProfile } from './profile-store.ts';
+import { runFormatCopy, runFormatPaste } from './format-copy.ts';
 import { autocompleteOn, SharePanel } from './share-panel.ts';
 
 declare global {
@@ -118,6 +119,10 @@ const autocomplete = new Autocomplete({
   get started() {
     return started;
   },
+  /** Tests: whether the body character at `off` of paragraph `para` (section 0) is bold. */
+  boldAt(para: number, off: number) {
+    return bodyCharProps({ sec: 0, path: [], para }, off)?.bold ?? null;
+  },
   /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
   documentTexts: () => [...documentTexts()],
   digestSource,
@@ -129,6 +134,15 @@ installStudioHooks({
   beforeOperation: (desc, rerun) => (started ? gates.beforeOperation(desc, rerun) : true),
   afterOperation: () => flush(),
   beforeCommand: (id, rerun) => {
+    // "모양 복사" like Hangul: a dialog without a block, apply with one, keep the copied format
+    if (id === 'edit:format-copy') {
+      runFormatCopy();
+      return false;
+    }
+    if (id === 'edit:format-paste') {
+      runFormatPaste();
+      return false;
+    }
     if (!started) return true;
     if (BLOCKED_COMMANDS.has(id)) {
       toast('공동편집 중에는 다른 문서를 열 수 없습니다.');
@@ -338,6 +352,9 @@ async function boot(): Promise<void> {
         if (!e.available) autocomplete.reset();
         panel.render();
         void seedDictionary();
+        break;
+      case 'train':
+        panel.render();
         break;
       case 'remoteBusy':
         showRemoteBusy(busy, e.phase, session.userName(e.author), e.bytes);

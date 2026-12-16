@@ -7,6 +7,7 @@ import type { Batch } from './ops.ts';
 import type { LockEntry, LockTarget } from './locks.ts';
 import type { ParaAddr } from './para-addr.ts';
 import type { SequencedBatch } from './sequencer.ts';
+import type { CompletionFeedback } from './complete.ts';
 
 export type Role = 'host' | 'admin' | 'editor';
 
@@ -62,6 +63,13 @@ export type ClientMsg =
    * (sent only when {t:'llm', learn: true}; docs/autocomplete.md 9).
    */
   | { t: 'lexiconSeed'; texts: string[] }
+  /**
+   * What became of shown suggestion `id` (docs/autocomplete.md 10); sent only while the session
+   * records ({t:'train', on: true}).
+   */
+  | ({ t: 'completeFeedback'; id: string } & CompletionFeedback)
+  /** The host allows / stops recording suggestion choices for training in this session. */
+  | { t: 'trainConsent'; on: boolean }
   | { t: 'ping' };
 
 /** Where autocomplete answers come from (docs/autocomplete.md). */
@@ -113,6 +121,11 @@ export type ServerMsg =
   /** New text for request `id` (append it); src 'local': from the host PC's word dictionary. */
   | { t: 'completeChunk'; id: string; text: string; src?: 'local' }
   | { t: 'completeEnd'; id: string; ok: boolean; reason?: string }
+  /**
+   * Recording suggestion choices for training (docs/autocomplete.md 10): `offered` when the relay
+   * keeps a training record (--train-db) and the document is not a DRM one; `on` when the host allowed it.
+   */
+  | { t: 'train'; offered: boolean; on: boolean }
   | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' };
 
 export interface FrameHeader {

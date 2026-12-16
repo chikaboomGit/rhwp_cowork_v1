@@ -4,13 +4,14 @@
 //                   [--manifest-url=https://...]
 //                   [--vllm-url=http://10.0.0.5:8000] [--vllm-key <key>] [--vllm-model <name>]
 //                   [--vllm-timeout 8] [--vllm-max-concurrency 8] [--relay-log-file <path>] [--relay-log-level info]
+//                   [--train-db <path> [--train-retention-days 180] [--train-max-mb 2048]]   (needs --vllm-url)
 // URL values go after `=` (`--vllm-url=https://...`): on Windows Electron ends the exe before any of
 // our code runs (exit code 255, no window, no log) when any argument follows one that looks like a
 // URL (electronRefusesArgs). The log flags carry `relay-` so they are not Chromium's --log-file /
 // --log-level (the old names are refused with a hint).
 // The same keys may sit in rhwp-cowork.json under "relayServer" (port, ports, bind, versionPolicy,
 // maxSessionsPerHost, allowHosts, allowClients, manifestUrl, vllmUrl, vllmModel, vllmTimeout,
-// vllmMaxConcurrency, logFile, logLevel); the command line wins. The model server's key is taken
+// vllmMaxConcurrency, logFile, logLevel, trainDb, trainRetentionDays, trainMaxMb); the command line wins. The model server's key is taken
 // from --vllm-key or the environment variable RHWP_VLLM_KEY, never from the settings file.
 // Shared by the desktop app (--relay), npm run relay (relay-cli.ts) and the tests (the .bat launcher).
 
@@ -38,6 +39,8 @@ export interface RelayConfig {
   manifestUrl?: string;
   /** Model server for autocomplete (docs/autocomplete.md); absent = not offered. */
   llm?: LlmConfig;
+  /** Training record of suggestion choices (docs/autocomplete.md 10); absent = none. */
+  train?: { path: string; retentionDays: number; maxMb: number };
   /** Log file ('' = the default place) and how much goes into it. */
   logFile: string;
   logLevel: LogLevel;
@@ -59,6 +62,9 @@ const FLAGS = [
   '--vllm-max-concurrency',
   '--relay-log-file',
   '--relay-log-level',
+  '--train-db',
+  '--train-retention-days',
+  '--train-max-mb',
 ] as const;
 /** Flags of 0.8.0/0.8.1-dev, refused so a launcher written for them does not silently log elsewhere. */
 const RENAMED: Record<string, Flag> = { '--log-file': '--relay-log-file', '--log-level': '--relay-log-level' };
@@ -146,6 +152,21 @@ export function relayConfig(
   if (logLevel !== 'error' && logLevel !== 'info' && logLevel !== 'debug') return { ok: false, error: `--relay-log-level ${logLevel}: error, info, debug 중 하나여야 합니다.` };
   const logFile = pick('--relay-log-file', 'logFile') ?? '';
 
+  let train: RelayConfig['train'];
+  const trainDb = pick('--train-db', 'trainDb');
+  if (trainDb) {
+    if (!llm) return { ok: false, error: '--train-db는 --vllm-url과 함께 써야 합니다(모델 추천의 선택을 기록함).' };
+    const daysText = pick('--train-retention-days', 'trainRetentionDays') ?? '180';
+    const days = /^\d{1,4}$/.test(daysText) ? Number(daysText) : NaN;
+    if (!(days >= 1 && days <= 3650)) return { ok: false, error: `--train-retention-days ${daysText}: 1~3650(일)이어야 합니다.` };
+    const mbText = pick('--train-max-mb', 'trainMaxMb') ?? '2048';
+    const mb = /^\d{1,6}$/.test(mbText) ? Number(mbText) : NaN;
+    if (!(mb >= 10 && mb <= 100_000)) return { ok: false, error: `--train-max-mb ${mbText}: 10~100000(MB)이어야 합니다.` };
+    train = { path: trainDb, retentionDays: days, maxMb: mb };
+  } else if (values['--train-retention-days'] || values['--train-max-mb']) {
+    return { ok: false, error: '--train-retention-days와 --train-max-mb는 --train-db와 함께 써야 합니다.' };
+  }
+
   return {
     ok: true,
     config: {
@@ -158,6 +179,7 @@ export function relayConfig(
       allowClients,
       ...(manifestUrl !== undefined ? { manifestUrl } : {}),
       ...(llm ? { llm } : {}),
+      ...(train ? { train } : {}),
       logFile,
       logLevel,
     },

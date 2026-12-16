@@ -57,7 +57,9 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   join page, the two join-page JSON calls (answers rebuilt by `checkInviteBody`/`checkJoinBody`, the cookie header built by the
   relay) and `/ws` (hello, then sealed binary frames only). Never pass files, headers or executables from a host, never let a
   relayed request reach `/host` or `/api/admin` (the host side calls `CoworkHttp.relayApi`/`attachRelayed`, never 127.0.0.1),
-  and keep `#k=` out of the relay. The share panel's relay box is prefilled with `otmgt.fss.or.kr` (`relayDefault`; prefill only, the host presses
+  and keep `#k=` out of the relay. The registration port also serves a download page (`GET /`, `download.html` +
+  `download.js` from its own hash list, ES5) and `/relay/app` only to `--allow-clients`/`--allow-hosts` addresses,
+  without session or host details. The share panel's relay box is prefilled with `otmgt.fss.or.kr` (`relayDefault`; prefill only, the host presses
   [연결]; [끊기] sticks per PC). Default version policy `same` (only hosts of the relay's version; others are told to update);
   `verified` is not implemented and refused. Direct (P2P) links stay as they are. Session cookies are named `rc_sid_<8 hex>`.
 - Autocomplete (`docs/autocomplete.md`, user decisions 2026-12-15): the **relay** exe holds the model server (`--vllm-url`,
@@ -73,6 +75,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   Without a model, the host hub answers from the host PC's word dictionary (`local-suggest.ts`, `lexicon.ts`,
   `userData/autocomplete-local.sqlite` via `node:sqlite`: word and word-sequence counts plus paragraph hashes, no
   sentences; never learns from DRM sessions, `SessionMeta.drm`; `"localSuggest": false` turns it off).
+  Training record (phase B, `train-store.ts`, `--train-db`, docs/autocomplete.md 10): the one place document text is
+  stored on the relay, and only when the relay has `--train-db` AND the host allowed it for the session (share panel,
+  default off; never DRM sessions). The relay writes a row only for its own answered requests whose shown text is a
+  prefix of its own `cleanCompletion`; users are per-session hash tags, no names or addresses; logs stay text-free.
   Relay logging: `--relay-log-file`, `--relay-log-level error|info|debug` (not `--log-*`: Chromium switches); never log
   document text, suggestions or keys. Start failures go to relay.log and an error dialog, never a silent exit.
 - Windows Electron ends the exe before any JS (exit code 255, no window, no log) when any argument follows a URL-like
@@ -91,7 +97,8 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   model server `llm-gateway.ts`, relay log `log-file.ts`, tunnel encryption `tunnel-cipher.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
-  `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc).
+  `overlays.ts` (lock bars, author highlights), `share-panel.ts`, `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
+  `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,
   Hangul import `hangul-import.ts`, relay mode `--relay`, updates `updater.ts`, `relay/rhwp-cowork-relay.bat`), bundled with esbuild

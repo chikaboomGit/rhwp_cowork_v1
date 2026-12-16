@@ -12,15 +12,29 @@
 import {
   cleanCompletion,
   codePoints,
+  commonStart,
+  FEEDBACK_MAX_FOLLOWUP,
+  followupOf,
+  headChars,
+  type CompletionFeedback,
+  type FeedbackOutcome,
   COMPLETE_MAX_PREFIX,
   COMPLETE_MAX_SUFFIX,
   COMPLETE_MIN_PREFIX,
   sameAddr,
   type CompletionContext,
 } from '../../protocol/src/index.ts';
-import { caretContext, caretScreenRect, insertAtCaret, isComposing, onCaretMove, onRelayout, scrollContent, textarea, type CaretContext } from './rhwp-adapter.ts';
+import { caretContext, caretScreenRect, insertAtCaret, isComposing, onCaretMove, onRelayout, paraTextAt, scrollContent, textarea, type CaretContext } from './rhwp-adapter.ts';
 
 export const DEBOUNCE_MS = 400;
+/** How long what happens after a suggestion is watched (docs/autocomplete.md 10). */
+export const OBSERVE_MS = 10_000;
+
+/** A started request: how to cancel it, and its id for feedback. */
+export interface CompletionCall {
+  cancel(): void;
+  id?: string;
+}
 
 export interface CompletionProvider {
   /** Requests can be made now (e.g. the host reaches a model). */
@@ -30,7 +44,11 @@ export interface CompletionProvider {
    * host PC's word dictionary, not a model), `onEnd` is called once (not after cancel). Returns the
    * cancel function.
    */
-  request(ctx: CompletionContext, onText: (raw: string, src?: 'local') => void, onEnd: (ok: boolean, reason?: string) => void): () => void;
+  request(ctx: CompletionContext, onText: (raw: string, src?: 'local') => void, onEnd: (ok: boolean, reason?: string) => void): CompletionCall;
+  /** Suggestion choices are recorded for training now (the host allowed it, docs/autocomplete.md 10). */
+  recording?(): boolean;
+  /** What became of a shown suggestion of request `id`. */
+  feedback?(id: string, fb: CompletionFeedback): void;
 }
 
 /**
@@ -44,7 +62,7 @@ export class DummyProvider implements CompletionProvider {
   available(): boolean {
     return true;
   }
-  request(ctx: CompletionContext, onText: (raw: string) => void, onEnd: (ok: boolean) => void): () => void {
+  request(ctx: CompletionContext, onText: (raw: string) => void, onEnd: (ok: boolean) => void): CompletionCall {
     this.requests++;
     const last = /(\S+)$/.exec(ctx.prefix)?.[1] ?? '';
     const raw = (last ? last + ' ' : '') + '검토 결과를 보고드립니다.';
@@ -61,9 +79,11 @@ export class DummyProvider implements CompletionProvider {
       );
       if (last) break;
     }
-    return () => {
-      this.cancels++;
-      for (const t of timers) window.clearTimeout(t);
+    return {
+      cancel: () => {
+        this.cancels++;
+        for (const t of timers) window.clearTimeout(t);
+      },
     };
   }
 }
@@ -72,6 +92,9 @@ const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'N
 
 interface Pending {
   ctx: CaretContext;
+  provider: CompletionProvider;
+  /** The request's id (feedback), when the provider gives one. */
+  id?: string;
   cancel: (() => void) | null;
   text: string;
   /** The text came from the host's word dictionary. */
@@ -91,10 +114,12 @@ export class Autocomplete {
   private timer = 0;
   private pending: Pending | null = null;
   private composing = false;
+  /** A suggestion that was shown and closed: what happens next at its place is watched (feedback). */
+  private observed: { p: Pending; outcome: FeedbackOutcome; timer: number } | null = null;
   private inserting = false;
   private box: HTMLDivElement | null = null;
   /** Diagnostics for tests (window.__rhwpCowork.autocomplete). */
-  readonly stats = { requests: 0, cancels: 0, shown: 0, accepted: 0, duringComposition: 0 };
+  readonly stats = { requests: 0, cancels: 0, shown: 0, accepted: 0, duringComposition: 0, feedback: 0 };
 
   constructor(private readonly opts: AutocompleteOptions) {}
 
@@ -115,7 +140,15 @@ export class Autocomplete {
     });
     ta.addEventListener('blur', () => this.reset());
     document.addEventListener('mousedown', () => this.reset(), true);
-    onCaretMove(() => this.recheck());
+    onCaretMove(() => {
+      this.recheck();
+      // the caret left the suggestion's paragraph: what was written there is final enough
+      const o = this.observed;
+      if (o) {
+        const now = caretContext(0, 0);
+        if (!now || !sameAddr(now.addr, o.p.ctx.addr)) this.endObservation();
+      }
+    });
     onRelayout(() => this.recheck());
   }
 
@@ -134,7 +167,7 @@ export class Autocomplete {
     const composingKey = e.isComposing || e.keyCode === 229;
     if (this.pending?.text && plain && !composingKey && (e.key === 'Tab' || e.key === 'Escape')) {
       if (e.key === 'Escape') {
-        this.reset();
+        this.reset('dismissed');
         return true;
       }
       return this.accept();
@@ -151,19 +184,25 @@ export class Autocomplete {
       return false;
     }
     const text = p.text;
-    this.reset();
+    this.reset(null);
     this.inserting = true;
+    let ok = false;
     try {
-      if (!insertAtCaret(text)) return false;
+      ok = insertAtCaret(text);
     } finally {
       this.inserting = false;
     }
+    this.observe(p, ok ? 'accepted' : 'ignored');
+    if (!ok) return false;
     this.stats.accepted++;
     return true;
   }
 
-  /** Close the box and cancel the timer and any running request. */
-  reset(): void {
+  /**
+   * Close the box and cancel the timer and any running request. A shown suggestion closed this way
+   * counts as `outcome` for the training record (null: the caller reports it).
+   */
+  reset(outcome: FeedbackOutcome | null = 'ignored'): void {
     window.clearTimeout(this.timer);
     this.timer = 0;
     const p = this.pending;
@@ -173,6 +212,39 @@ export class Autocomplete {
       this.stats.cancels++;
     }
     this.hide();
+    if (p?.text && outcome) this.observe(p, outcome);
+  }
+
+  // ------------------------------------------------------------ feedback
+
+  /** Watch what happens at a closed suggestion's place (only while the session records). */
+  private observe(p: Pending, outcome: FeedbackOutcome): void {
+    this.endObservation();
+    // dictionary suggestions are not the model's: nothing to record
+    if (!p.id || p.local || !p.provider.recording?.() || !p.provider.feedback) return;
+    this.observed = { p, outcome, timer: window.setTimeout(() => this.endObservation(), OBSERVE_MS) };
+  }
+
+  /** Report the watched suggestion: kept or undone when accepted, else what was written instead. */
+  private endObservation(): void {
+    const o = this.observed;
+    if (!o) return;
+    this.observed = null;
+    window.clearTimeout(o.timer);
+    const { p, outcome } = o;
+    const now = paraTextAt(p.ctx.addr);
+    const written = now === null ? null : followupOf(p.ctx.para, now, p.ctx.offset);
+    const fb: CompletionFeedback = { outcome, shown: p.text };
+    if (outcome === 'accepted') {
+      fb.kept = written !== null && written.startsWith(p.text);
+      fb.undone = written === '';
+    } else if (written !== null) {
+      fb.followup = headChars(written, FEEDBACK_MAX_FOLLOWUP);
+      fb.typedMatch = commonStart(written, p.text);
+    }
+    if (!p.provider.recording?.()) return;
+    p.provider.feedback?.(p.id!, fb);
+    this.stats.feedback++;
   }
 
   private schedule(): void {
@@ -194,13 +266,13 @@ export class Autocomplete {
     const after = ctx.suffix[0];
     if (after && /[\p{L}\p{N}]/u.test(after) && /[\p{L}\p{N}]$/u.test(line)) return;
 
-    const p: Pending = { ctx, cancel: null, text: '', local: false };
+    const p: Pending = { ctx, provider, cancel: null, text: '', local: false };
     this.pending = p;
     this.stats.requests++;
     const req = { prefix: ctx.prefix, suffix: ctx.suffix };
     let raw = '';
     let ended = false;
-    const cancel = provider.request(
+    const call = provider.request(
       req,
       (text, src) => {
         raw = text;
@@ -215,7 +287,8 @@ export class Autocomplete {
         this.update(p, cleanCompletion(raw, req.prefix, req.suffix), true);
       },
     );
-    if (!ended) p.cancel = cancel;
+    p.id = call.id;
+    if (!ended) p.cancel = () => call.cancel();
   }
 
   /** New text for request `p`; `final` when the stream ended (an empty result closes the box). */
@@ -230,9 +303,12 @@ export class Autocomplete {
       if (final) this.reset();
       return;
     }
-    if (!p.text) this.stats.shown++;
+    if (!p.text) {
+      this.stats.shown++;
+      this.endObservation(); // a new suggestion: the previous one's watch ends here
+    }
     p.text = text;
-    this.show(text, p.local);
+    this.show(text, p.local, !p.local && Boolean(p.provider.recording?.()));
   }
 
   /** The caret, its paragraph and the editor state are still those of the request. */
@@ -250,7 +326,7 @@ export class Autocomplete {
 
   // ------------------------------------------------------------------ box
 
-  private show(text: string, local: boolean): void {
+  private show(text: string, local: boolean, recording: boolean): void {
     const host = scrollContent();
     if (!host) return;
     if (!this.box) {
@@ -264,7 +340,7 @@ export class Autocomplete {
     }
     (this.box.firstElementChild as HTMLElement).textContent = text;
     // suggestions from the host PC's word dictionary (no model reachable) say so
-    (this.box.lastElementChild as HTMLElement).textContent = local ? '단어 추천 · Tab 넣기 · Esc 닫기' : 'Tab 넣기 · Esc 닫기';
+    (this.box.lastElementChild as HTMLElement).textContent = (local ? '단어 추천 · ' : '') + 'Tab 넣기 · Esc 닫기' + (recording ? ' · 기록 중' : '');
     this.box.classList.toggle('rc-suggest-local', local);
     this.box.hidden = false;
     this.place();

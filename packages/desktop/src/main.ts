@@ -51,6 +51,7 @@ import {
   relayConfig,
   RelayServer,
   startHost,
+  TrainStore,
   type HostSession,
   type LlmFetch,
   type RelayState,
@@ -1115,6 +1116,16 @@ async function runRelay(args: string[]): Promise<void> {
       return;
     }
   }
+  // training record of suggestion choices (--train-db, docs/autocomplete.md 10): relative to the exe's folder
+  const train =
+    c.train && llm
+      ? TrainStore.open(isAbsolute(c.train.path) ? c.train.path : join(appExeDir() ?? process.cwd(), c.train.path), { retentionDays: c.train.retentionDays, maxMb: c.train.maxMb, log })
+      : null;
+  if (c.train && llm && !train) llog('error', 'train db could not be opened; suggestion choices are not recorded');
+  if (train) {
+    log(`train db ${train.path}, keep ${c.train!.retentionDays} days, at most ${c.train!.maxMb} MB`);
+    app.on('will-quit', () => train.close());
+  }
   const trust: TrustConfig = c.manifestUrl !== undefined ? { manifestUrl: c.manifestUrl, allowHttp: TRUST.allowHttp } : TRUST;
   const relay = new RelayServer({
     port: c.port,
@@ -1130,6 +1141,7 @@ async function runRelay(args: string[]): Promise<void> {
     allowClients: c.allowClients,
     maxSessionsPerHost: c.maxSessionsPerHost,
     llm,
+    train,
     log,
   });
   try {
@@ -1158,6 +1170,8 @@ async function runRelay(args: string[]): Promise<void> {
     setInterval(() => {
       const line = llm.summary();
       if (line) log(line);
+      const t = train?.summary();
+      if (t) log(t);
     }, 60_000).unref?.();
     setInterval(() => {
       if (!llmState.startsWith('켜짐')) check(); // the model server may come up later
@@ -1172,6 +1186,7 @@ async function runRelay(args: string[]): Promise<void> {
         { label: `등록 포트 ${c.port}, 세션 포트 ${c.ports.from}-${c.ports.to}`, enabled: false },
         { label: `업데이트 제공: ${relay.exeOffered ? '예(검증됨)' : '아니요(검증 서버 확인 전)'}`, enabled: false },
         { label: `자동완성(모델 서버): ${llmState}`, enabled: false },
+        { label: `학습 기록: ${train ? '켜짐(호스트가 허용한 공동편집만)' : '꺼짐'}`, enabled: false },
         { type: 'separator' },
         ...(list.length
           ? list.map((s) => ({ label: `포트 ${s.port} — 호스트 ${s.hostIp}${s.connected ? '' : ' (연결 끊김)'}, 참여자 ${s.participants}명`, enabled: false }))
@@ -1183,7 +1198,10 @@ async function runRelay(args: string[]): Promise<void> {
           click: () => {
             const n = relay.list().length;
             if (n && dialog.showMessageBoxSync({ type: 'question', title, message: `진행 중인 공동편집 ${n}개의 다른 망 참여자 연결이 끊깁니다.`, buttons: ['끄기', '취소'], defaultId: 1, cancelId: 1 }) !== 0) return;
-            void relay.close().finally(() => app.exit(0));
+            void relay.close().finally(() => {
+              train?.close(); // app.exit skips will-quit
+              app.exit(0);
+            });
           },
         },
       ]),

@@ -244,6 +244,15 @@
   - **검증**: 실제 Electron 45.7.0(Linux, `--ozone-platform=headless`)을 참여자(`http://192.168.x.x`)와 호스트(`127.0.0.1`)로 띄웠습니다. 두 경우 모두 설치 글꼴이 감지되었고(2711개) 본문에 그 글꼴로 그려졌습니다. 이름이 한글인 시험 글꼴(`시험울릉도M`/`SihumWulM`)도 같았습니다. 이전 방식은 참여자에서 감지 자체가 되지 않았습니다. 단위 테스트 `tests/unit/fonts.test.ts`.
   - 화면 없는 Electron에서는 창 크기가 0이라 첫 쪽을 그리지 못합니다. 자동화할 때는 CDP로 뷰포트를 지정합니다.
 
+## 12-1. 모양 복사 (Alt+C, 0.8.2)
+
+`format-copy.ts`가 `edit:format-copy`·`edit:format-paste`를 `beforeCommand`에서 가로챈다(Alt+C, 도구 상자, 오른쪽 단추 메뉴 모두 `CommandDispatcher.dispatchWithResult`를 지남). `rhwp-adapter.ts`가 쓰는 InputHandler 내부(업그레이드 때 다시 확인):
+
+- `ih.copyFormatAtCursor()`(private): 커서 위치의 글자·문단·셀 모양을 `ih.formatCopyState = {charProps, paraProps, cellProps?}`에 넣는다(`fontId` 처리 포함).
+- `ih.formatCopyState`: 업스트림의 `hasCopiedFormat()`과 메뉴의 `canExecuteFormatPaste`가 읽는다. 우리는 적용 뒤 다시 채워 "계속 기억"한다(업스트림은 한 번 붙이면 `null`).
+- `ih.performFormatPaste()`: 글자 블록은 `applyCharPropsToRange`·`applyParaPropsToRange`, F5 셀 블록은 `applyCopiedCellPropsToSelection`(snapshot 작업, 중첩 표 셀은 미지원). 모두 `executeOperation`을 지나므로 잠금 게이트·기록·되돌리기가 그대로다. 적용되면 `formatCopyState`가 `null`이 된다(적용 여부 판단에 씀).
+- `ih.cursor.isInCellSelectionMode()`, `hasSelection()`, `getPosition().parentParaIndex`(셀 안), `ModalDialog`(`@/ui/dialog`, 창 바탕).
+
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 
 2026-12-14에 개발용 WASM(LTO 끔)과 `tests/e2e/coedit.e2e.ts`(chrome-headless-shell 159, 호스트와 참여자 3명)로 확인한 결과입니다.

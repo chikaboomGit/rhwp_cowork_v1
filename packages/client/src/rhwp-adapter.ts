@@ -13,6 +13,7 @@ import { CommandDispatcher } from '@/command/dispatcher';
 import { CanvasView } from '@/view/canvas-view';
 import { AutosaveManager } from '@/recovery/autosave-manager';
 import { LocalFontsModal } from '@/ui/local-fonts-modal';
+import { ModalDialog } from '@/ui/dialog';
 import {
   changedLocalFontNames,
   detectLocalFonts,
@@ -481,6 +482,17 @@ export function paraText(doc: Any, a: ParaAddr): string {
   return textOf(doc.getTextInCellByPath(sec, ppi, path, 0, len));
 }
 
+/** The text of paragraph `a` now, or null when it cannot be read (gone, header / footer). */
+export function paraTextAt(a: ParaAddr): string | null {
+  const doc = mainDoc();
+  if (!doc || isHfAddr(a)) return null;
+  try {
+    return paraText(doc, a);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Texts of the open document's paragraphs, for the host's word dictionary (docs/autocomplete.md 9):
  * body paragraphs of every section and the paragraphs of tables in them (not nested deeper, not
@@ -618,6 +630,76 @@ export function caretContext(maxBefore: number, maxAfter: number): CaretContext 
     return { addr, offset, para, prefix: tailChars(prefix, maxBefore), suffix: headChars(suffix, maxAfter) };
   } catch {
     return null;
+  }
+}
+
+// ------------------------------------------------------- format copy (Alt+C)
+// "모양 복사" like Hangul (docs/모양-복사-계획.md): upstream copies silently and forgets the format after
+// one paste; format-copy.ts keeps it and asks what to copy. These use InputHandler internals
+// (copyFormatAtCursor, formatCopyState, performFormatPaste; docs/rhwp-internals.md).
+
+/** rhwp's modal dialog base, for dialogs of our own (format-copy.ts). */
+export { ModalDialog };
+
+/** A copied format: character / paragraph properties, and the cell's when copied in a table cell. */
+export interface CopiedFormat {
+  charProps: Record<string, unknown>;
+  paraProps: Record<string, unknown>;
+  cellProps?: Record<string, unknown>;
+}
+
+const cloneFormat = (f: CopiedFormat): CopiedFormat => JSON.parse(JSON.stringify(f)) as CopiedFormat;
+
+/** The format at the caret (all of it; the caller keeps what was chosen), or null. */
+export function formatAtCaret(): CopiedFormat | null {
+  const ih = studio?.ih as Any;
+  if (!ih?.copyFormatAtCursor) return null;
+  try {
+    ih.copyFormatAtCursor();
+    const f = ih.formatCopyState as CopiedFormat | null;
+    return f ? cloneFormat(f) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What upstream knows as copied (its paste command and menu state read it). */
+export function setCopiedFormat(f: CopiedFormat | null): void {
+  const ih = studio?.ih as Any;
+  if (ih) ih.formatCopyState = f ? cloneFormat(f) : null;
+}
+
+/**
+ * Apply `f` to the block (text block: character / paragraph properties; F5 cell block: cell
+ * properties) through upstream's paste path (executeOperation: locks, capture, undo). The format
+ * stays copied afterwards. False when nothing was applied.
+ */
+export function applyCopiedFormat(f: CopiedFormat): boolean {
+  const ih = studio?.ih as Any;
+  if (!ih?.performFormatPaste) return false;
+  ih.formatCopyState = cloneFormat(f);
+  try {
+    ih.performFormatPaste();
+    return ih.formatCopyState === null; // upstream forgets it once applied
+  } finally {
+    ih.formatCopyState = cloneFormat(f);
+  }
+}
+
+/** The kind of block selected: text, an F5 cell block, or none. */
+export function blockKind(): 'text' | 'cells' | null {
+  const cur = (studio?.ih as Any)?.cursor;
+  if (!cur) return null;
+  if (cur.isInCellSelectionMode?.()) return 'cells';
+  return cur.hasSelection?.() ? 'text' : null;
+}
+
+/** The caret is in a table cell. */
+export function caretInCell(): boolean {
+  try {
+    return (studio?.ih as Any)?.cursor?.getPosition?.().parentParaIndex !== undefined;
+  } catch {
+    return false;
   }
 }
 

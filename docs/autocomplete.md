@@ -202,3 +202,34 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
   - `tests/unit/local-suggest.test.ts`: 어절과 이어짐, 새로 쓴 부분, 커서 주변, 사전(완성, 이어짐, 다시 세지 않음, 문턱, 읽기 전용 동시 열기, 정리), hub(모델 없음 → 사전, 모델 우선, 모델 실패 → 같은 요청에 사전, `bad-request`는 대체 안 함, 시드는 호스트만, DRM은 배우지 않음)
   - e2e 직접 연결: 쉬면서 쓴 글을 배워 "보고드" → "립니다"를 "단어 추천"으로 보여 주고, Tab이 모두에게 반영됨. 시드 읽기는 본문과 표 셀을 포함함. `--relay`는 모델이 우선이고 그대로 통과함.
   - 패키지 Electron의 `node:sqlite`: wine에서 손으로 확인했다(Node 24.23, SQLite 3.54.1). `electron-crypto-check`에 사전 점검을 더했다(다음 빌드부터).
+
+## 10. 추천 선택의 학습용 기록 (B단계, 2026-12-16)
+
+계획은 `docs/자동완성-학습-수집-계획.md` 3.1~3.3이다. 사용자 결정(권장안): 중계 서버의 `--train-db`와 호스트의 세션별 허용이 **둘 다** 켜질 때만 기록하고, DRM 문서는 빼고, 로그에는 글을 남기지 않는다.
+
+- **편집기** (`autocomplete.ts`)
+  - 보인 추천이 닫힐 때의 결과를 정한다: Tab은 `accepted`, Esc는 `dismissed`, 그 밖(다른 키, 클릭, 커서 이동)은 `ignored`.
+  - 그 자리를 최대 10초(`OBSERVE_MS`) 지켜본다. 문단을 떠나거나 다음 추천이 뜨면 더 일찍 끝난다.
+  - 끝나면 `completeFeedback{id, outcome, shown, followup?, kept?, undone?, typedMatch?}`를 보낸다.
+    - `followup`: 요청 때 문단과 지금 문단을 비교해 캐럿 자리에 새로 들어간 글(`followupOf`, 최대 120자)
+    - `kept`/`undone`: 받은 글이 남았는지 / 문단이 원래대로 돌아갔는지(Ctrl+Z)
+    - `typedMatch`: 직접 친 글이 추천과 앞에서 몇 자 같은지
+  - 세션이 기록 중일 때만(`{t:'train', on:true}`) 보낸다. 단어 사전 추천은 보내지 않는다. 기록 중이면 상자에 "기록 중"이 나온다.
+- **호스트 hub** (`hub.ts`)
+  - `{t:'train', offered, on}`을 알린다. `offered`는 중계 서버가 `train: true`를 알렸고 DRM 문서가 아닐 때다.
+  - 허용은 호스트만 바꾼다(`trainConsent`, 공유 패널 스위치, 세션마다, 처음에는 꺼짐).
+  - 모델이 답한 요청만 1분 동안 기억하고, 사용자별로 분당 60건까지 받는다.
+  - 사용자는 `sha256(세션 소금:id)` 앞 12자로만 보낸다(`TUN_LLM_FEEDBACK`).
+- **중계 서버** (`relay-server.ts`, `train-store.ts`)
+  - 자기가 답한 요청의 문맥·원래 출력·모델·시간을 1분 동안 기억한다.
+  - 피드백의 `shown`이 자기 출력을 `cleanCompletion`한 결과의 앞부분일 때만 한 줄을 쓴다. 그래서 호스트가 아무 글이나 기록하게 할 수 없다. 같은 요청에는 한 번만 쓴다.
+  - SQLite(WAL, 1초마다 묶어 씀)의 `events` 표와 `v_events` 뷰에 쓴다(스키마는 계획 3.3과 같음, `prompt_version = PROMPT_VERSION`). 세션은 무작위 꼬리표다.
+  - 보관 기간(`--train-retention-days`, 기본 180)과 크기 상한(`--train-max-mb`, 기본 2048)을 넘으면 오래된 것부터 지운다.
+  - 1분 요약 로그에 모델별 수락률을 남긴다(글 없음). 트레이에 "학습 기록"이 보인다.
+- **설정**: `--train-db <파일>`(exe 폴더 기준 상대 경로, `--vllm-url` 필요, `rhwp-cowork.json`의 `trainDb`), `--train-retention-days`, `--train-max-mb`.
+- **검증**
+  - `autocomplete.test.ts` "training record":
+    - 형식 검사, `followupOf`, 설정, 저장소(읽기 전용 동시 열기, 보관 기간 삭제)
+    - 끝에서 끝: 허용 전에는 기록 없음, 허용 뒤 `ignored`와 `accepted` 한 줄씩. 중계 서버가 만들지 않은 글, 두 번째 보고, 모르는 id는 쓰지 않음. 허용을 끄면 멈춤. DRM 문서는 제공하지 않음. 로그에 글이 없음
+  - e2e `--relay`: 허용하면 모든 편집기가 "기록 중"이 되고, Tab과 Esc가 각각 `accepted`(`kept=1`)와 `dismissed` 줄이 된다.
+- **C단계(남음)**: `scripts/export-training.mjs`로 KTO/DPO/SFT JSONL을 만들고, Unsloth 운영 문서를 쓴다.
