@@ -180,7 +180,10 @@ test('starting the new version, waiting for the old one, skip and the first-run 
     delete process.env.PORTABLE_EXECUTABLE_FILE;
     assert.equal(s.spawned.length, 1);
     assert.equal(s.spawned[0]!.cmd, r.path);
-    assert.deepEqual(s.spawned[0]!.args, [link, '--after-update', '4242'], 'same arguments, one --after-update');
+    assert.deepEqual(s.spawned[0]!.args, ['--after-update', '4242', link], 'same arguments, one --after-update, the link last');
+    // Electron (Windows) ends an exe at once when anything follows a URL-like argument
+    assert.equal(await launchUpdate(s.deps, r.path, ['http://10.0.0.5:7801/j/x', '--relay-x', 'C:\\d\\a.hwp', 'http://other'], 1), true);
+    assert.deepEqual(s.spawned[1]!.args, ['--after-update', '1', '--relay-x', 'C:\\d\\a.hwp', 'http://10.0.0.5:7801/j/x']);
     assert.equal(s.spawned[0]!.detached, true);
     assert.equal(s.spawned[0]!.env.PORTABLE_EXECUTABLE_FILE, undefined, 'the new launcher sets its own');
     assert.equal(await launchUpdate(s.deps, join(s.root, 'missing.exe'), [], 1), false, 'failed start: the old program keeps running');

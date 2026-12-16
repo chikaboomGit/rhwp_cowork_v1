@@ -12,7 +12,7 @@ import { COMPLETE_MAX_PREFIX, CURSOR_MARK, fromBase64Url, type ServerMsg } from 
 import { startHost } from '../../packages/server/src/index.ts';
 import { LlmGateway, llmBaseUrl, type LlmFetch, type LogLevel } from '../../packages/server/src/llm-gateway.ts';
 import { createLogFile } from '../../packages/server/src/log-file.ts';
-import { batArguments, relayConfig } from '../../packages/server/src/relay-config.ts';
+import { batArguments, electronRefusesArgs, relayConfig, urlLikeArg } from '../../packages/server/src/relay-config.ts';
 import { RelayServer } from '../../packages/server/src/relay-server.ts';
 import { secureSocket } from './helpers/secure-socket.ts';
 
@@ -65,6 +65,8 @@ function within<T>(what: string, p: Promise<T>, ms = 5000): Promise<T> {
 async function fakeVllm() {
   const st = {
     mode: 'normal' as 'normal' | 'hang' | 'error',
+    /** When set, requests without "Bearer <requireKey>" get 401 (a server that needs a key). */
+    requireKey: '',
     pieces: ['회의', ' 결과를', ' 보고드립니다.'],
     bodies: [] as Array<Record<string, unknown>>,
     auth: [] as string[],
@@ -73,6 +75,10 @@ async function fakeVllm() {
   };
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     st.auth.push(String(req.headers.authorization ?? ''));
+    if (st.requireKey && req.headers.authorization !== `Bearer ${st.requireKey}`) {
+      res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"unauthorized"}');
+      return;
+    }
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: [{ id: MODEL }] }));
@@ -177,7 +183,7 @@ test('relay settings: model server, key from the command line or the environment
   assert.equal(llmBaseUrl('https://llm.corp/proxy'), 'https://llm.corp/proxy/v1');
   for (const bad of ['ftp://x', 'x', 'http://u:p@h:1', 'http://h/?a=1']) assert.equal(llmBaseUrl(bad), null, bad);
 
-  const r = relayConfig(['--relay', '--vllm-url', 'http://10.0.0.5:8000', '--vllm-key', KEY, '--vllm-model', MODEL, '--vllm-timeout=5', '--log-level', 'debug', '--log-file', 'logs/relay.log']);
+  const r = relayConfig(['--relay', '--vllm-url=http://10.0.0.5:8000', '--vllm-key', KEY, '--vllm-model', MODEL, '--vllm-timeout=5', '--relay-log-level', 'debug', '--relay-log-file', 'logs/relay.log']);
   assert.ok(r.ok);
   assert.deepEqual(r.config.llm, { url: 'http://10.0.0.5:8000', key: KEY, model: MODEL, timeoutMs: 5000, maxConcurrency: 8, maxPerHost: 4 });
   assert.equal(r.config.logLevel, 'debug');
@@ -198,10 +204,15 @@ test('relay settings: model server, key from the command line or the environment
     ['--vllm-url', 'http://h', '--vllm-timeout', '0'],
     ['--vllm-url', 'http://h', '--vllm-max-concurrency', '100'],
     ['--vllm-key', 'k'],
-    ['--log-level', 'verbose'],
+    ['--relay-log-level', 'verbose'],
     ['--vllm-url'],
   ]) {
     assert.equal(relayConfig(bad).ok, false, bad.join(' '));
+  }
+  // the 0.8.0/0.8.1-dev names were Chromium's own switches too: refused with the new name
+  for (const old of [['--log-level', 'debug'], ['--log-file=relay.log']]) {
+    const o = relayConfig(old);
+    assert.ok(!o.ok && o.error.includes('--relay-log-'), old.join(' '));
   }
 
   // the launcher still starts with plain --relay settings and stays ASCII
@@ -209,6 +220,62 @@ test('relay settings: model server, key from the command line or the environment
   assert.ok(bat.every((b) => b < 0x80));
   const c = relayConfig(batArguments(bat.toString('latin1'))!);
   assert.ok(c.ok && c.config.llm === undefined);
+  // URLs are written with "=" wherever an administrator copies a command line from
+  for (const f of ['packages/desktop/relay/rhwp-cowork-relay.bat', 'docs/사용설명서.md', 'docs/relay-server.md', 'docs/autocomplete.md', 'CLAUDE.md']) {
+    assert.doesNotMatch(readFileSync(join(repo, f), 'utf8'), /--(vllm|manifest)-url\s+[^\s`|]*:/, f);
+  }
+});
+
+// 0.8.1-dev report (2026-12-16): with a key the relay exe "did not start at all" (no process, no log,
+// no dialog). Not the key: Windows Electron ends the exe before any JavaScript when an argument
+// follows a URL-like one (`--vllm-url https://h:8443 --vllm-key k`); with no key the URL was last.
+test('relay with a model server key: Electron argument rule, settings, start and model check', async () => {
+  // what wine showed for the packaged 0.8.0-dev exe (exit code 255 = refused by Electron)
+  for (const a of ['https://haiigw01.fss.or.kr:8443', 'http://x', 'host.example:8443', 'rhwp-cowork://j/x']) assert.ok(urlLikeArg(a), a);
+  for (const a of ['--vllm-url=https://h:8443', 'C:\\logs\\r.log', 'abc123', '7801-7899', 'gemma-4-31b-it', '::1', '10.0.0.5']) assert.ok(!urlLikeArg(a), a);
+  const reported = ['--relay', '--port', '7800', '--ports', '7801-7899', '--vllm-url', 'https://haiigw01.fss.or.kr:8443', '--vllm-model', 'gemma-4-31b-it', '--vllm-key', 'abc123'];
+  assert.ok(electronRefusesArgs(reported), 'the reported command line never reaches our code');
+  assert.ok(!electronRefusesArgs(reported.slice(0, 7)), 'the URL last (no key, no model): starts');
+  assert.ok(electronRefusesArgs(['--relay', '--vllm-url', 'https://h:8443', '--relay-log-level', 'debug']));
+  const fixed = ['--relay', '--port', '7800', '--ports', '7801-7899', '--vllm-url=https://haiigw01.fss.or.kr:8443', '--vllm-model', 'gemma-4-31b-it', '--vllm-key', 'abc123', '--relay-log-level', 'debug'];
+  assert.ok(!electronRefusesArgs(fixed));
+
+  // the settings with a key, from the command line and from the environment
+  const r = relayConfig(fixed);
+  assert.ok(r.ok);
+  assert.deepEqual(r.config.llm, { url: 'https://haiigw01.fss.or.kr:8443', key: 'abc123', model: 'gemma-4-31b-it', timeoutMs: 8000, maxConcurrency: 8, maxPerHost: 4 });
+  const envKey = relayConfig(fixed.filter((a, i) => a !== '--vllm-key' && fixed[i - 1] !== '--vllm-key'), {}, { RHWP_VLLM_KEY: 'abc123' });
+  assert.ok(envKey.ok && envKey.config.llm?.key === 'abc123');
+
+  // and the relay starts with that key: the model check sends it, the relay answers
+  const v = await fakeVllm();
+  v.st.requireKey = 'abc123';
+  const root = mkdtempSync(join(tmpdir(), 'cowork-key-'));
+  const logPath = join(root, 'relay.log');
+  const llog = createLogFile(logPath, { level: 'debug' });
+  const base = await freeRange(2);
+  const c = relayConfig(['--relay', '--port', String(base), `--ports=${base + 1}-${base + 1}`, '--bind', '127.0.0.1', `--vllm-url=${v.url}`, '--vllm-model', MODEL, '--relay-log-level', 'debug'], {}, { RHWP_VLLM_KEY: 'abc123' });
+  assert.ok(c.ok && c.config.llm);
+  const g = new LlmGateway(c.config.llm, nodeFetch, llog);
+  const relay = new RelayServer({ port: c.config.port, ports: c.config.ports, bind: c.config.bind, app: '0.8.2', roots: { edit: root, join: join(repo, 'packages/join-page') }, llm: g, log: (l) => llog('info', l) });
+  try {
+    await within('relay start', relay.start());
+    const check = await within('model check', g.check());
+    assert.ok(check.ok, check.detail);
+    assert.equal(v.st.auth.at(-1), 'Bearer abc123');
+    const ver = await fetch(`http://127.0.0.1:${base}/relay/version`);
+    assert.equal(ver.status, 200);
+    // a wrong key is reported, not fatal
+    const bad = new LlmGateway({ ...c.config.llm, key: 'wrong' }, nodeFetch, llog);
+    const b = await bad.check();
+    assert.ok(!b.ok && b.detail.includes('401'));
+    const text = readFileSync(logPath, 'utf8');
+    assert.ok(text.includes('llm check') && !text.includes('abc123') && !text.includes('wrong'), 'the log has no key');
+  } finally {
+    await relay.close();
+    await v.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('log file: levels, rotation', () => {

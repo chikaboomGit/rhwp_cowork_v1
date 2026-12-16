@@ -96,15 +96,18 @@
 
 ```
 rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
-    --vllm-url https://<모델 서버>:8000  (http도 됨. 다른 PC면 https 권장, 6절. /v1은 붙여도 되고 안 붙여도 됨)
+    --vllm-url=https://<모델 서버>:8000  (= 로 붙여 씀, 아래. http도 됨. 다른 PC면 https 권장, 6절. /v1은 붙여도 되고 안 붙여도 됨)
     [--vllm-key <키> | 환경 변수 RHWP_VLLM_KEY] [--vllm-model <이름>]  (없으면 /v1/models의 첫 모델)
     [--vllm-timeout 8] [--vllm-max-concurrency 8]
-    [--log-file <경로>] [--log-level error|info|debug]
+    [--relay-log-file <경로>] [--relay-log-level error|info|debug]
 ```
 
+- **주소는 `--vllm-url=https://…`처럼 `=`로 붙여 쓴다**(`--manifest-url=`도 같음). Windows의 Electron은 URL처럼 보이는 인자(`https://…`, `호스트:포트`) 뒤에 다른 인자가 하나라도 오면 우리 코드가 돌기 전에 exe를 끝낸다(CVE-2018-1000006 대책, 종료 코드 255). 창도, 로그도, 오류 창도 없다. 0.8.1-dev에서 "키를 주면 시작하지 않음"으로 보고된 것이 이것이다(2026-12-16): 키가 없을 때는 주소가 마지막 인자였을 뿐이다. `relay-config.ts`의 `electronRefusesArgs`가 같은 규칙이고, `npm run relay`는 이런 인자에 경고를 낸다. 업데이트 뒤 새 exe를 띄울 때도 링크를 마지막에 둔다(`launchUpdate`).
+- 로그 옵션은 0.8.2부터 `--relay-log-file`, `--relay-log-level`이다. 예전 이름 `--log-file`, `--log-level`은 Chromium의 같은 이름 스위치와 겹쳐(`--log-file=`은 `ELECTRON_ENABLE_LOGGING`이 있으면 Chromium이 그 파일에 씀) 바꿨고, 예전 이름을 쓰면 새 이름을 알려 주며 시작하지 않는다.
+- 시작 중 예외(설정 오류 포함)는 `relay.log`에 `ERROR relay start failed: …`로 남기고 오류 창을 띄운 뒤 끝난다. 시작한 뒤의 예외는 로그에만 남기고 계속 돈다.
 - `rhwp-cowork.json`의 `relayServer`에도 `vllmUrl`, `vllmModel`, `vllmTimeout`, `vllmMaxConcurrency`, `logFile`, `logLevel`을 둘 수 있다. **키는 설정 파일에서 읽지 않는다.**
 - 명령줄 인자는 같은 PC의 다른 프로세스가 볼 수 있다. 그래서 bat은 `set RHWP_VLLM_KEY=` 줄로 키를 넘기게 해 두었다(bat 파일 자체는 평문이다).
-- 로그 파일은 기본이 `userData/relay.log`다. `--log-file`이 상대 경로면 exe 폴더 기준이다. 5MB마다 `.1`~`.3`으로 돌린다. 줄 형식은 `[ISO 시각] LEVEL 내용`이다.
+- 로그 파일은 기본이 `userData/relay.log`다. `--relay-log-file`이 상대 경로면 exe 폴더 기준이다. 5MB마다 `.1`~`.3`으로 돌린다. 줄 형식은 `[ISO 시각] LEVEL 내용`이다.
   - `error`: 모델 서버 확인 실패, 요청의 HTTP 오류, 시간 초과, 실패
   - `info`(기본): 위에 더해 기존 중계 기록(등록, 거절, 차단, 포트 반납), 시작 설정(주소, 모델, `key set (N chars)`), 모델 확인 결과, `busy` 거절, 1분 요약(요청 수, ok·취소·시간 초과·오류, 평균 첫 토큰 시간)
   - `debug`: 위에 더해 요청마다 한 줄(id, 호스트 포트, 앞뒤 글자 수, 첫 토큰 시간, 전체 시간, 출력 글자 수, finish)
@@ -120,7 +123,7 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
   |---|---|
   | 편집기 ↔ 호스트 | 링크 키 종단 간 암호(`docs/lan-encryption.md`) |
   | 호스트 ↔ 중계 서버 터널 | 연결마다 X25519 키 교환 + ChaCha20-Poly1305(`docs/relay-server.md` 3.3). 망 도청은 막고, 중계 서버인 척하는 공격은 막지 못함(키 고정 없음, A안) |
-  | 중계 서버 ↔ 모델 서버 | 코드 변경 없음. 모델 서버를 https로 열고 `--vllm-url https://<모델 서버>:<포트>`로 준다. 같은 PC면 망을 지나지 않는다 |
+  | 중계 서버 ↔ 모델 서버 | 코드 변경 없음. 모델 서버를 https로 열고 `--vllm-url=https://<모델 서버>:<포트>`로 준다. 같은 PC면 망을 지나지 않는다 |
 
   - 중계 서버는 프롬프트를 직접 만들기 때문에 글을 평문으로 다룬다. 끝에서 끝 암호화는 아니다.
   - https 모델 서버는 설정 검사가 받는 것만 코드로 확인했다. 실제 TLS 연결(사내 인증서를 Windows 저장소가 믿는지)은 미확인이다.
@@ -137,7 +140,7 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
 | `packages/server/src/llm-gateway.ts` (새) | 모델 서버 확인, 스트리밍, 취소, 시간 초과, 동시 요청 제한, 수준별 로그, 1분 요약 |
 | `packages/server/src/log-file.ts` (새) | 수준별 로그 파일과 크기별 교체 |
 | `packages/server/src/relay-server.ts`, `relay-client.ts`, `hub.ts`, `index.ts` | 터널 LLM 프레임, `LlmUpstream`(`RelayLink`), hub의 참여자당 요청과 가용성 알림 |
-| `packages/server/src/relay-config.ts`, `relay-cli.ts` | `--vllm-*`, `--log-file`, `--log-level`, `RHWP_VLLM_KEY` |
+| `packages/server/src/relay-config.ts`, `relay-cli.ts` | `--vllm-*`, `--relay-log-file`, `--relay-log-level`, `RHWP_VLLM_KEY`, `electronRefusesArgs` |
 | `packages/desktop/src/main.ts`, `relay/rhwp-cowork-relay.bat` | 중계 모드의 게이트웨이(`net.fetch`), 로그 파일, 트레이 표시, bat 안내 |
 | `packages/client/src/autocomplete.ts` (새), `rhwp-adapter.ts`, `hwp-keymap.ts`, `session.ts`, `share-panel.ts`, `main.ts`, `cowork.css` | 상태 기계, 상자, 키, 캐럿 문맥, 넣기, WebSocket 제공자, 켜고 끄기 |
 | `packages/protocol/src/relay.ts`, `packages/server/src/tunnel-cipher.ts` (새, 2026-12-16) | 터널 암호(키 교환 hello, 봉인), 터널 버전 2 |

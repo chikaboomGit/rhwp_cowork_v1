@@ -69,8 +69,12 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   pause, and any key cancels the request up to the model. The relay reads this context (not end to end); the tunnel itself
   is encrypted (user decision 2026-12-16, tunnel v2, `tunnel-cipher.ts`: per-connection X25519 + HKDF from `node:crypto`,
   ChaCha20-Poly1305 from `@noble/ciphers` over whole tunnel frames, no pinned relay key), and the model server is reached
-  over https (`--vllm-url https://...`).
-  Relay logging: `--log-file`, `--log-level error|info|debug`; never log document text, suggestions or keys.
+  over https (`--vllm-url=https://...`).
+  Relay logging: `--relay-log-file`, `--relay-log-level error|info|debug` (not `--log-*`: Chromium switches); never log
+  document text, suggestions or keys. Start failures go to relay.log and an error dialog, never a silent exit.
+- Windows Electron ends the exe before any JS (exit code 255, no window, no log) when any argument follows a URL-like
+  one (`https://h`, `h.corp:8443`): write URL values as `--flag=https://...`, keep a link the last argument when
+  spawning the exe (`launchUpdate`), and check new command lines with `electronRefusesArgs` (`relay-config.ts`).
 - Trust server for hash lists (manifests): `https://otmgt.fss.or.kr/rhwp/manifests/<version>.json` (user decision 2026-12-15;
   default in `site-defaults.json`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
   exe hash) for the administrator to take in and upload. Desktop updates (`updater.ts`) download from the relay, check against the
@@ -116,7 +120,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - New HwpDocument methods after an rhwp upgrade: classify them in `packages/client/src/op-catalog.ts` (unknown mutations fall back to
   class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
 - Dev host: `npm run host -- <doc.hwp> [--relay 127.0.0.1:7800]` (serves `packages/client/dist`, prints host and invite URLs).
-- Dev relay: `npm run relay -- [--port 7800] [--ports 7801-7899] [--vllm-url http://h:8000] [--log-level debug]` (serves `packages/client/dist` without a hash list).
+- Dev relay: `npm run relay -- [--port 7800] [--ports 7801-7899] [--vllm-url=http://h:8000] [--relay-log-level debug]` (serves `packages/client/dist` without a hash list).
 - `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json` and copies `rhwp-cowork-relay.bat`;
   its last step (`electron-crypto-check.sh`) checks direct and relayed encrypted joins inside the packaged Electron.
 - A local Node 24 may live in the git-ignored `.tools/node/bin` (survives reboots, unlike temp dirs).

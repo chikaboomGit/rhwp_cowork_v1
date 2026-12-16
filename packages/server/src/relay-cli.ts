@@ -2,8 +2,8 @@
 //
 //   npm run relay -- [--port 7800] [--ports 7801-7899] [--bind 0.0.0.0] [--allow-hosts ...]
 //        [--allow-clients ...] [--max-sessions-per-host 3] [--version-policy same]
-//        [--manifest-url https://...] [--editor dir] [--join dir] [--app version]
-//        [--vllm-url http://h:8000 [--vllm-key k | env RHWP_VLLM_KEY] [--vllm-model m]] [--log-file f] [--log-level debug]
+//        [--manifest-url=https://...] [--editor dir] [--join dir] [--app version]
+//        [--vllm-url=http://h:8000 [--vllm-key k | env RHWP_VLLM_KEY] [--vllm-model m]] [--relay-log-file f] [--relay-log-level debug]
 // Serves packages/client/dist and packages/join-page without a hash list (development run).
 
 import { readFileSync } from 'node:fs';
@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { LlmGateway, maskKey, type LevelLog, type LlmFetch } from './llm-gateway.ts';
 import { createLogFile } from './log-file.ts';
 import { makeFetchText, ManifestSource } from './manifest-source.ts';
-import { relayConfig, relayFlags } from './relay-config.ts';
+import { electronRefusesArgs, relayConfig, relayFlags } from './relay-config.ts';
 import { RelayServer } from './relay-server.ts';
 
 const repo = resolve(import.meta.dirname, '../../..');
@@ -24,6 +24,9 @@ const r = relayConfig(args, {}, process.env);
 if (!r.ok || relayFlags(args).error) {
   console.error(r.ok ? relayFlags(args).error : r.error);
   process.exit(2);
+}
+if (electronRefusesArgs(args)) {
+  console.warn('warning: rhwp-cowork.exe would not start with these arguments (a URL followed by more arguments); write URLs as --vllm-url=https://...');
 }
 const app = value('--app') ?? (JSON.parse(readFileSync(join(repo, 'packages/desktop/package.json'), 'utf8')) as { version: string }).version;
 const c = r.config;

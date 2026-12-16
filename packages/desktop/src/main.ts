@@ -18,7 +18,7 @@
 //   ... --after-update <pid>             started by an update: wait for the old program to end first
 
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import {
   app,
@@ -1029,19 +1029,54 @@ function registerIpc(): void {
 
 // ------------------------------------------------------ relay server mode
 
+const RELAY_TITLE = 'rhwp 공동편집 중계 서버';
+/** The relay's log file once known (the default place until then); relayStarted: the tray is up. */
+let relayLogPath: string | null = null;
+let relayStarted = false;
+
+/** One ERROR line in the relay log, written directly (also before the log is set up); never throws. */
+function relayLogError(line: string): string {
+  const path = relayLogPath ?? join(app.getPath('userData'), 'relay.log');
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, `[${new Date().toISOString()}] ERROR ${line}\n`);
+  } catch {
+    /* the dialog still says why */
+  }
+  return path;
+}
+
+/** The relay could not start: say why in the log and in a dialog, then end (never a silent exit). */
+async function relayStartFailed(err: unknown): Promise<void> {
+  const e = err as Error;
+  const why = e?.stack ?? String(err);
+  const path = relayLogError(`relay start failed: ${why}`);
+  try {
+    await app.whenReady();
+    dialog.showMessageBoxSync({ type: 'error', title: RELAY_TITLE, message: '중계 서버를 시작하지 못했습니다.', detail: `${e?.message ?? String(err)}\n\n자세한 내용: ${path}` });
+  } finally {
+    app.exit(1);
+  }
+}
+
 /** rhwp-cowork.exe --relay ...: the relay server, with a tray icon and no window (docs/relay-server.md). */
 async function runRelay(args: string[]): Promise<void> {
+  // errors outside the start (a callback, a timer): logged, the relay keeps running
+  process.on('uncaughtException', (err) => (relayStarted ? relayLogError(`uncaught: ${err.stack ?? err}`) : void relayStartFailed(err)));
+  process.on('unhandledRejection', (err) => (relayStarted ? relayLogError(`unhandled: ${(err as Error)?.stack ?? err}`) : void relayStartFailed(err)));
   await app.whenReady();
-  const title = 'rhwp 공동편집 중계 서버';
+  const title = RELAY_TITLE;
   const r = relayConfig(args, settings.relayServer ?? {}, process.env);
   if (!r.ok) {
-    dialog.showMessageBoxSync({ type: 'error', title, message: '중계 서버 설정이 올바르지 않습니다.', detail: `${r.error}\n\nrhwp-cowork-relay.bat의 숫자나 rhwp-cowork.json의 relayServer를 확인하세요.` });
+    const path = relayLogError(`relay settings: ${r.error}`);
+    dialog.showMessageBoxSync({ type: 'error', title, message: '중계 서버 설정이 올바르지 않습니다.', detail: `${r.error}\n\nrhwp-cowork-relay.bat이나 rhwp-cowork.json의 relayServer를 확인하세요.\n(기록: ${path})` });
     app.exit(2);
     return;
   }
   const c = r.config;
-  // --log-file: relative to the exe's folder; default relay.log in the app data folder
+  // --relay-log-file: relative to the exe's folder; default relay.log in the app data folder
   const logPath = c.logFile ? (isAbsolute(c.logFile) ? c.logFile : join(appExeDir() ?? process.cwd(), c.logFile)) : join(app.getPath('userData'), 'relay.log');
+  relayLogPath = logPath;
   const llog = createLogFile(logPath, { level: c.logLevel, echo: (l) => console.log(l) });
   const log = (line: string) => llog('info', line);
   // autocomplete: the relay asks the model server for hosts (--vllm-url); the key is never logged
@@ -1058,6 +1093,7 @@ async function runRelay(args: string[]): Promise<void> {
       manifest = null;
     }
     if (!manifest) {
+      llog('error', 'relay start failed: asset-manifest.json missing or not for this version');
       dialog.showMessageBoxSync({ type: 'error', title, message: '중계 서버를 시작하지 못했습니다.', detail: '프로그램 안의 파일 목록(asset-manifest.json)이 없거나 버전이 맞지 않습니다. 프로그램을 다시 받으세요.' });
       app.exit(1);
       return;
@@ -1084,6 +1120,7 @@ async function runRelay(args: string[]): Promise<void> {
     await relay.start();
   } catch (err) {
     const e = err as NodeJS.ErrnoException;
+    llog('error', `relay start failed: ${e.code ?? ''} ${e.message ?? e}`);
     dialog.showMessageBoxSync({
       type: 'error',
       title,
@@ -1139,6 +1176,7 @@ async function runRelay(args: string[]): Promise<void> {
   relay.watch(refresh);
   setInterval(refresh, 10_000).unref?.();
   refresh();
+  relayStarted = true;
 }
 
 /** rhwp-cowork.exe --check-trust: can this PC fetch its version's manifest from the trust server? */
@@ -1193,7 +1231,7 @@ if (launch.t === 'firewall') {
     .then((code) => app.exit(code), () => app.exit(1));
 } else if (launch.t === 'relay') {
   // no single-instance lock: a relay and a host may run on the same PC
-  void runRelay(launch.args);
+  runRelay(launch.args).catch(relayStartFailed);
 } else if (launch.t === 'check-trust') {
   void checkTrust().then((code) => app.exit(code), () => app.exit(1));
 } else {

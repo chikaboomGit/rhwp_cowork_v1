@@ -79,10 +79,10 @@
 
 ### 3.5 포트와 공격 방어 (`relay-server.ts`, `relay-config.ts`)
 
-- **명령줄**: `--relay [--port 7800] [--ports 7801-7899] [--bind] [--max-sessions-per-host 3] [--allow-hosts CIDR,…] [--allow-clients CIDR,…] [--manifest-url]`. `rhwp-cowork.json`의 `relayServer`에도 같은 항목을 둘 수 있고, 명령줄이 우선한다.
+- **명령줄**: `--relay [--port 7800] [--ports 7801-7899] [--bind] [--max-sessions-per-host 3] [--allow-hosts CIDR,…] [--allow-clients CIDR,…] [--manifest-url=https://…]`. `rhwp-cowork.json`의 `relayServer`에도 같은 항목을 둘 수 있고, 명령줄이 우선한다. URL 값은 `=`로 붙여 쓴다: Windows Electron은 URL 같은 인자 뒤에 인자가 더 있으면 JS가 돌기 전에 exe를 끝낸다(종료 코드 255, 창·로그 없음, `electronRefusesArgs`, `docs/autocomplete.md` 5절).
 - **등록 포트**: `/tunnel` WebSocket만 받는다. 등록은 10초 안에 해야 하고, IP별 분당 5회, IP별 세션 3개, 전체는 범위 크기까지다. 터널 메시지는 256MB가 상한이고, 20초 ping으로 끊긴 터널을 정리한다.
 - **세션 포트**: 헤더 8KB(넘으면 431), 헤더 시간 10초, 요청 30초, keep-alive 5초, GET·POST만 받는다. IP별 동시 연결 20개, 포트별 200개, API는 IP별 분당 120회이고, 30초 ping으로 끊긴 연결을 정리한다.
-- **로그**: 기본 `userData/relay.log`(`--log-file`로 바꿈, 5MB마다 3개까지 교체, `--log-level error|info|debug`)에 등록, 거절, 차단, 포트 반납과 자동완성 요청 기록(크기·시간·결과)만 남긴다. 내용·쿠키·키·문서 글·추천 글은 남기지 않는다.
+- **로그**: 기본 `userData/relay.log`(`--relay-log-file`로 바꿈, 5MB마다 3개까지 교체, `--relay-log-level error|info|debug`; 예전 `--log-file`/`--log-level`은 Chromium 스위치와 겹쳐 거절)에 등록, 거절, 차단, 포트 반납과 자동완성 요청 기록(크기·시간·결과)만 남긴다. 내용·쿠키·키·문서 글·추천 글은 남기지 않는다.
 
 ### 3.6 해시 목록과 신뢰 서버 (`asset-manifest.ts`, `manifest-source.ts`)
 
@@ -115,7 +115,7 @@
 
 ### 3.8 남는 위험
 
-- 자동완성을 켜면(`--vllm-url`) 커서 주변 글과 추천 글을 중계 서버와 모델 서버가 읽는다. 편집 내용과 달리 종단 간 암호가 아니다. 터널은 암호화되고, 모델 서버 연결은 `--vllm-url https://…`로 주면 TLS가 된다(`docs/autocomplete.md` 6절).
+- 자동완성을 켜면(`--vllm-url`) 커서 주변 글과 추천 글을 중계 서버와 모델 서버가 읽는다. 편집 내용과 달리 종단 간 암호가 아니다. 터널은 암호화되고, 모델 서버 연결은 `--vllm-url=https://…`로 주면 TLS가 된다(`docs/autocomplete.md` 6절).
 - 터널 암호는 중계 서버가 누구인지 확인하지 않는다. 망 중간에서 중계 서버인 척하는 공격은 막지 못한다(3.3).
 
 - WebSocket 안의 내용(문서, 편집)은 종단 간 암호라서 중계 서버가 검사할 수 없다. 악의적인 호스트는 자기 세션 참여자에게 이상한 문서를 보낼 수 있다. 다만 그 문서를 여는 편집기는 중계 서버의 확인된 코드다. 메일로 받은 HWP와 같은 수준의 위험이다.

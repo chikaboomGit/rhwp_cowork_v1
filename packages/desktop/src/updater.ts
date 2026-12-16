@@ -10,6 +10,7 @@ import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, stat
 import { basename, join } from 'node:path';
 import { APP_VERSION_RE, compareVersions } from '../../protocol/src/index.ts';
 import type { ManifestSource } from '../../server/src/manifest-source.ts';
+import { urlLikeArg } from '../../server/src/relay-config.ts';
 
 export interface StreamResponse {
   status: number;
@@ -224,8 +225,10 @@ export async function prepareUpdate(deps: UpdaterDeps, relayOrigin: string, vers
 export const AFTER_UPDATE = '--after-update';
 
 /**
- * Start the new exe with this program's arguments plus `--after-update <pid>` (it waits for this
- * process to end before taking the single-instance lock). Resolves false when it could not start.
+ * Start the new exe with `--after-update <pid>` (it waits for this process to end before taking the
+ * single-instance lock) plus this program's arguments. A link goes last: Electron ends an exe at once
+ * when anything follows a URL-like argument (electronRefusesArgs), and only the first link is kept.
+ * Resolves false when it could not start.
  */
 export function launchUpdate(deps: Pick<UpdaterDeps, 'spawn'>, path: string, args: string[], pid: number): Promise<boolean> {
   const spawn = deps.spawn;
@@ -236,10 +239,12 @@ export function launchUpdate(deps: Pick<UpdaterDeps, 'spawn'>, path: string, arg
   delete env.PORTABLE_EXECUTABLE_DIR;
   delete env.PORTABLE_EXECUTABLE_APP_FILENAME;
   const clean = args.filter((a, i) => a !== AFTER_UPDATE && args[i - 1] !== AFTER_UPDATE);
+  const link = clean.find(urlLikeArg);
+  const ordered = [AFTER_UPDATE, String(pid), ...clean.filter((a) => !urlLikeArg(a)), ...(link ? [link] : [])];
   return new Promise((done) => {
     let child: SpawnedProcess;
     try {
-      child = spawn(path, [...clean, AFTER_UPDATE, String(pid)], { detached: true, stdio: 'ignore', env });
+      child = spawn(path, ordered, { detached: true, stdio: 'ignore', env });
     } catch {
       done(false);
       return;

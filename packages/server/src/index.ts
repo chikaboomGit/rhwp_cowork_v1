@@ -21,7 +21,7 @@ export { RelayClient, RelayLink, parseRelayAddress, type LlmUpstream, type Relay
 export { LlmGateway, llmBaseUrl, maskKey, type LevelLog, type LlmConfig, type LlmFetch, type LogLevel } from './llm-gateway.ts';
 export { createLogFile } from './log-file.ts';
 export { RelayServer } from './relay-server.ts';
-export { relayConfig, type RelayConfig } from './relay-config.ts';
+export { electronRefusesArgs, relayConfig, urlLikeArg, type RelayConfig } from './relay-config.ts';
 export { ManifestSource, makeFetchText, manifestUrlOf, type TrustConfig } from './manifest-source.ts';
 export { parseManifest, buildManifest, type Manifest } from './asset-manifest.ts';
 

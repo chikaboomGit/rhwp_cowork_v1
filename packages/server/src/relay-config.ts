@@ -1,9 +1,13 @@
 // Relay server settings (docs/relay-server.md) from the command line and the settings file.
 //   rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899] [--bind 0.0.0.0] [--version-policy same]
 //                   [--max-sessions-per-host 3] [--allow-hosts 10.1.0.0/16,...] [--allow-clients ...]
-//                   [--manifest-url https://...]
-//                   [--vllm-url http://10.0.0.5:8000] [--vllm-key <key>] [--vllm-model <name>]
-//                   [--vllm-timeout 8] [--vllm-max-concurrency 8] [--log-file <path>] [--log-level info]
+//                   [--manifest-url=https://...]
+//                   [--vllm-url=http://10.0.0.5:8000] [--vllm-key <key>] [--vllm-model <name>]
+//                   [--vllm-timeout 8] [--vllm-max-concurrency 8] [--relay-log-file <path>] [--relay-log-level info]
+// URL values go after `=` (`--vllm-url=https://...`): on Windows Electron ends the exe before any of
+// our code runs (exit code 255, no window, no log) when any argument follows one that looks like a
+// URL (electronRefusesArgs). The log flags carry `relay-` so they are not Chromium's --log-file /
+// --log-level (the old names are refused with a hint).
 // The same keys may sit in rhwp-cowork.json under "relayServer" (port, ports, bind, versionPolicy,
 // maxSessionsPerHost, allowHosts, allowClients, manifestUrl, vllmUrl, vllmModel, vllmTimeout,
 // vllmMaxConcurrency, logFile, logLevel); the command line wins. The model server's key is taken
@@ -53,9 +57,11 @@ const FLAGS = [
   '--vllm-model',
   '--vllm-timeout',
   '--vllm-max-concurrency',
-  '--log-file',
-  '--log-level',
+  '--relay-log-file',
+  '--relay-log-level',
 ] as const;
+/** Flags of 0.8.0/0.8.1-dev, refused so a launcher written for them does not silently log elsewhere. */
+const RENAMED: Record<string, Flag> = { '--log-file': '--relay-log-file', '--log-level': '--relay-log-level' };
 type Flag = (typeof FLAGS)[number];
 
 /** Values of the relay flags in `args` (`--flag value` or `--flag=value`); other arguments are ignored. */
@@ -65,6 +71,8 @@ export function relayFlags(args: readonly string[]): { values: Partial<Record<Fl
     const a = args[i]!;
     const eq = a.indexOf('=');
     const name = (eq > 0 ? a.slice(0, eq) : a) as Flag;
+    const renamed = RENAMED[name];
+    if (renamed) return { values, error: `${name}: 이름이 ${renamed}(으)로 바뀌었습니다(Chromium의 같은 이름 옵션과 겹치지 않게).` };
     if (!FLAGS.includes(name)) continue;
     const v = eq > 0 ? a.slice(eq + 1) : args[i + 1];
     if (v === undefined || (eq < 0 && v.startsWith('--'))) return { values, error: `${name}: 값이 없습니다.` };
@@ -134,9 +142,9 @@ export function relayConfig(
     return { ok: false, error: '--vllm-key와 --vllm-model은 --vllm-url과 함께 써야 합니다.' };
   }
 
-  const logLevel = pick('--log-level', 'logLevel') ?? 'info';
-  if (logLevel !== 'error' && logLevel !== 'info' && logLevel !== 'debug') return { ok: false, error: `--log-level ${logLevel}: error, info, debug 중 하나여야 합니다.` };
-  const logFile = pick('--log-file', 'logFile') ?? '';
+  const logLevel = pick('--relay-log-level', 'logLevel') ?? 'info';
+  if (logLevel !== 'error' && logLevel !== 'info' && logLevel !== 'debug') return { ok: false, error: `--relay-log-level ${logLevel}: error, info, debug 중 하나여야 합니다.` };
+  const logFile = pick('--relay-log-file', 'logFile') ?? '';
 
   return {
     ok: true,
@@ -154,6 +162,26 @@ export function relayConfig(
       logLevel,
     },
   };
+}
+
+/**
+ * Electron's own check on Windows (CVE-2018-1000006, electron/shell/app/command_line_args.cc): an
+ * argument "looks like a URL" when it has a ':' after at least two characters starting with a letter
+ * and no blank (`https://h`, `h.corp:8443`; not `C:\dir`, not `--vllm-url=https://h`).
+ */
+export function urlLikeArg(a: string): boolean {
+  const i = a.indexOf(':');
+  if (i < 2) return false;
+  const scheme = a.slice(0, i);
+  return /^[A-Za-z]/.test(scheme) && !/\s/.test(scheme);
+}
+
+/**
+ * True when Electron would end the exe at once (exit code 255, before any JavaScript: no window,
+ * no log): some argument follows a URL-like one. So a URL, if any, must be the last argument.
+ */
+export function electronRefusesArgs(args: readonly string[]): boolean {
+  return args.slice(0, -1).some(urlLikeArg);
 }
 
 /** Arguments of the start line in rhwp-cowork-relay.bat ("start "" "%~dp0rhwp-cowork.exe" --relay ..."). */

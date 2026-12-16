@@ -1,4 +1,4 @@
-// Relay server log file (rhwp-cowork.exe --relay, --log-file / --log-level): one line per event with
+// Relay server log file (rhwp-cowork.exe --relay, --relay-log-file / --relay-log-level): one line per event with
 // an ISO time and the level, appended; when the file passes `maxBytes` it moves to <file>.1 (older
 // ones to .2 .. .<keep>). Writing never throws: a log problem must not stop the relay.
 
