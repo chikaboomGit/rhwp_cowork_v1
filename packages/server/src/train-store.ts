@@ -15,6 +15,20 @@ import type { FeedbackOutcome } from '../../protocol/src/index.ts';
 
 const DAY = 86_400_000;
 
+/**
+ * Scores of one shown suggestion (schema 3, 0.8.4; JSON array `scores` aligned with `candidates`):
+ * k 'm' a model sample / 'v' a short variant of one, s samples agreeing on its first word, p geometric
+ * mean token probability and q its least likely token's (when the model server gave log
+ * probabilities), f the sample's finish reason.
+ */
+export interface CandidateScore {
+  k: 'm' | 'v';
+  s: number;
+  p?: number;
+  q?: number;
+  f?: string;
+}
+
 export interface TrainRow {
   ts: number;
   session: string;
@@ -36,6 +50,9 @@ export interface TrainRow {
   /** Several suggestions were offered (relay's own ranking, top first) and `shown` was number `rank`. */
   candidates?: string[];
   rank?: number;
+  /** Their scores (same order) and how many samples the model gave (schema 3). */
+  scores?: CandidateScore[];
+  samples?: number;
 }
 
 export interface TrainStoreOptions {
@@ -110,15 +127,18 @@ export class TrainStore {
     const cols = new Set((db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).map((c) => c.name));
     if (!cols.has('candidates')) db.exec('ALTER TABLE events ADD COLUMN candidates TEXT');
     if (!cols.has('rank')) db.exec('ALTER TABLE events ADD COLUMN rank INTEGER');
+    // schema 3 (0.8.4): scores of the offered suggestions (JSON, CandidateScore) and the samples drawn
+    if (!cols.has('scores')) db.exec('ALTER TABLE events ADD COLUMN scores TEXT');
+    if (!cols.has('samples')) db.exec('ALTER TABLE events ADD COLUMN samples INTEGER');
     db.exec(`
       DROP VIEW IF EXISTS v_events;
       CREATE VIEW v_events AS
         SELECT id, ts, session, user, model, prompt_version, prefix, suffix, raw, shown, outcome,
-               kept, undone, typed_match, followup, first_ms, total_ms, finish, candidates, rank FROM events;
-      INSERT OR REPLACE INTO meta VALUES ('schema', '2');
+               kept, undone, typed_match, followup, first_ms, total_ms, finish, candidates, rank, scores, samples FROM events;
+      INSERT OR REPLACE INTO meta VALUES ('schema', '3');
     `);
     this.insert = db.prepare(`INSERT INTO events (ts, session, user, model, prompt_version, prefix, suffix, raw, shown, outcome,
-      kept, undone, typed_match, followup, first_ms, total_ms, finish, candidates, rank) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      kept, undone, typed_match, followup, first_ms, total_ms, finish, candidates, rank, scores, samples) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     this.prune();
     this.timer = setInterval(() => this.flush(), 1000);
     this.timer.unref?.();
@@ -143,7 +163,7 @@ export class TrainStore {
       this.db.exec('BEGIN');
       try {
         for (const r of rows) {
-          this.insert.run(r.ts, r.session, r.user, r.model, r.promptVersion, r.prefix, r.suffix, r.raw, r.shown, r.outcome, b(r.kept), b(r.undone), r.typedMatch ?? null, r.followup ?? null, r.firstMs ?? null, r.totalMs ?? null, r.finish ?? null, r.candidates ? JSON.stringify(r.candidates) : null, r.rank ?? null);
+          this.insert.run(r.ts, r.session, r.user, r.model, r.promptVersion, r.prefix, r.suffix, r.raw, r.shown, r.outcome, b(r.kept), b(r.undone), r.typedMatch ?? null, r.followup ?? null, r.firstMs ?? null, r.totalMs ?? null, r.finish ?? null, r.candidates ? JSON.stringify(r.candidates) : null, r.rank ?? null, r.scores ? JSON.stringify(r.scores) : null, r.samples ?? null);
         }
         this.db.exec('COMMIT');
       } catch (err) {

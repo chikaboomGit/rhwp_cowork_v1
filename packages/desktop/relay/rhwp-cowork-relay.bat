@@ -9,6 +9,9 @@ rem (no window, no log) when anything follows the address: Windows Electron refu
 rem (https keeps the text private on the way to the model server; http also works)
 rem and put the model server key on the set line below (it is not shown in the process list
 rem like a --vllm-key argument would be). Leave it empty when the server needs no key.
+rem Suggestions (docs/autocomplete.md 13): --vllm-n 8 samples per request (more: more different
+rem suggestions, more GPU load). --vllm-logprobs on (only if the model server supports it) lets
+rem --suggest-min-prob / --suggest-floor-prob set quality bars; without bars scores are only recorded.
 rem --relay-log-level debug writes one line per request into the log (sizes and times, never text).
 rem --relay-log-file D:\logs\relay.log puts the log elsewhere (default: tray menu, log folder).
 set RHWP_VLLM_KEY=

@@ -13,6 +13,12 @@ export const COMPLETE_MAX_OUTPUT = 80;
 export const COMPLETE_MIN_PREFIX = 2;
 /** Suggestions offered at once (↑/↓ to choose, user request 2026-12-16): model samples and dictionary words. */
 export const COMPLETE_CANDIDATES = 5;
+/** At least this many suggestions when there are any (model, then short variants, then the dictionary; user decision 2026-12-16). */
+export const COMPLETE_MIN_SHOWN = 3;
+/** Suggestions that stream while the model writes; the others appear whole once scored (docs/autocomplete.md 13). */
+export const COMPLETE_STREAM_SLOTS = 3;
+/** Most continuations sampled per request (relay --vllm-n). */
+export const COMPLETE_MAX_SAMPLES = 10;
 /** Where the caret is in the prompt. */
 export const CURSOR_MARK = '⟨커서⟩';
 
@@ -75,17 +81,36 @@ export function buildCompletionMessages(ctx: CompletionContext): ChatMessage[] {
   return [{ role: 'user', content: rules.join('\n') }];
 }
 
+/** Sampling of a request (relay settings --vllm-n, --vllm-temperature, ..., docs/autocomplete.md 13). */
+export interface SamplingOptions {
+  /** Continuations sampled in one request (vLLM `n`, 1..COMPLETE_MAX_SAMPLES). */
+  n?: number;
+  temperature?: number;
+  topP?: number;
+  /** vLLM `min_p`: drops tokens below this share of the likeliest one (0 = off). */
+  minP?: number;
+  /** Ask for the log probability of each generated token (quality scores, scoreSamples). */
+  logprobs?: boolean;
+}
+
 /**
  * Request body for an OpenAI-compatible /v1/chat/completions (vLLM). With `n` > 1 the model samples
- * that many continuations in one request (streamed with their choice index); they are sampled a
- * little warmer so they differ, and the ones it gives most often go first (rankCompletions).
+ * that many continuations in one request (streamed with their choice index); by default they are
+ * sampled a little warmer so they differ (temperature 0.7, top_p 0.95; one sample: 0.2 / 0.9).
+ * A number for `s` is `n` (older callers).
  */
-export function completionRequestBody(model: string, ctx: CompletionContext, maxTokens = 64, n = 1): Record<string, unknown> {
+export function completionRequestBody(model: string, ctx: CompletionContext, maxTokens = 64, s: SamplingOptions | number = {}): Record<string, unknown> {
+  const o: SamplingOptions = typeof s === 'number' ? { n: s } : s;
+  const n = Math.max(1, Math.min(COMPLETE_MAX_SAMPLES, Math.floor(o.n ?? 1)));
   return {
     model,
     messages: buildCompletionMessages(ctx),
     stream: true,
-    ...(n > 1 ? { n, temperature: 0.7, top_p: 0.95 } : { temperature: 0.2, top_p: 0.9 }),
+    ...(n > 1 ? { n } : {}),
+    temperature: o.temperature ?? (n > 1 ? 0.7 : 0.2),
+    top_p: o.topP ?? (n > 1 ? 0.95 : 0.9),
+    ...(o.minP ? { min_p: o.minP } : {}),
+    ...(o.logprobs ? { logprobs: true } : {}),
     max_tokens: maxTokens,
     stop: ['\n'],
   };
@@ -132,6 +157,8 @@ export interface ChoiceDelta {
   text: string;
   /** This choice ended. */
   finish?: string;
+  /** Log probabilities of the tokens in this event (when asked for: `logprobs`). */
+  lp?: number[];
 }
 
 /**
@@ -151,12 +178,19 @@ export function parseStreamChoices(data: string): { deltas: ChoiceDelta[]; done:
   if (!Array.isArray(choices)) return null;
   const deltas: ChoiceDelta[] = [];
   for (const raw of choices) {
-    const c = raw as { index?: unknown; delta?: { content?: unknown }; text?: unknown; finish_reason?: unknown } | null;
+    const c = raw as { index?: unknown; delta?: { content?: unknown }; text?: unknown; finish_reason?: unknown; logprobs?: { content?: unknown } | null } | null;
     if (!c || typeof c !== 'object') continue;
     const i = Number.isInteger(c.index) && (c.index as number) >= 0 ? (c.index as number) : 0;
     const text = typeof c.delta?.content === 'string' ? c.delta.content : typeof c.text === 'string' ? c.text : '';
     const finish = typeof c.finish_reason === 'string' ? c.finish_reason : undefined;
-    deltas.push(finish ? { i, text, finish } : { i, text });
+    const d: ChoiceDelta = { i, text };
+    if (finish) d.finish = finish;
+    const content = c.logprobs?.content;
+    if (Array.isArray(content)) {
+      const lp = content.map((t) => (t as { logprob?: unknown } | null)?.logprob).filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x <= 0);
+      if (lp.length) d.lp = lp;
+    }
+    deltas.push(d);
   }
   return { deltas, done: false };
 }
@@ -326,6 +360,206 @@ export function rankCompletions(raws: readonly string[], prefix: string, suffix:
   const list = [...seen.entries()];
   if (!opts.partial) list.sort((a, b) => b[1].n - a[1].n || a[1].first - b[1].first);
   return list.slice(0, COMPLETE_CANDIDATES).map(([t]) => t);
+}
+
+// ------------------------------------------------- picking suggestions (0.8.4)
+//
+// docs/autocomplete.md 13 (user decisions 2026-12-16): the relay samples n continuations and picks
+// what the editor shows. At least COMPLETE_MIN_SHOWN when there are any (count first), beyond that
+// only those over the quality bar (quality first), at most COMPLETE_CANDIDATES. Suggestions that
+// already streamed stay. Missing ones are filled with short variants here, then from the host's
+// dictionary (hub). Scores: agreement among the samples (same first word) and, when the model
+// server gives them, token probabilities.
+
+/** One sampled continuation as the relay received it. */
+export interface Sample {
+  raw: string;
+  /** finish_reason of this choice ('stop', 'length'), when it ended normally. */
+  finish?: string;
+  /** Sum, count and minimum of its tokens' log probabilities (when asked for). */
+  lpSum?: number;
+  lpN?: number;
+  lpMin?: number;
+}
+
+export interface Suggestion {
+  text: string;
+  /** 'model': a sample; 'variant': the start of one, only to fill up to COMPLETE_MIN_SHOWN. */
+  kind: 'model' | 'variant';
+  /** The sample it comes from. */
+  sample: number;
+  /** Samples whose suggestion starts with the same word (agreement among the n). */
+  support: number;
+  /** Geometric mean probability of the sample's tokens (0..1), when log probabilities came. */
+  prob?: number;
+  /** Probability of its least likely token. */
+  minProb?: number;
+  finish?: string;
+}
+
+export interface PickOptions {
+  /** Samples whose suggestions streamed to the editor: they stay (never pushed out). */
+  streamed?: readonly number[];
+  /** At most (default COMPLETE_CANDIDATES) / at least when possible (default COMPLETE_MIN_SHOWN). */
+  max?: number;
+  min?: number;
+  /** Quality bar for places beyond `min`; unset = none (every distinct sample, up to `max`). */
+  minSupport?: number;
+  minProb?: number;
+}
+
+const BRACKETS: ReadonlyArray<readonly [string, string]> = [
+  ['(', ')'],
+  ['[', ']'],
+  ['「', '」'],
+  ['『', '』'],
+  ['“', '”'],
+  ['‘', '’'],
+  ['《', '》'],
+  ['〈', '〉'],
+];
+
+/**
+ * Rules on a whole (finished) suggestion: a phrase the model repeated right after itself is kept
+ * once, an opening bracket or quote that never closes is cut off with what follows it, and an
+ * output that hit the token limit (`finish` 'length') ends at its last sentence end or word.
+ */
+export function tidyCompletion(text: string, finish?: string): string {
+  let s = text;
+  const rep = /(\S[^]{2,}?)(?:\s*\1)+/u.exec(s);
+  // a repeated unit of letters (not "1,000,000")
+  if (rep && codePoints(rep[1]!.replace(/[^\p{L}]/gu, '')) >= 2) s = s.slice(0, rep.index + rep[1]!.length);
+  let cut = -1;
+  for (const [open, close] of BRACKETS) {
+    const stack: number[] = [];
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === open && open !== close) stack.push(i);
+      else if (s[i] === close) stack.pop();
+    }
+    if (stack.length && (cut < 0 || stack[0]! < cut)) cut = stack[0]!;
+  }
+  if (cut >= 0) s = s.slice(0, cut);
+  if (finish === 'length' && !/[.?!。]$/.test(s.trimEnd())) {
+    const t = s.trimEnd();
+    let end = -1;
+    for (let i = t.length - 1; i > 0; i--) {
+      if ('.?!。'.includes(t[i]!) && /\s/.test(t[i + 1] ?? '')) {
+        end = i + 1;
+        break;
+      }
+    }
+    s = end > 0 ? t.slice(0, end) : t.lastIndexOf(' ') > 0 ? t.slice(0, t.lastIndexOf(' ')) : '';
+  }
+  s = s.trimEnd();
+  return WORD_CHAR.test(s) ? s : '';
+}
+
+/** First word of a suggestion without trailing punctuation (agreement among samples). */
+export function firstWord(text: string): string {
+  return (text.trim().split(/\s+/)[0] ?? '').replace(/[^\p{L}\p{N}]+$/u, '');
+}
+
+/** Connective endings and punctuation after which the start of a suggestion stands on its own. */
+const VARIANT_CUT = /(?:[.?!。,，]|(?:며|으나|는데|지만|하고|하여|되어|었고|였고|았고))(?=\s)/gu;
+
+/**
+ * The start of a long suggestion up to its first clause or sentence end ("검토하였으며, 추가 의견은
+ * …" -> "검토하였으며,"), or null. Used only to fill up to COMPLETE_MIN_SHOWN.
+ */
+export function shortVariant(text: string): string | null {
+  if (codePoints(text.trim()) < 12) return null;
+  for (const m of text.matchAll(VARIANT_CUT)) {
+    const head = text.slice(0, m.index + m[0].length).trimEnd();
+    if (codePoints(head.replace(/\s+/g, '')) < 4) continue;
+    if (head.trim() === text.trim()) return null;
+    return WORD_CHAR.test(head) ? head : null;
+  }
+  return null;
+}
+
+/**
+ * Which samples stream to the editor (COMPLETE_STREAM_SLOTS of them): the first ones whose text
+ * becomes visible (cleaned, while partial) and differs from those already streaming. The relay and
+ * the replay evaluation (scripts/replay-eval.ts) use it alike.
+ */
+export class StreamSlots {
+  /** Model choice index per slot. */
+  readonly order: number[] = [];
+  private readonly slotOf = new Map<number, number>();
+  private readonly ctx: CompletionContext;
+
+  constructor(ctx: CompletionContext) {
+    this.ctx = ctx;
+  }
+
+  slot(i: number): number | undefined {
+    return this.slotOf.get(i);
+  }
+
+  /** Sample `i` (raw texts so far: `raws`) gets a slot if it can; returns the new slot or undefined. */
+  offer(i: number, raws: readonly (string | undefined)[]): number | undefined {
+    if (this.slotOf.has(i) || this.order.length >= COMPLETE_STREAM_SLOTS) return undefined;
+    const partial = (j: number) => cleanCompletion(raws[j] ?? '', this.ctx.prefix, this.ctx.suffix, { partial: true });
+    const t = partial(i);
+    if (!t || this.order.some((j) => partial(j) === t)) return undefined;
+    this.slotOf.set(i, this.order.length);
+    this.order.push(i);
+    return this.order.length - 1;
+  }
+}
+
+/** Each sample's cleaned and tidied suggestion with its scores ('' text: nothing usable). */
+export function scoreSamples(samples: readonly Sample[], prefix: string, suffix: string): Suggestion[] {
+  const out: Suggestion[] = samples.map((s, i) => {
+    const text = typeof s?.raw === 'string' && s.raw ? tidyCompletion(cleanCompletion(s.raw, prefix, suffix), s.finish) : '';
+    const sug: Suggestion = { text, kind: 'model', sample: i, support: 0 };
+    if (s?.lpN && s.lpN > 0 && typeof s.lpSum === 'number') sug.prob = Math.exp(s.lpSum / s.lpN);
+    if (typeof s?.lpMin === 'number') sug.minProb = Math.exp(s.lpMin);
+    if (s?.finish) sug.finish = s.finish;
+    return sug;
+  });
+  const words = new Map<string, number>();
+  for (const o of out) if (o.text) words.set(firstWord(o.text), (words.get(firstWord(o.text)) ?? 0) + 1);
+  for (const o of out) if (o.text) o.support = words.get(firstWord(o.text)) ?? 1;
+  return out;
+}
+
+/** Best first: more samples agree, then likelier, then earlier. */
+function byScore(a: Suggestion, b: Suggestion): number {
+  return b.support - a.support || (b.prob ?? -1) - (a.prob ?? -1) || a.sample - b.sample;
+}
+
+/** The suggestion passes the quality bar of `opts` (no bar: passes). */
+export function passesBar(s: Suggestion, opts: Pick<PickOptions, 'minSupport' | 'minProb'>): boolean {
+  if (opts.minSupport !== undefined && s.support < opts.minSupport) return false;
+  if (opts.minProb !== undefined && (s.prob === undefined || s.prob < opts.minProb)) return false;
+  return true;
+}
+
+/**
+ * What the editor shows, in order: the streamed suggestions (best first), then the best others up
+ * to `min` whatever their scores, then those over the bar up to `max`, then short variants of the
+ * chosen ones while fewer than `min`. Identical texts appear once.
+ */
+export function pickSuggestions(samples: readonly Sample[], prefix: string, suffix: string, opts: PickOptions = {}): Suggestion[] {
+  const max = Math.max(1, Math.min(COMPLETE_CANDIDATES, opts.max ?? COMPLETE_CANDIDATES));
+  const min = Math.max(0, Math.min(max, opts.min ?? COMPLETE_MIN_SHOWN));
+  const scored = scoreSamples(samples, prefix, suffix);
+  const distinct = new Map<string, Suggestion>();
+  for (const s of [...scored].sort(byScore)) if (s.text && !distinct.has(s.text)) distinct.set(s.text, s);
+  const all = [...distinct.values()];
+  const streamed = new Set((opts.streamed ?? []).map((i) => scored[i]?.text).filter(Boolean));
+  const out: Suggestion[] = [];
+  const has = (t: string) => out.some((o) => o.text === t);
+  for (const s of all) if (out.length < max && streamed.has(s.text)) out.push(s);
+  for (const s of all) if (out.length < min && !has(s.text)) out.push(s);
+  for (const s of all) if (out.length < max && !has(s.text) && passesBar(s, opts)) out.push(s);
+  for (const s of [...out]) {
+    if (out.length >= min) break;
+    const v = shortVariant(s.text);
+    if (v && !has(v)) out.push({ ...s, text: v, kind: 'variant' });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- feedback

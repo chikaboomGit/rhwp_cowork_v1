@@ -580,6 +580,26 @@ async function autocompleteThroughRelay(h: Peer, peers: Peer[], model: Awaited<R
   await waitFor('model suggestion everywhere', async () => (await converge(peers)).includes('모델 연동 시험 확인 결과를 보고함.'));
   assert.equal(model.seen.auth, 'Bearer e2e-key', 'the relay sends the key to the model server');
   console.log(`✔ autocomplete through the relay's model server (${model.seen.requests} request(s))`);
+
+  // 0.8.4: the model gives two different suggestions; the host's word dictionary fills the third, marked
+  await h.page.keyboard.press('Enter');
+  for (const piece of ['분기 실적을 ', '보고드립니다. ', '주간 실적을 ', '보고드립니다. ']) {
+    const before = (await ac(h)).stats.requests;
+    await h.page.keyboard.type(piece);
+    await waitFor('request after the pause', async () => (await ac(h)).stats.requests > before);
+    await sleep(200);
+  }
+  await h.page.keyboard.type('월간 실적을 보고드');
+  const filled = await waitFor('three lines, the last from the dictionary', async () => {
+    const l = (await h.page.evaluate(() => [...document.querySelectorAll('#rc-suggest .rc-suggest-text')].map((e) => [e.textContent, e.classList.contains('rc-suggest-word')]))) as Array<[string, boolean]>;
+    return l.length === 3 ? l : false;
+  });
+  assert.deepEqual(filled, [[' 확인 결과를 보고함.', false], [' 추가 의견을 드림.', false], ['립니다', true]]);
+  await h.page.keyboard.press('ArrowDown');
+  await h.page.keyboard.press('ArrowDown');
+  await h.page.keyboard.press('Tab');
+  await waitFor('the dictionary line put in everywhere', async () => (await converge(peers)).includes('월간 실적을 보고드립니다'));
+  console.log('✔ autocomplete: two model suggestions, the third filled from the host PC dictionary (marked), Tab put it in');
 }
 
 /**

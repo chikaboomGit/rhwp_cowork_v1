@@ -83,6 +83,8 @@ async function fakeVllm() {
     pieces: ['회의', ' 결과를', ' 보고드립니다.'],
     /** Texts of choices 1.. (sent whole, when the request asks for n > 1). */
     alts: [] as string[],
+    /** Log probability of every token, sent when the request asks for logprobs (undefined: none). */
+    logprob: undefined as number | undefined,
     bodies: [] as Array<Record<string, unknown>>,
     auth: [] as string[],
     closed: 0,
@@ -117,7 +119,11 @@ async function fakeVllm() {
         if (!res.writableFinished) st.closed++; // the client went away before the end
       });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      const ev = (o: unknown) => res.write(`data: ${JSON.stringify(o)}\n\n`);
+      const wantLp = st.bodies.at(-1)?.logprobs === true && st.logprob !== undefined;
+      const ev = (o: { choices: Array<Record<string, unknown>> }) => {
+        if (wantLp) for (const c of o.choices) if ((c.delta as { content?: string } | undefined)?.content) c.logprobs = { content: [{ token: 'x', logprob: st.logprob }] };
+        res.write(`data: ${JSON.stringify(o)}\n\n`);
+      };
       let i = 0;
       const n = Number(st.bodies.at(-1)?.n ?? 1);
       const alts = st.alts.slice(0, n - 1);
@@ -203,7 +209,7 @@ test('relay settings: model server, key from the command line or the environment
 
   const r = relayConfig(['--relay', '--vllm-url=http://10.0.0.5:8000', '--vllm-key', KEY, '--vllm-model', MODEL, '--vllm-timeout=5', '--relay-log-level', 'debug', '--relay-log-file', 'logs/relay.log']);
   assert.ok(r.ok);
-  assert.deepEqual(r.config.llm, { url: 'http://10.0.0.5:8000', key: KEY, model: MODEL, timeoutMs: 5000, maxConcurrency: 8, maxPerHost: 4 });
+  assert.deepEqual(r.config.llm, { url: 'http://10.0.0.5:8000', key: KEY, model: MODEL, timeoutMs: 5000, maxConcurrency: 8, maxPerHost: 4, candidates: 8 });
   assert.equal(r.config.logLevel, 'debug');
   assert.equal(r.config.logFile, 'logs/relay.log');
 
@@ -261,7 +267,7 @@ test('relay with a model server key: Electron argument rule, settings, start and
   // the settings with a key, from the command line and from the environment
   const r = relayConfig(fixed);
   assert.ok(r.ok);
-  assert.deepEqual(r.config.llm, { url: 'https://haiigw01.fss.or.kr:8443', key: 'abc123', model: 'gemma-4-31b-it', timeoutMs: 8000, maxConcurrency: 8, maxPerHost: 4 });
+  assert.deepEqual(r.config.llm, { url: 'https://haiigw01.fss.or.kr:8443', key: 'abc123', model: 'gemma-4-31b-it', timeoutMs: 8000, maxConcurrency: 8, maxPerHost: 4, candidates: 8 });
   const envKey = relayConfig(fixed.filter((a, i) => a !== '--vllm-key' && fixed[i - 1] !== '--vllm-key'), {}, { RHWP_VLLM_KEY: 'abc123' });
   assert.ok(envKey.ok && envKey.config.llm?.key === 'abc123');
 
@@ -619,13 +625,16 @@ test('training record end to end: only with the host consent, the relay checks w
     a.s.send({ t: 'completeFeedback', id: 'c4', outcome: 'accepted', shown, kept: true, undone: false });
     await waitFor('second row', () => rows().length === 2);
     assert.deepEqual(rows().map((x) => x.outcome), ['ignored', 'accepted']);
-    assert.equal(rows()[1]!.candidates, null, 'one suggestion: no list');
+    assert.deepEqual(JSON.parse(String(rows()[1]!.candidates)), [shown], 'the list shown (one suggestion)');
+    assert.deepEqual(JSON.parse(String(rows()[1]!.scores)), [{ k: 'm', s: 1, f: 'stop' }], 'its scores (no log probabilities asked for)');
 
     // several suggestions (vLLM n): the editor took the second; the row keeps its rank and the list
     v.st.alts = ['검토 의견을 정리함.'];
     await a.ask('c6', '2026년 정기 회의');
-    assert.equal(v.st.bodies.at(-1)!.n, 5, 'five samples asked for');
-    assert.equal(a.of('completeChunk', 'c6').filter((m) => m.i === 1).map((m) => m.text).join(''), '검토 의견을 정리함.');
+    assert.equal(v.st.bodies.at(-1)!.n, 8, 'eight samples asked for (--vllm-n default)');
+    // slots follow the order text becomes visible: sample 0 starts with an echo ("회의"), so the other streams first
+    assert.equal(a.of('completeChunk', 'c6').filter((m) => !m.i).map((m) => m.text).join(''), '검토 의견을 정리함.');
+    assert.deepEqual(a.of('completeEnd', 'c6')[0]!.final, [shown, '검토 의견을 정리함.'], 'the final list: best first (same support: sample order)');
     a.s.send({ t: 'completeFeedback', id: 'c6', outcome: 'accepted', shown: '검토 의견을 정리함.', rank: 1, offered: 2, kept: true, undone: false });
     await waitFor('third row', () => rows().length === 3);
     const r2 = rows()[2]!;
@@ -667,3 +676,78 @@ test('training record end to end: only with the host consent, the relay checks w
 function cleanShown(raw: string, prefix: string): string {
   return cleanCompletion(raw, prefix, '');
 }
+
+test('suggestion pick through the relay (0.8.4): floor for automatic requests, Ctrl+Space, the dictionary fills up to three', async () => {
+  const v = await fakeVllm();
+  const root = mkdtempSync(join(tmpdir(), 'cowork-pick-'));
+  const relayLog: string[] = [];
+  const g = new LlmGateway({ url: v.url, model: MODEL, timeoutMs: 5000, logprobs: true, suggest: { floorProb: 0.5 } }, nodeFetch, (_l, line) => relayLog.push(line));
+  const relayBase = await freeRange(2);
+  const relay = new RelayServer({ port: relayBase, ports: { from: relayBase + 1, to: relayBase + 1 }, bind: '127.0.0.1', app: '0.8.4', roots: { edit: join(root, 'edit'), join: join(repo, 'packages/join-page') }, llm: g, log: (l) => relayLog.push(l) });
+  let host: Awaited<ReturnType<typeof startHost>> | null = null;
+  let sock: { ws: { terminate(): void } } | null = null;
+  try {
+    mkdirSync(join(root, 'edit'));
+    writeFileSync(join(root, 'edit', 'index.html'), 'x');
+    await relay.start();
+    const docPath = join(root, '보고서.hwp');
+    writeFileSync(docPath, new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 5]));
+    host = await startHost({ docPath, sessionsRoot: join(root, 'sessions'), editorDir: join(root, 'edit'), joinDir: join(repo, 'packages/join-page'), port: 0, bind: '127.0.0.1', appVersion: '0.8.4', relay: `127.0.0.1:${relayBase}` });
+    host.hub.setLocal(
+      { suggest: () => '', suggestions: () => ['단어 하나', '단어 둘', '단어 셋'], learnTyping() {}, learnTexts: () => 0, forget() {} },
+      { learn: false },
+    );
+    const base = `http://127.0.0.1:${host.port}`;
+    const { token, key } = host.auth.inviteInfo();
+    const res = await fetch(`${base}/api/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, name: '김민수' }) });
+    const cookie = (res.headers.get('set-cookie') ?? '').split(';')[0]!;
+    const s = secureSocket(`ws://127.0.0.1:${host.port}/ws`, { cookie, origin: base }, fromBase64Url(key)!);
+    sock = s;
+    await within('model offered', s.until(() => s.texts.find((m) => m.t === 'llm' && m.source === 'model')));
+    const of = <T extends ServerMsg['t']>(t: T, id?: string) => s.texts.filter((m): m is Extract<ServerMsg, { t: T }> => m.t === t && (id === undefined || (m as { id?: string }).id === id));
+    const ask = async (id: string, explicit = false) => {
+      await sleep(200);
+      s.send({ t: 'complete', id, prefix: '2026년 정기 회의', suffix: '', ...(explicit ? { explicit: true } : {}) });
+      await within('answer', s.until(() => of('completeEnd', id)[0]));
+      return { chunks: of('completeChunk', id), end: of('completeEnd', id)[0]! };
+    };
+
+    // automatic request, every sample under the floor (p = 0.3 < 0.5): nothing streams, nothing shown, no fill
+    v.st.logprob = Math.log(0.3);
+    let r = await ask('a1');
+    assert.equal(v.st.bodies.at(-1)!.logprobs, true, 'log probabilities asked for');
+    assert.equal(r.chunks.length, 0, 'held back while under the floor');
+    assert.deepEqual(r.end, { t: 'completeEnd', id: 'a1', ok: true, final: [] });
+
+    // Ctrl+Space: no floor; one model suggestion, the dictionary fills up to three (marked)
+    r = await ask('a2', true);
+    assert.equal(v.st.bodies.at(-1)!.n, 8);
+    assert.ok(r.chunks.length > 0, 'streams');
+    assert.deepEqual(r.end.final, [' 결과를 보고드립니다.', '단어 하나', '단어 둘']);
+    assert.deepEqual(r.end.local, [1, 2]);
+
+    // automatic again, now over the floor (p = 0.9): shown, filled the same way
+    v.st.logprob = Math.log(0.9);
+    r = await ask('a3');
+    assert.ok(r.chunks.length > 0);
+    assert.deepEqual(r.end.final, [' 결과를 보고드립니다.', '단어 하나', '단어 둘']);
+
+    // three different model suggestions: no dictionary lines
+    v.st.alts = ['검토 의견을 정리함.', '관련 자료를 첨부함.'];
+    r = await ask('a4');
+    assert.equal(r.end.final!.length, 3);
+    assert.equal(r.end.local, undefined);
+    v.st.alts = [];
+
+    const summary = g.summary()!;
+    // the relay counts its own suggestions (the dictionary fills up on the host)
+    assert.match(summary, /shown 0-5: 1\/2\/0\/1\/0\/0, under floor 1/);
+    assert.ok(!/결과|단어|검토/.test(relayLog.join('\n') + summary), 'no text in the relay log');
+  } finally {
+    sock?.ws.terminate();
+    await host?.close();
+    await relay.close();
+    await v.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

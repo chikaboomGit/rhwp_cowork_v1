@@ -12,6 +12,7 @@ import {
   COMPLETE_CANDIDATES,
   ClientSync,
   decodeFrame,
+  checkFinalList,
   deltasOfSteps,
   encodeFrame,
   helloText,
@@ -32,7 +33,7 @@ import {
   type Step,
   type UserInfo,
 } from '../../protocol/src/index.ts';
-import type { CompletionProvider } from './autocomplete.ts';
+import type { CompletionProvider, CompletionResult } from './autocomplete.ts';
 import { ClientChannel } from './secure-channel.ts';
 
 export interface EditorPort {
@@ -79,7 +80,7 @@ interface PendingCompletion {
   /** Raw text received so far per suggestion (model choice / dictionary rank). */
   raws: string[];
   onText: (raws: readonly string[], src?: 'local') => void;
-  onEnd: (ok: boolean, reason?: string) => void;
+  onEnd: (ok: boolean, reason?: string, result?: CompletionResult) => void;
 }
 
 /** Remote edits larger than this (message length) are announced before the synchronous apply. */
@@ -128,11 +129,11 @@ export class CoworkSession {
   /** Autocomplete through the host and its relay (docs/autocomplete.md): one request at a time. */
   readonly completions: CompletionProvider = {
     available: () => this.llmAvailable && this.online,
-    request: (ctx, onText, onEnd) => {
+    request: (ctx, onText, onEnd, opts) => {
       this.dropCompletion(true);
       const c: PendingCompletion = { id: `c${++this.completionSeq}`, raws: [], onText, onEnd };
       this.completion = c;
-      this.send({ t: 'complete', id: c.id, prefix: ctx.prefix, suffix: ctx.suffix });
+      this.send({ t: 'complete', id: c.id, prefix: ctx.prefix, suffix: ctx.suffix, ...(opts?.explicit ? { explicit: true } : {}) });
       return {
         id: c.id,
         cancel: () => {
@@ -524,7 +525,9 @@ export class CoworkSession {
         const c = this.completion;
         if (!c || c.id !== msg.id) return;
         this.completion = null;
-        c.onEnd(msg.ok === true, msg.reason);
+        const final = msg.ok === true ? checkFinalList(msg.final) : null;
+        const local = final && Array.isArray(msg.local) ? msg.local.filter((i) => Number.isInteger(i) && i >= 0 && i < final.length) : [];
+        c.onEnd(msg.ok === true, msg.reason, final ? { final, local } : undefined);
         return;
       }
       case 'pong':

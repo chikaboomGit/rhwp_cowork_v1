@@ -44,6 +44,28 @@ export interface EventRow {
   finish: string | null;
   candidates?: string | null;
   rank?: number | null;
+  /** Schema 3 (0.8.4): JSON array of CandidateScore aligned with candidates, and the samples drawn. */
+  scores?: string | null;
+  samples?: number | null;
+}
+
+/** One shown suggestion's scores (train-store.ts CandidateScore). */
+interface Score {
+  k?: string;
+  s?: number;
+  p?: number;
+  q?: number;
+  f?: string;
+}
+
+function parseScores(s: string | null | undefined): Score[] {
+  if (!s) return [];
+  try {
+    const v: unknown = JSON.parse(s);
+    return Array.isArray(v) ? v.map((x) => (x && typeof x === 'object' ? (x as Score) : {})) : [];
+  } catch {
+    return [];
+  }
 }
 
 export interface ExportOptions {
@@ -164,10 +186,45 @@ interface ModelStats {
   firstMs: number[];
 }
 
-/** Acceptance per model (no text), one line each: for comparing a base model with a trained one. */
+/** Shown / taken counters of one group of suggestions. */
+type Tally = { shown: number; taken: number };
+const tally = (m: Map<string, Tally>, key: string, taken: boolean) => {
+  const t = m.get(key) ?? { shown: 0, taken: 0 };
+  t.shown++;
+  if (taken) t.taken++;
+  m.set(key, t);
+};
+const PROB_BUCKETS = ['0.0-0.2', '0.2-0.4', '0.4-0.6', '0.6-0.8', '0.8-1.0'];
+
+/**
+ * Acceptance per model (no text), one line each: for comparing a base model with a trained one.
+ * With several suggestions per box (0.8.3+), how often each position was taken; with scores (0.8.4+),
+ * how often suggestions were taken per agreement and per probability: where the quality bar
+ * (--suggest-min-support / --suggest-min-prob) should go (docs/autocomplete-data.md 4).
+ */
 export function statsReport(rows: Iterable<EventRow>): string {
   const by = new Map<string, ModelStats>();
+  const lists = new Map<string, Tally>(); // how many lines the box had
+  const position = new Map<string, Tally>();
+  const support = new Map<string, Tally>();
+  const prob = new Map<string, Tally>();
+  const kind = new Map<string, Tally>();
   for (const r of rows) {
+    const cands = parseCandidates(r.candidates);
+    if (cands.length && r.outcome !== 'expired') {
+      const takenAt = r.outcome === 'accepted' && r.undone !== 1 && r.kept !== 0 ? (r.rank ?? 0) : -1;
+      tally(lists, String(cands.length), takenAt >= 0);
+      const scores = parseScores(r.scores);
+      cands.forEach((_, i) => {
+        const taken = i === takenAt;
+        tally(position, String(i + 1), taken);
+        const sc = scores[i];
+        if (!sc) return;
+        if (typeof sc.s === 'number') tally(support, sc.s >= 6 ? '6+' : String(sc.s), taken);
+        if (typeof sc.p === 'number') tally(prob, PROB_BUCKETS[Math.min(4, Math.floor(sc.p * 5))]!, taken);
+        tally(kind, sc.k === 'v' ? 'short variant' : 'model', taken);
+      });
+    }
     let m = by.get(r.model);
     if (!m) by.set(r.model, (m = { shown: 0, accepted: 0, kept: 0, undone: 0, dismissed: 0, ignored: 0, expired: 0, typed: 0, pickedLower: 0, firstMs: [] }));
     if (r.outcome === 'expired') {
@@ -196,6 +253,20 @@ export function statsReport(rows: Iterable<EventRow>): string {
     const med = f.length ? String(f[Math.floor(f.length / 2)]) : '-';
     lines.push([model, m.shown, m.accepted, m.kept, m.undone, m.dismissed, m.ignored, m.typed, m.pickedLower, m.expired, pct(m.kept, m.shown), med].join('\t'));
   }
+  const section = (title: string, m: Map<string, Tally>, order?: string[]) => {
+    if (!m.size) return;
+    lines.push('', `${title}\tshown\ttaken\ttaken/shown`);
+    const keys = order ? order.filter((k) => m.has(k)) : [...m.keys()].sort((a, b) => parseInt(a) - parseInt(b) || a.localeCompare(b));
+    for (const k of keys) {
+      const t = m.get(k)!;
+      lines.push([k, t.shown, t.taken, pct(t.taken, t.shown)].join('\t'));
+    }
+  };
+  section('lines in box', lists);
+  section('position', position);
+  section('agreement (samples)', support);
+  section('probability', prob, PROB_BUCKETS);
+  section('kind', kind, ['model', 'short variant']);
   return lines.join('\n') + '\n';
 }
 

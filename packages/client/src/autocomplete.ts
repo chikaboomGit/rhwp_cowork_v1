@@ -9,6 +9,9 @@
 //   request at once (the provider aborts it upstream);
 // - a suggestion is shown or inserted only while the caret, its paragraph text and the editor
 //   state are exactly what the request was made for.
+// 0.8.4 (docs/autocomplete.md 13): up to three suggestions stream; when the request ends the relay's
+// list replaces them (at least three when there are any, the rest over its quality bar; lines from
+// the host's dictionary fill up and are marked).
 
 import {
   codePoints,
@@ -32,6 +35,12 @@ export const DEBOUNCE_MS = 400;
 /** How long what happens after a suggestion is watched (docs/autocomplete.md 10). */
 export const OBSERVE_MS = 10_000;
 
+/** How a request ended (0.8.4): the list to show, and which of its lines came from the host's dictionary. */
+export interface CompletionResult {
+  final: string[];
+  local: number[];
+}
+
 /** A started request: how to cancel it, and its id for feedback. */
 export interface CompletionCall {
   cancel(): void;
@@ -46,7 +55,12 @@ export interface CompletionProvider {
    * choices / dictionary ranks, at most COMPLETE_CANDIDATES; `src` 'local': from the host PC's word
    * dictionary, not a model), `onEnd` is called once (not after cancel). Returns the cancel function.
    */
-  request(ctx: CompletionContext, onText: (raws: readonly string[], src?: 'local') => void, onEnd: (ok: boolean, reason?: string) => void): CompletionCall;
+  request(
+    ctx: CompletionContext,
+    onText: (raws: readonly string[], src?: 'local') => void,
+    onEnd: (ok: boolean, reason?: string, result?: CompletionResult) => void,
+    opts?: { explicit?: boolean },
+  ): CompletionCall;
   /** Suggestion choices are recorded for training now (the host has not turned it off, docs/autocomplete.md 10). */
   recording?(): boolean;
   /** What became of a shown suggestion of request `id`. */
@@ -105,8 +119,10 @@ interface Pending {
   /** The suggestions as shown (cleaned, distinct), and the chosen one (↑/↓). */
   texts: string[];
   sel: number;
-  /** The text came from the host's word dictionary. */
+  /** All the text came from the host's word dictionary. */
   local: boolean;
+  /** Lines (indexes into `texts`) from the dictionary in a list that also has the model's. */
+  localLines?: Set<number>;
   /** Asked for with Ctrl+Space: say so when nothing comes. */
   explicit: boolean;
   /** The user chose with ↑/↓ (keep that choice when the list changes). */
@@ -292,13 +308,18 @@ export class Autocomplete {
     const { p, outcome } = o;
     const now = paraTextAt(p.ctx.addr);
     const written = now === null ? null : followupOf(p.ctx.para, now, p.ctx.offset);
-    const shown = chosen(p);
-    const fb: CompletionFeedback = { outcome, shown };
+    // a dictionary line was chosen in a mixed list: for the model, its own top line was passed over
+    // and the dictionary text is what was written instead
+    const pickedLocal = p.localLines?.has(p.sel) === true;
+    const sel = pickedLocal ? p.texts.findIndex((_, i) => !p.localLines!.has(i)) : p.sel;
+    if (sel < 0) return;
+    const shown = p.texts[sel]!;
+    const fb: CompletionFeedback = { outcome: pickedLocal && outcome === 'accepted' ? 'ignored' : outcome, shown };
     if (p.texts.length > 1) {
-      fb.rank = p.sel;
+      fb.rank = sel;
       fb.offered = p.texts.length;
     }
-    if (outcome === 'accepted') {
+    if (fb.outcome === 'accepted') {
       fb.kept = written !== null && written.startsWith(shown);
       fb.undone = written === '';
     } else if (written !== null) {
@@ -348,7 +369,7 @@ export class Autocomplete {
         p.local = src === 'local';
         this.update(p, rankCompletions(raws, req.prefix, req.suffix, { partial: true }), false);
       },
-      (ok) => {
+      (ok, _reason, result) => {
         ended = true;
         p.cancel = null;
         if (this.pending !== p) return;
@@ -356,8 +377,14 @@ export class Autocomplete {
           this.reset();
           return tell('추천을 받지 못했습니다. 잠시 후 다시 누르세요.');
         }
+        if (result) {
+          p.localLines = new Set(result.local);
+          p.local = result.final.length > 0 && result.local.length === result.final.length;
+          return this.update(p, result.final, true);
+        }
         this.update(p, rankCompletions(raws, req.prefix, req.suffix), true);
       },
+      explicit ? { explicit: true } : {},
     );
     p.id = call.id;
     if (!ended) p.cancel = () => call.cancel();
@@ -386,7 +413,7 @@ export class Autocomplete {
       this.endObservation(); // a new suggestion: the previous one's watch ends here
     }
     const was = chosen(p);
-    let sel = p.moved && was ? texts.findIndex((t) => t === was || t.startsWith(was)) : 0;
+    let sel = p.moved && was ? texts.findIndex((t) => t === was || t.startsWith(was) || (final && was.startsWith(t))) : 0;
     if (sel < 0) sel = Math.min(p.sel, texts.length - 1);
     p.texts = texts;
     p.sel = sel;
@@ -425,7 +452,7 @@ export class Autocomplete {
     list.replaceChildren(
       ...p.texts.map((t, i) => {
         const li = document.createElement('li');
-        li.className = i === p.sel ? 'rc-suggest-text rc-suggest-sel' : 'rc-suggest-text';
+        li.className = 'rc-suggest-text' + (i === p.sel ? ' rc-suggest-sel' : '') + (!p.local && p.localLines?.has(i) ? ' rc-suggest-word' : '');
         li.textContent = t;
         return li;
       }),

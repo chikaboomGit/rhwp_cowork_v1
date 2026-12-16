@@ -169,3 +169,43 @@ test('schema 1 records (before 0.8.3, no candidates) still export', () => {
   assert.match(statsReport(rows), /^m\t1\t1\t1\t/m);
   db.close();
 });
+
+test('stats with scores (0.8.4): lines in the box, position, agreement, probability, kind; schema 2 files move to 3', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cowork-export3-'));
+  try {
+    const path = join(dir, 'train.sqlite');
+    // a schema 2 file (0.8.3): no scores / samples columns yet
+    const old = new DatabaseSync(path);
+    old.exec(`CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT); INSERT INTO meta VALUES ('schema', '2');
+      CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL, model TEXT NOT NULL,
+        prompt_version INTEGER NOT NULL, prefix TEXT NOT NULL, suffix TEXT NOT NULL, raw TEXT NOT NULL, shown TEXT NOT NULL,
+        outcome TEXT NOT NULL, kept INTEGER, undone INTEGER, typed_match INTEGER, followup TEXT, first_ms INTEGER, total_ms INTEGER,
+        finish TEXT, candidates TEXT, rank INTEGER);`);
+    old.close();
+    const t = TrainStore.open(path)!;
+    const base: Omit<TrainRow, 'ts' | 'outcome'> = { session: 's', user: 'u', model: 'm', promptVersion: 1, prefix: '문단 ', suffix: '', raw: '가나다', shown: '가나다' };
+    const cands = ['가나다', '라마바', '사아자'];
+    const scores = [{ k: 'm' as const, s: 5, p: 0.9 }, { k: 'm' as const, s: 2, p: 0.5 }, { k: 'v' as const, s: 1, p: 0.1 }];
+    t.add({ ...base, ts: 1, outcome: 'accepted', kept: true, undone: false, candidates: cands, scores, rank: 0, samples: 8 });
+    t.add({ ...base, ts: 2, outcome: 'accepted', kept: true, undone: false, shown: '라마바', candidates: cands, scores, rank: 1, samples: 8 });
+    t.add({ ...base, ts: 3, outcome: 'dismissed', candidates: cands, scores, rank: 0, samples: 8 });
+    t.close();
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal((db.prepare("SELECT v FROM meta WHERE k = 'schema'").get() as { v: string }).v, '3');
+      const rows = [...readEvents(db)];
+      assert.equal(rows[0]!.samples, 8);
+      const out = statsReport(rows);
+      assert.match(out, /^lines in box\tshown\ttaken\ttaken\/shown\n3\t3\t2\t66\.7%$/m);
+      assert.match(out, /^position\tshown\ttaken\ttaken\/shown\n1\t3\t1\t33\.3%\n2\t3\t1\t33\.3%\n3\t3\t0\t0%$/m);
+      assert.match(out, /^agreement \(samples\)\tshown\ttaken\ttaken\/shown\n1\t3\t0\t0%\n2\t3\t1\t33\.3%\n5\t3\t1\t33\.3%$/m);
+      assert.match(out, /^probability\tshown\ttaken\ttaken\/shown\n0\.0-0\.2\t3\t0\t0%\n0\.4-0\.6\t3\t1\t33\.3%\n0\.8-1\.0\t3\t1\t33\.3%$/m);
+      assert.match(out, /^kind\tshown\ttaken\ttaken\/shown\nmodel\t6\t2\t33\.3%\nshort variant\t3\t0\t0%$/m);
+      assert.doesNotMatch(out, /가나다|라마바|문단/);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

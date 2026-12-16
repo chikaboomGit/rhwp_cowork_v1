@@ -56,7 +56,7 @@ export type ClientMsg =
   /** Change my display name and / or author colour (#rrggbb: a palette colour or one mixed in the picker). */
   | { t: 'profile'; name?: string; color?: string }
   /** Autocomplete at my caret (docs/autocomplete.md): one at a time, a new one replaces the last. */
-  | { t: 'complete'; id: string; prefix: string; suffix: string }
+  | { t: 'complete'; id: string; prefix: string; suffix: string; explicit?: boolean }
   | { t: 'completeCancel'; id: string }
   /**
    * The host's own editor: paragraph texts of the opened document for the host PC's word dictionary
@@ -123,7 +123,12 @@ export type ServerMsg =
    * that one; src 'local': from the host PC's word dictionary.
    */
   | { t: 'completeChunk'; id: string; text: string; i?: number; src?: 'local' }
-  | { t: 'completeEnd'; id: string; ok: boolean; reason?: string }
+  /**
+   * The request ended. `final` (0.8.4): the suggestions to show, in order (the relay's pick, filled up
+   * from the host's dictionary); `local`: which of them came from the dictionary. Without `final`
+   * the editor ranks the streamed texts itself.
+   */
+  | { t: 'completeEnd'; id: string; ok: boolean; reason?: string; final?: string[]; local?: number[] }
   /**
    * Recording suggestion choices for training (docs/autocomplete.md 10): `offered` when the relay
    * keeps a training record (--train-db) and the document is not a DRM one; `on` unless the host turned it off.

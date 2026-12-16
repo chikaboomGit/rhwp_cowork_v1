@@ -23,7 +23,7 @@
 // relay builds the prompt itself and streams the model's text back. The relay reads this text; the
 // model server should be reached over https (--vllm-url https://...).
 
-import { checkFeedback, COMPLETE_CANDIDATES, type CompletionFeedback } from './complete.ts';
+import { checkFeedback, codePoints, COMPLETE_CANDIDATES, COMPLETE_MAX_OUTPUT, type CompletionFeedback } from './complete.ts';
 import { fromBase64Url, parseHello, TAG_BYTES, toBase64Url } from './secure.ts';
 
 /** Version of the tunnel protocol (not the app version). 2: encrypted tunnel. */
@@ -39,8 +39,8 @@ export const TUN_WS_ACCEPT = 21; // host -> relay {}
 export const TUN_WS_REFUSE = 22; // host -> relay {status}
 export const TUN_WS_MSG = 23; // both            kind byte || data
 export const TUN_WS_CLOSE = 24; // both          {code}
-export const TUN_LLM_REQ = 30; // host -> relay  CompletionContext     (id = request)
-export const TUN_LLM_CHUNK = 31; // relay -> host choice index byte || UTF-8 text (new model output)
+export const TUN_LLM_REQ = 30; // host -> relay  CompletionContext (+ explicit: Ctrl+Space) (id = request)
+export const TUN_LLM_CHUNK = 31; // relay -> host suggestion slot byte || UTF-8 text (new model output, 0.8.4: streamed slots)
 export const TUN_LLM_END = 32; // relay -> host  LlmEndMsg
 export const TUN_LLM_CANCEL = 33; // host -> relay {}
 export const TUN_LLM_FEEDBACK = 34; // host -> relay LlmFeedbackMsg   (id = the answered request)
@@ -252,12 +252,27 @@ const LLM_END_REASONS: readonly string[] = ['unavailable', 'busy', 'timeout', 'e
 export interface LlmEndMsg {
   ok: boolean;
   reason?: LlmEndReason;
+  /**
+   * (0.8.4) The suggestions to show, in order, as the relay picked them (pickSuggestions: the
+   * streamed ones stay, at least COMPLETE_MIN_SHOWN, beyond that only over the quality bar).
+   */
+  final?: string[];
+  /** (0.8.4) An automatic request whose suggestions all stayed under the floor: show nothing, fill nothing. */
+  gated?: boolean;
+}
+
+/** A final suggestion list within the limits, or null. */
+export function checkFinalList(v: unknown): string[] | null {
+  if (!Array.isArray(v) || v.length > COMPLETE_CANDIDATES) return null;
+  if (!v.every((t) => typeof t === 'string' && t !== '' && codePoints(t) <= COMPLETE_MAX_OUTPUT)) return null;
+  return v as string[];
 }
 
 export function parseLlmEnd(o: Record<string, unknown> | null): LlmEndMsg | null {
   if (!o || typeof o.ok !== 'boolean') return null;
   const reason = typeof o.reason === 'string' && LLM_END_REASONS.includes(o.reason) ? (o.reason as LlmEndReason) : undefined;
-  return { ok: o.ok, ...(reason ? { reason } : {}) };
+  const final = o.ok && o.final !== undefined ? checkFinalList(o.final) : null;
+  return { ok: o.ok, ...(reason ? { reason } : {}), ...(final ? { final } : {}), ...(o.ok && o.gated === true ? { gated: true } : {}) };
 }
 
 const REFUSED: readonly string[] = ['version', 'unknown-version', 'full', 'busy', 'blocked', 'bad-request'];

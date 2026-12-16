@@ -394,6 +394,13 @@
   border-style: dashed;
 }
 
+/* a dictionary line filling up a model list (0.8.4: at least three) */
+.rc-suggest-text.rc-suggest-word::after {
+  content: ' · 단어';
+  color: #9ca3af;
+  font-size: 11px;
+}
+
 /* "모양 복사" dialog (format-copy.ts) */
 .rc-format-copy-group {
   margin: 0 0 8px;

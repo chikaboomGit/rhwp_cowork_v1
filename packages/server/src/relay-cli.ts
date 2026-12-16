@@ -8,7 +8,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { LlmGateway, maskKey, type LevelLog, type LlmFetch } from './llm-gateway.ts';
+import { LlmGateway, type LevelLog, type LlmFetch } from './llm-gateway.ts';
 import { createLogFile } from './log-file.ts';
 import { makeFetchText, ManifestSource } from './manifest-source.ts';
 import { electronRefusesArgs, relayConfig, relayFlags } from './relay-config.ts';
@@ -41,7 +41,7 @@ const log = (line: string) => llog('info', line);
 let llm: LlmGateway | null = null;
 if (c.llm) {
   llm = new LlmGateway(c.llm, ((url, init) => fetch(url, init)) as LlmFetch, llog);
-  log(`llm ${llm.base}, model ${c.llm.model ?? '(first one the server lists)'}, key ${maskKey(c.llm.key)}, timeout ${c.llm.timeoutMs! / 1000} s, ${c.llm.maxConcurrency} at once`);
+  log(llm.describe());
   await llm.check();
   setInterval(() => {
     const line = llm?.summary();

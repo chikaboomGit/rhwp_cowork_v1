@@ -7,7 +7,7 @@
 
 import {
   checkCompletionContext,
-  COMPLETE_CANDIDATES,
+  COMPLETE_MAX_SAMPLES,
   completionRequestBody,
   parseStreamChoices,
   SseReader,
@@ -27,8 +27,37 @@ export interface LlmConfig {
   maxConcurrency?: number;
   maxPerHost?: number;
   maxTokens?: number;
-  /** Suggestions sampled per request (vLLM `n`, default COMPLETE_CANDIDATES). */
+  /** Continuations sampled per request (vLLM `n`, 1..COMPLETE_MAX_SAMPLES, default DEFAULT_SAMPLES). */
   candidates?: number;
+  /** Sampling (unset: 0.7 / 0.95 with several samples, min_p off). */
+  temperature?: number;
+  topP?: number;
+  minP?: number;
+  /** Ask the model server for token log probabilities (quality scores; check that it supports them). */
+  logprobs?: boolean;
+  /** What the editor gets (docs/autocomplete.md 13); thresholds unset = record scores only (shadow). */
+  suggest?: SuggestPolicy;
+}
+
+/** Quality bars for picking suggestions (relay --suggest-*). */
+export interface SuggestPolicy {
+  /** Places beyond COMPLETE_MIN_SHOWN: at least this many samples start with the same word. */
+  minSupport?: number;
+  /** Places beyond COMPLETE_MIN_SHOWN: geometric mean token probability at least this (needs logprobs). */
+  minProb?: number;
+  /** Automatic requests (not Ctrl+Space) show anything only once a sample reaches this (needs logprobs). */
+  floorProb?: number;
+}
+
+/** vLLM `n` when not set (user decision 2026-12-16: start with 8, adjust in operation). */
+export const DEFAULT_SAMPLES = 8;
+
+/** A sampled continuation ended: why, and its tokens' log probabilities (when asked for). */
+export interface SampleEnd {
+  finish?: string;
+  lpSum?: number;
+  lpN?: number;
+  lpMin?: number;
 }
 
 export interface LlmResponse {
@@ -47,13 +76,15 @@ export interface LlmDone {
   firstMs?: number;
   totalMs: number;
   finish?: string;
+  /** Samples that produced text. */
+  samples?: number;
 }
 
 export type LogLevel = 'error' | 'info' | 'debug';
 export type LevelLog = (level: LogLevel, line: string) => void;
 
 /** Largest model output read per request (bytes of the event stream). */
-const MAX_STREAM_BYTES = 256 * 1024;
+const MAX_STREAM_BYTES = 2 * 1024 * 1024; // n samples with log probabilities
 
 /** `http://h:8000`, `http://h:8000/`, `http://h:8000/v1` -> `http://h:8000/v1`; null when not http(s). */
 export function llmBaseUrl(url: string): string | null {
@@ -84,6 +115,8 @@ export class LlmGateway {
   private perHost = new Map<string, number>();
   private seq = 0;
   private stats = { requests: 0, ok: 0, cancelled: 0, timeout: 0, error: 0, busy: 0, firstMs: 0, firstN: 0 };
+  /** What the relay showed per answered request (notePick): how many suggestions, gated, variants used. */
+  private picks = { shown: [0, 0, 0, 0, 0, 0], gated: 0, variants: 0, samples: 0, distinct: 0, n: 0 };
 
   constructor(cfg: LlmConfig, fetch: LlmFetch, log: LevelLog = () => {}) {
     const base = llmBaseUrl(cfg.url);
@@ -97,6 +130,38 @@ export class LlmGateway {
 
   get modelName(): string | null {
     return this.model;
+  }
+
+  /** Continuations sampled per request. */
+  get samples(): number {
+    return Math.max(1, Math.min(COMPLETE_MAX_SAMPLES, Math.floor(this.cfg.candidates ?? DEFAULT_SAMPLES)));
+  }
+
+  get policy(): SuggestPolicy {
+    return this.cfg.suggest ?? {};
+  }
+
+  /** Settings as one log line (never the key's value). */
+  describe(): string {
+    const c = this.cfg;
+    const p = this.policy;
+    const bar = [p.minSupport !== undefined ? `min support ${p.minSupport}` : '', p.minProb !== undefined ? `min prob ${p.minProb}` : '', p.floorProb !== undefined ? `floor prob ${p.floorProb}` : ''].filter(Boolean);
+    return (
+      `llm ${this.base}, model ${c.model ?? '(first one the server lists)'}, key ${maskKey(c.key)}, timeout ${(c.timeoutMs ?? 8000) / 1000} s, ${c.maxConcurrency ?? 8} at once; ` +
+      `n ${this.samples}, temperature ${c.temperature ?? (this.samples > 1 ? 0.7 : 0.2)}, top_p ${c.topP ?? (this.samples > 1 ? 0.95 : 0.9)}, min_p ${c.minP ?? 0}, logprobs ${c.logprobs ? 'on' : 'off'}; ` +
+      `quality bar ${bar.length ? bar.join(', ') : 'none (scores recorded only)'}`
+    );
+  }
+
+  /** The relay showed `shown` suggestions for an answered request (counts for the summary line, no text). */
+  notePick(p: { shown: number; gated?: boolean; variants?: number; samples: number; distinct: number }): void {
+    const k = this.picks;
+    k.shown[Math.max(0, Math.min(5, p.shown))]!++;
+    if (p.gated) k.gated++;
+    k.variants += p.variants ?? 0;
+    k.samples += p.samples;
+    k.distinct += p.distinct;
+    k.n++;
   }
 
   private headers(json: boolean): Record<string, string> {
@@ -136,7 +201,7 @@ export class LlmGateway {
    * text of suggestion `i` (the model's choice index, < candidates); `onEnd` is called once unless
    * cancelled. Returns the cancel function.
    */
-  complete(host: string, raw: unknown, onDelta: (text: string, i: number) => void, onEnd: (ok: boolean, reason?: LlmEndReason, done?: LlmDone) => void): () => void {
+  complete(host: string, raw: unknown, onDelta: (text: string, i: number, end?: SampleEnd) => void, onEnd: (ok: boolean, reason?: LlmEndReason, done?: LlmDone) => void): () => void {
     const id = ++this.seq;
     const ctx = checkCompletionContext(raw);
     const later = (ok: boolean, reason?: LlmEndReason) => queueMicrotask(() => onEnd(ok, reason));
@@ -193,10 +258,15 @@ export class LlmGateway {
     if (!t.requests && !t.busy) return null;
     this.stats = { requests: 0, ok: 0, cancelled: 0, timeout: 0, error: 0, busy: 0, firstMs: 0, firstN: 0 };
     const avg = t.firstN ? `, first token avg ${Math.round(t.firstMs / t.firstN)} ms` : '';
-    return `llm: ${t.requests} request(s): ok ${t.ok}, cancelled ${t.cancelled}, timeout ${t.timeout}, error ${t.error}; refused busy ${t.busy}${avg}; running ${this.active}`;
+    const k = this.picks;
+    this.picks = { shown: [0, 0, 0, 0, 0, 0], gated: 0, variants: 0, samples: 0, distinct: 0, n: 0 };
+    const picks = k.n
+      ? `; shown 0-5: ${k.shown.join('/')}, under floor ${k.gated}, variants ${k.variants}, samples avg ${(k.samples / k.n).toFixed(1)}, distinct avg ${(k.distinct / k.n).toFixed(1)}`
+      : '';
+    return `llm: ${t.requests} request(s): ok ${t.ok}, cancelled ${t.cancelled}, timeout ${t.timeout}, error ${t.error}; refused busy ${t.busy}${avg}; running ${this.active}${picks}`;
   }
 
-  private async run(id: number, host: string, ctx: CompletionContext, ctrl: AbortController, onDelta: (text: string, i: number) => void): Promise<{ ok: boolean; reason?: LlmEndReason; done?: LlmDone }> {
+  private async run(id: number, host: string, ctx: CompletionContext, ctrl: AbortController, onDelta: (text: string, i: number, end?: SampleEnd) => void): Promise<{ ok: boolean; reason?: LlmEndReason; done?: LlmDone }> {
     const t0 = Date.now();
     const timeout = AbortSignal.timeout(this.cfg.timeoutMs ?? 8_000);
     const signal = AbortSignal.any([ctrl.signal, timeout]);
@@ -204,10 +274,12 @@ export class LlmGateway {
     let chars = 0;
     let bytes = 0;
     let finish = '';
-    const n = Math.max(1, Math.min(COMPLETE_CANDIDATES, this.cfg.candidates ?? COMPLETE_CANDIDATES));
+    const n = this.samples;
     const ended = new Set<number>();
+    const lp = new Map<number, { sum: number; n: number; min: number }>();
+    const produced = new Set<number>();
     const sizes = `prefix ${[...ctx.prefix].length}, suffix ${[...ctx.suffix].length}`;
-    const info = (): LlmDone => ({ model: this.model!, totalMs: Date.now() - t0, ...(first ? { firstMs: first - t0 } : {}), ...(finish ? { finish } : {}) });
+    const info = (): LlmDone => ({ model: this.model!, totalMs: Date.now() - t0, ...(first ? { firstMs: first - t0 } : {}), ...(finish ? { finish } : {}), samples: produced.size });
     const done = (outcome: string, kind: 'ok' | 'cancelled' | 'timeout' | 'error') => {
       this.stats[kind]++;
       if (first) {
@@ -221,7 +293,15 @@ export class LlmGateway {
       const res = await this.fetch(`${this.base}/chat/completions`, {
         method: 'POST',
         headers: this.headers(false),
-        body: JSON.stringify(completionRequestBody(this.model!, ctx, this.cfg.maxTokens ?? 64, n)),
+        body: JSON.stringify(
+          completionRequestBody(this.model!, ctx, this.cfg.maxTokens ?? 64, {
+            n,
+            ...(this.cfg.temperature !== undefined ? { temperature: this.cfg.temperature } : {}),
+            ...(this.cfg.topP !== undefined ? { topP: this.cfg.topP } : {}),
+            ...(this.cfg.minP ? { minP: this.cfg.minP } : {}),
+            ...(this.cfg.logprobs ? { logprobs: true } : {}),
+          }),
+        ),
         signal,
       });
       if (!res.ok || !res.body) {
@@ -240,14 +320,26 @@ export class LlmGateway {
           if (!d) continue;
           for (const c of d.deltas) {
             if (c.i >= n || ended.has(c.i)) continue;
+            if (c.lp) {
+              const a = lp.get(c.i) ?? { sum: 0, n: 0, min: 0 };
+              for (const x of c.lp) {
+                a.sum += x;
+                a.n++;
+                a.min = Math.min(a.min, x);
+              }
+              lp.set(c.i, a);
+            }
             if (c.text) {
               if (!first) first = Date.now();
               chars += [...c.text].length;
+              produced.add(c.i);
               onDelta(c.text, c.i);
             }
             if (c.finish) {
               ended.add(c.i);
               if (!finish) finish = c.finish;
+              const a = lp.get(c.i);
+              onDelta('', c.i, { finish: c.finish, ...(a && a.n ? { lpSum: a.sum, lpN: a.n, lpMin: a.min } : {}) });
             }
           }
           // [DONE], or every requested choice finished (a server that ignores `n` sends one and [DONE])

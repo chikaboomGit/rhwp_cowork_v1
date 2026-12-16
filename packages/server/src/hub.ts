@@ -13,6 +13,7 @@ import {
   blobRefs,
   checkCompletionContext,
   COMPLETE_CANDIDATES,
+  COMPLETE_MIN_SHOWN,
   decodeFrame,
   encodeFrame,
   isLockTarget,
@@ -580,14 +581,27 @@ export class CoworkHub {
         sent = true;
         this.send(userId, { t: 'completeChunk', id, text, ...(i ? { i } : {}) });
       },
-      (ok, reason, ref) => {
+      (ok, reason, ref, result) => {
         if (this.completions.get(userId) !== entry) return;
         this.completions.delete(userId);
         if (ok && ref !== undefined) this.rememberAnswer(userId, id, ref);
         // the model could not answer: the dictionary does, in the same request
         if (!ok && !sent && this.local && reason !== 'bad-request') return this.answerLocally(userId, id, ctx);
-        end(ok, reason);
+        if (!ok || !result?.final) return end(ok, reason);
+        // the relay's pick; fewer than COMPLETE_MIN_SHOWN (and not under the floor): the dictionary fills up
+        const final = [...result.final];
+        const local: number[] = [];
+        if (!result.gated && final.length < COMPLETE_MIN_SHOWN && this.local) {
+          for (const t of this.local.suggestions(ctx.prefix, ctx.suffix, COMPLETE_CANDIDATES)) {
+            if (final.length >= COMPLETE_MIN_SHOWN) break;
+            if (final.includes(t)) continue;
+            local.push(final.length);
+            final.push(t);
+          }
+        }
+        this.send(userId, { t: 'completeEnd', id, ok: true, final, ...(local.length ? { local } : {}) });
       },
+      msg.explicit === true ? { explicit: true } : {},
     );
   }
 

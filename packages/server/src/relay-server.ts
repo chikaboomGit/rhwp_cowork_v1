@@ -31,10 +31,15 @@ import {
   checkJoinBody,
   cleanCompletion,
   encodeLlmChunk,
-  rankCompletions,
   parseLlmFeedback,
+  pickSuggestions,
   PROMPT_VERSION,
+  scoreSamples,
+  StreamSlots,
+  tidyCompletion,
   type CompletionContext,
+  type Sample,
+  type Suggestion,
   CLOSE_BAD_HELLO,
   CLOSE_BAD_KEY,
   CLOSE_TRY_AGAIN,
@@ -81,7 +86,7 @@ import {
 import { manifestPath, verifyFiles, type Manifest, type ManifestRoots } from './asset-manifest.ts';
 import { EDITOR_CSP, JOIN_CSP, safeJoin, TYPES } from './http.ts';
 import type { LlmDone, LlmGateway } from './llm-gateway.ts';
-import type { TrainStore } from './train-store.ts';
+import type { CandidateScore, TrainStore } from './train-store.ts';
 import type { ManifestSource } from './manifest-source.ts';
 import { TunnelHandshake, type TunnelCipher } from './tunnel-cipher.ts';
 
@@ -225,6 +230,27 @@ interface RelayedWs {
   ip: string;
 }
 
+/** A request the relay answered, kept a minute for the editor's feedback (training record only). */
+interface Answered {
+  ctx: CompletionContext;
+  raws: string[];
+  /** What the editor was told to show (pickSuggestions). */
+  picked: Suggestion[];
+  done: LlmDone;
+  at: number;
+}
+
+/** A shown suggestion's scores as the training record keeps them (no text). */
+function candidateScore(x: Suggestion): CandidateScore {
+  return {
+    k: x.kind === 'variant' ? 'v' : 'm',
+    s: x.support,
+    ...(x.prob !== undefined ? { p: Math.round(x.prob * 1e4) / 1e4 } : {}),
+    ...(x.minProb !== undefined ? { q: Math.round(x.minProb * 1e4) / 1e4 } : {}),
+    ...(x.finish ? { f: x.finish } : {}),
+  };
+}
+
 /** One registered host: its session port and its tunnel. */
 class RelaySession {
   readonly server: Server;
@@ -237,7 +263,7 @@ class RelaySession {
   /** Running autocomplete requests of this host (tunnel id -> cancel). */
   private llmReqs = new Map<number, () => void>();
   /** Answered requests kept a minute for the editor's feedback (training record only). */
-  private answered = new Map<number, { ctx: CompletionContext; raws: string[]; done: LlmDone; at: number }>();
+  private answered = new Map<number, Answered>();
   /** Random per session: rows name sessions by this, never by port or address. */
   private readonly trainTag = randomBytes(6).toString('hex');
   private sockets = new Set<Socket>();
@@ -422,34 +448,75 @@ class RelaySession {
     }
   }
 
-  /** Autocomplete for the host: the relay builds the prompt from the context and streams the answer back. */
+  /**
+   * Autocomplete for the host: the relay builds the prompt from the context, streams up to
+   * COMPLETE_STREAM_SLOTS distinct suggestions as the model writes them (TUN_LLM_CHUNK carries the
+   * slot, not the model's choice index) and ends with the list to show (pickSuggestions,
+   * docs/autocomplete.md 13). With a floor (--suggest-floor-prob) an automatic request streams
+   * nothing until a sample reaches it, and ends `gated` when none does; Ctrl+Space (`explicit`) never waits.
+   */
   private completion(id: number, payload: Uint8Array): void {
     const llm = this.relay.opts.llm;
-    const end = (ok: boolean, reason?: string) => this.toHost(TUN_LLM_END, id, jsonBytes(reason ? { ok, reason } : { ok }));
-    if (!llm) return void end(false, 'unavailable');
+    const end = (msg: Record<string, unknown>) => this.toHost(TUN_LLM_END, id, jsonBytes(msg));
+    if (!llm) return void end({ ok: false, reason: 'unavailable' });
     this.llmReqs.get(id)?.(); // a reused id replaces the old request
     const req = parseJsonObject(payload, 32 * 1024);
-    const ctx = this.relay.opts.train ? checkCompletionContext(req) : null;
-    const raws: string[] = [];
+    const ctx = checkCompletionContext(req);
+    const policy = llm.policy;
+    let open = req?.explicit === true || policy.floorProb === undefined;
+    const samples: Sample[] = [];
+    const slots = ctx ? new StreamSlots(ctx) : null;
+    /** Give sample `i` a streaming slot when one is free and its text differs from the streamed ones. */
+    const trySlot = (i: number) => {
+      if (!open || !slots) return;
+      const slot = slots.offer(i, samples.map((x) => x?.raw));
+      if (slot !== undefined) this.toHost(TUN_LLM_CHUNK, id, encodeLlmChunk(slot, samples[i]!.raw));
+    };
     const cancel = llm.complete(
       `port ${this.port}`,
       req,
-      (text, i) => {
+      (text, i, fin) => {
         if (this.llmReqs.get(id) !== cancel) return;
-        if (ctx && (raws[i] ?? '').length < 4096) raws[i] = (raws[i] ?? '') + text;
-        this.toHost(TUN_LLM_CHUNK, id, encodeLlmChunk(i, text));
+        const s = (samples[i] ??= { raw: '' });
+        if (text && s.raw.length < 4096) s.raw += text;
+        if (fin) Object.assign(s, fin);
+        if (!open) {
+          // waiting for a sample over the floor (it must also leave something to show)
+          if (!fin || !ctx || !fin.lpN || Math.exp(fin.lpSum! / fin.lpN) < policy.floorProb!) return;
+          if (!tidyCompletion(cleanCompletion(s.raw, ctx.prefix, ctx.suffix), fin.finish)) return;
+          open = true;
+          for (let j = 0; j < samples.length; j++) if (samples[j]) trySlot(j);
+          return;
+        }
+        if (!text) return;
+        const slot = slots?.slot(i);
+        if (slot !== undefined) this.toHost(TUN_LLM_CHUNK, id, encodeLlmChunk(slot, text));
+        else trySlot(i);
       },
       (ok, reason, done) => {
         if (this.llmReqs.get(id) !== cancel) return;
         this.llmReqs.delete(id);
-        if (ok && ctx && done && raws.some(Boolean)) this.remember(id, { ctx, raws: Array.from(raws, (x) => x ?? ''), done, at: Date.now() });
-        end(ok, reason);
+        if (!ok || !ctx || !done) return void end({ ok, ...(reason ? { reason } : {}) });
+        const dense = Array.from(samples, (x) => x ?? { raw: '' });
+        const distinct = new Set(scoreSamples(dense, ctx.prefix, ctx.suffix).map((x) => x.text).filter(Boolean)).size;
+        if (!open) {
+          llm.notePick({ shown: 0, gated: true, samples: done.samples ?? 0, distinct });
+          return void end({ ok: true, final: [], gated: true });
+        }
+        const picked = pickSuggestions(dense, ctx.prefix, ctx.suffix, {
+          streamed: slots?.order ?? [],
+          ...(policy.minSupport !== undefined ? { minSupport: policy.minSupport } : {}),
+          ...(policy.minProb !== undefined ? { minProb: policy.minProb } : {}),
+        });
+        llm.notePick({ shown: picked.length, variants: picked.filter((x) => x.kind === 'variant').length, samples: done.samples ?? 0, distinct });
+        if (this.relay.opts.train && picked.length) this.remember(id, { ctx, raws: dense.map((x) => x.raw), picked, done, at: Date.now() });
+        end({ ok: true, final: picked.map((x) => x.text) });
       },
     );
     this.llmReqs.set(id, cancel);
   }
 
-  private remember(id: number, a: { ctx: CompletionContext; raws: string[]; done: LlmDone; at: number }): void {
+  private remember(id: number, a: Answered): void {
     const old = Date.now() - 60_000;
     for (const [k, v] of this.answered) {
       if (v.at >= old && this.answered.size < 500) break;
@@ -474,7 +541,6 @@ class RelaySession {
     // the suggestion shown must be (the start of) one the relay made of its own samples
     const raw = a.raws.find((x) => cleanCompletion(x, a.ctx.prefix, a.ctx.suffix).startsWith(fb.shown));
     if (raw === undefined) return;
-    const offered = rankCompletions(a.raws, a.ctx.prefix, a.ctx.suffix);
     train.add({
       ts: Date.now(),
       session: this.trainTag,
@@ -485,7 +551,9 @@ class RelaySession {
       suffix: a.ctx.suffix,
       raw,
       shown: fb.shown,
-      ...(offered.length > 1 ? { candidates: offered } : {}),
+      candidates: a.picked.map((x) => x.text),
+      scores: a.picked.map(candidateScore),
+      ...(a.done.samples !== undefined ? { samples: a.done.samples } : {}),
       ...(fb.rank !== undefined ? { rank: fb.rank } : {}),
       outcome: fb.outcome,
       ...(fb.kept !== undefined ? { kept: fb.kept } : {}),

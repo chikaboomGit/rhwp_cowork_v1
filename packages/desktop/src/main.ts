@@ -43,7 +43,6 @@ import {
   LlmGateway,
   LocalSuggest,
   makeFetchText,
-  maskKey,
   ManifestSource,
   manifestUrlOf,
   parseManifest,
@@ -1100,7 +1099,7 @@ async function runRelay(args: string[]): Promise<void> {
   const llm = c.llm ? new LlmGateway(c.llm, llmFetch, llog) : null;
   let llmState = c.llm ? '확인 중' : '꺼짐';
   if (llm && c.llm) {
-    log(`llm ${llm.base}, model ${c.llm.model ?? '(first one the server lists)'}, key ${maskKey(c.llm.key)}, timeout ${(c.llm.timeoutMs ?? 0) / 1000} s, ${c.llm.maxConcurrency} at once`);
+    log(llm.describe());
   }
   let manifest = null;
   if (app.isPackaged) {
