@@ -9,6 +9,7 @@ import {
   AUTH_TEXT,
   blobRefs,
   CLOSE_BAD_KEY,
+  COMPLETE_CANDIDATES,
   ClientSync,
   decodeFrame,
   deltasOfSteps,
@@ -75,8 +76,9 @@ const MAX_COMPLETION_TEXT = 4096;
 
 interface PendingCompletion {
   id: string;
-  raw: string;
-  onText: (raw: string, src?: 'local') => void;
+  /** Raw text received so far per suggestion (model choice / dictionary rank). */
+  raws: string[];
+  onText: (raws: readonly string[], src?: 'local') => void;
   onEnd: (ok: boolean, reason?: string) => void;
 }
 
@@ -128,7 +130,7 @@ export class CoworkSession {
     available: () => this.llmAvailable && this.online,
     request: (ctx, onText, onEnd) => {
       this.dropCompletion(true);
-      const c: PendingCompletion = { id: `c${++this.completionSeq}`, raw: '', onText, onEnd };
+      const c: PendingCompletion = { id: `c${++this.completionSeq}`, raws: [], onText, onEnd };
       this.completion = c;
       this.send({ t: 'complete', id: c.id, prefix: ctx.prefix, suffix: ctx.suffix });
       return {
@@ -151,7 +153,7 @@ export class CoworkSession {
     return this.train.offered;
   }
 
-  /** Suggestion choices of this session are recorded for training (the host allowed it). */
+  /** Suggestion choices of this session are recorded for training (the host has not turned it off). */
   get trainRecording(): boolean {
     return this.train.on;
   }
@@ -512,8 +514,10 @@ export class CoworkSession {
       case 'completeChunk': {
         const c = this.completion;
         if (!c || c.id !== msg.id || typeof msg.text !== 'string') return;
-        c.raw = (c.raw + msg.text).slice(0, MAX_COMPLETION_TEXT);
-        c.onText(c.raw, msg.src === 'local' ? 'local' : undefined);
+        const i = msg.i ?? 0;
+        if (!Number.isInteger(i) || i < 0 || i >= COMPLETE_CANDIDATES) return;
+        c.raws[i] = ((c.raws[i] ?? '') + msg.text).slice(0, MAX_COMPLETION_TEXT);
+        c.onText(Array.from(c.raws, (x) => x ?? ''), msg.src === 'local' ? 'local' : undefined);
         return;
       }
       case 'completeEnd': {

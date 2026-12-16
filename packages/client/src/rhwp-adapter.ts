@@ -24,6 +24,7 @@ import {
 } from '@/core/local-fonts';
 import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
+import { cellPathForEdit } from '@/engine/command';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   bodyAddr,
@@ -281,6 +282,23 @@ export function installStudioHooks(hooks: StudioHooks): void {
       }
     }
     return r;
+  };
+
+  // Hancom Hangul: a character format chosen on an empty paragraph without a block (Ctrl+[ / Ctrl+],
+  // the font size box, ...) goes onto the paragraph itself, so the empty line's height follows the new
+  // size at once. rhwp-studio only keeps it for the next typing (#4162), so the line did not move.
+  const origApplyChar = I.applyCharFormat;
+  I.applyCharFormat = function (this: Any, props: Record<string, unknown>) {
+    if (this === studio?.ih && applyToEmptyParagraph(this, props)) return undefined;
+    return origApplyChar.call(this, props);
+  };
+  // Repeated Ctrl+] / Ctrl+[ without a block: count from the size kept for the next typing (upstream
+  // reads the character before the caret again, so the size went up by one step only).
+  const origAdjustSize = I.adjustFontSize;
+  I.adjustFontSize = function (this: Any, delta: number) {
+    const pending = this === studio?.ih && !this.getNonEmptySelection?.() ? this.getPendingCharShape?.() : undefined;
+    if (typeof pending?.fontSize === 'number') return this.applyCharFormat({ fontSize: Math.max(100, pending.fontSize + delta) });
+    return origAdjustSize.call(this, delta);
   };
 
   const origExec = I.executeOperation;
@@ -638,6 +656,99 @@ export function caretContext(maxBefore: number, maxAfter: number): CaretContext 
 // one paste; format-copy.ts keeps it and asks what to copy. These use InputHandler internals
 // (copyFormatAtCursor, formatCopyState, performFormatPaste; docs/rhwp-internals.md).
 
+/** Where an empty caret paragraph lives: a body paragraph or a cell paragraph (by cell path). */
+type EmptyPara = { pos: DocumentPosition; sec: number; para: number; path?: string };
+
+/** The caret paragraph when it has no characters and no block is selected (body or cell), else null. */
+function emptyCaretParagraph(ih: Any): EmptyPara | null {
+  const cur = ih.cursor;
+  if (!cur || cur.isInHeaderFooter?.() || cur.isInFootnote?.()) return null;
+  if (ih.getSelectedCellBlock?.() || ih.getNonEmptySelection?.()) return null;
+  const wasm = studio!.wasm;
+  const pos = cur.getPosition() as DocumentPosition;
+  if (pos.parentParaIndex !== undefined) {
+    const path = JSON.stringify(cellPathForEdit(pos));
+    return wasm.getCellParagraphLengthByPath(pos.sectionIndex, pos.parentParaIndex, path) === 0
+      ? { pos, sec: pos.sectionIndex, para: pos.parentParaIndex, path }
+      : null;
+  }
+  return wasm.getParagraphLength(pos.sectionIndex, pos.paragraphIndex) === 0 ? { pos, sec: pos.sectionIndex, para: pos.paragraphIndex } : null;
+}
+
+/**
+ * A character format applied to an empty paragraph: the engine changes its paragraph-end shape
+ * (range 0..0 means the whole paragraph when it has no text) and lays the line out again. Undo
+ * and redo put the shape id back. Typed `applyCharFormat` so locks and the undo policy treat it like
+ * upstream's format command (gates.ts PARA_COMMANDS).
+ */
+class EmptyParagraphCharFormat {
+  readonly type = 'applyCharFormat';
+  readonly timestamp = Date.now();
+  private readonly at: EmptyPara;
+  private readonly props: Record<string, unknown>;
+  private before = -1;
+  private after = -1;
+
+  constructor(at: EmptyPara, props: Record<string, unknown>) {
+    this.at = at;
+    this.props = props;
+  }
+
+  private shapeId(wasm: Any): number {
+    const { sec, para, path } = this.at;
+    const p = path === undefined ? wasm.getCharPropertiesAt(sec, para, 0) : wasm.getCellCharPropertiesAtByPath(sec, para, path, 0);
+    return Number(p?.charShapeId ?? -1);
+  }
+
+  private setShape(wasm: Any, id: number): void {
+    const { sec, para, path } = this.at;
+    if (path === undefined) wasm.setCharShapeId(sec, para, 0, 0, id);
+    else wasm.runInBatch(() => wasm.setCharShapeIdInCellByPath(sec, para, path, 0, 0, id));
+  }
+
+  execute(wasm: Any): DocumentPosition {
+    if (this.after >= 0) {
+      this.setShape(wasm, this.after);
+      return { ...this.at.pos };
+    }
+    const { sec, para, path } = this.at;
+    this.before = this.shapeId(wasm);
+    const json = JSON.stringify(this.props);
+    if (path === undefined) wasm.applyCharFormat(sec, para, 0, 0, json);
+    else wasm.runInBatch(() => wasm.applyCharFormatInCellByPath(sec, para, path, 0, 0, json));
+    this.after = this.shapeId(wasm);
+    return { ...this.at.pos };
+  }
+
+  undo(wasm: Any): DocumentPosition {
+    if (this.before >= 0) this.setShape(wasm, this.before);
+    return { ...this.at.pos };
+  }
+
+  mergeWith(): null {
+    return null;
+  }
+
+  isNoOp(): boolean {
+    return this.before === this.after;
+  }
+}
+
+/** Apply `props` to the empty caret paragraph as one undoable edit; false when the caret is not in one. */
+function applyToEmptyParagraph(ih: Any, props: Record<string, unknown>): boolean {
+  let at: EmptyPara | null;
+  try {
+    at = emptyCaretParagraph(ih);
+  } catch {
+    return false;
+  }
+  if (!at) return false;
+  ih.pendingCharShape = null; // the paragraph itself now carries the format typing will inherit
+  ih.pendingCharShapeAnchor = null;
+  ih.executeOperation({ kind: 'command', command: new EmptyParagraphCharFormat(at, props) });
+  return true;
+}
+
 /** rhwp's modal dialog base, for dialogs of our own (format-copy.ts). */
 export { ModalDialog };
 
@@ -709,6 +820,19 @@ export function bodyCharProps(a: ParaAddr, off: number): Record<string, unknown>
   if (!doc || a.path.length || isHfAddr(a)) return null;
   try {
     return parseMaybe(doc.getCharPropertiesAt(a.sec, a.para, off));
+  } catch {
+    return null;
+  }
+}
+
+/** Character properties at `off` of a body or table-cell paragraph (tests; the cell getter is upstream's own). */
+export function charPropsAt(a: ParaAddr, off: number): Record<string, unknown> | null {
+  if (!a.path.length) return bodyCharProps(a, off);
+  const doc = mainDoc();
+  if (!doc || isHfAddr(a)) return null;
+  try {
+    const [sec, ppi, path] = pathArgs(a);
+    return parseMaybe(doc.getCellCharPropertiesAtByPath(sec, ppi, path, off));
   } catch {
     return null;
   }

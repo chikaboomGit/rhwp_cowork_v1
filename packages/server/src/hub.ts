@@ -12,6 +12,7 @@ import {
   checkFeedback,
   blobRefs,
   checkCompletionContext,
+  COMPLETE_CANDIDATES,
   decodeFrame,
   encodeFrame,
   isLockTarget,
@@ -136,8 +137,9 @@ export class CoworkHub {
   /** Paragraphs taken from lexiconSeed in this session (a cap). */
   private seeded = 0;
   private llmShown: CompletionSource = 'off';
-  /** Training record (docs/autocomplete.md 10): the host's consent, what editors were told, answered requests. */
-  private trainOn = false;
+  /** Training record (docs/autocomplete.md 10): the host's consent (on unless the host turns it off, user decision
+   *  2026-12-16), what editors were told, answered requests. */
+  private trainOn = true;
   private trainShown = { offered: false, on: false };
   private answered = new Map<string, { ref: number; at: number }>();
   private feedbackRate = new Map<string, { n: number; since: number }>();
@@ -513,7 +515,7 @@ export class CoworkHub {
     this.trainChanged();
   }
 
-  /** Recording is offered (the relay keeps a record, not a DRM document) / on (the host allowed it). */
+  /** Recording is offered (the relay keeps a record, not a DRM document) / on (the host has not turned it off). */
   get training(): { offered: boolean; on: boolean } {
     return { ...this.trainShown };
   }
@@ -573,10 +575,10 @@ export class CoworkHub {
     this.completions.set(userId, entry);
     entry.cancel = model.complete(
       ctx,
-      (text) => {
+      (text, i) => {
         if (this.completions.get(userId) !== entry) return;
         sent = true;
-        this.send(userId, { t: 'completeChunk', id, text });
+        this.send(userId, { t: 'completeChunk', id, text, ...(i ? { i } : {}) });
       },
       (ok, reason, ref) => {
         if (this.completions.get(userId) !== entry) return;
@@ -589,10 +591,10 @@ export class CoworkHub {
     );
   }
 
-  /** One answer from the host PC's word dictionary (possibly nothing). */
+  /** Answers from the host PC's word dictionary (possibly none), the likeliest first. */
   private answerLocally(userId: string, id: string, ctx: CompletionContext): void {
-    const text = this.local?.suggest(ctx.prefix, ctx.suffix) ?? '';
-    if (text) this.send(userId, { t: 'completeChunk', id, text, src: 'local' });
+    const list = this.local?.suggestions(ctx.prefix, ctx.suffix, COMPLETE_CANDIDATES) ?? [];
+    list.forEach((text, i) => this.send(userId, { t: 'completeChunk', id, text, ...(i ? { i } : {}), src: 'local' }));
     this.send(userId, { t: 'completeEnd', id, ok: true });
   }
 

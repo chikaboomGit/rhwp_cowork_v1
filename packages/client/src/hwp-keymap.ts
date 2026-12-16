@@ -39,6 +39,17 @@ export function typeSpecialSpace(key: string, composing = false): boolean {
   return true;
 }
 
+/** Hangul's font size keys: Ctrl+] one point larger, Ctrl+[ one point smaller (physical keys). */
+export const FONT_SIZE_KEYS: Record<string, string> = {
+  BracketRight: 'format:font-size-increase',
+  BracketLeft: 'format:font-size-decrease',
+};
+
+function fontSizeCommand(e: KeyboardEvent): string | null {
+  if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return null;
+  return FONT_SIZE_KEYS[e.code] ?? null;
+}
+
 /** Ctrl+N (or Ctrl+M), <key>. A superset of rhwp-studio's Ctrl+M chord map. */
 export const HANCOM_CTRL_N: Record<string, { cmd: string; label: string }> = {
   KeyT: { cmd: 'table:create', label: '표 만들기' },
@@ -91,6 +102,17 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
       if (space && typeSpecialSpace(space, e.isComposing)) {
         e.preventDefault();
         e.stopImmediatePropagation();
+        return;
+      }
+      // Ctrl+[ / Ctrl+] by physical key: rhwp matches the character, which an IME (or a composing
+      // syllable, key "Process") can change. Only in the document; a syllable is committed first.
+      const size = fontSizeCommand(e);
+      const ta = textarea();
+      if (size && ta && document.activeElement === ta) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (e.isComposing) ta.addEventListener('compositionend', () => window.setTimeout(() => dispatchCommand(size), 0), { once: true });
+        else dispatchCommand(size);
         return;
       }
       if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && (e.code === 'KeyN' || e.code === 'KeyM')) {

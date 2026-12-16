@@ -7,8 +7,9 @@
 
 import {
   checkCompletionContext,
+  COMPLETE_CANDIDATES,
   completionRequestBody,
-  parseStreamData,
+  parseStreamChoices,
   SseReader,
   type CompletionContext,
   type LlmEndReason,
@@ -26,6 +27,8 @@ export interface LlmConfig {
   maxConcurrency?: number;
   maxPerHost?: number;
   maxTokens?: number;
+  /** Suggestions sampled per request (vLLM `n`, default COMPLETE_CANDIDATES). */
+  candidates?: number;
 }
 
 export interface LlmResponse {
@@ -129,10 +132,11 @@ export class LlmGateway {
   }
 
   /**
-   * Stream a completion for `ctx` (unchecked input from a host). `onDelta` gets each new piece of
-   * text; `onEnd` is called once unless cancelled. Returns the cancel function.
+   * Stream completions for `ctx` (unchecked input from a host). `onDelta` gets each new piece of
+   * text of suggestion `i` (the model's choice index, < candidates); `onEnd` is called once unless
+   * cancelled. Returns the cancel function.
    */
-  complete(host: string, raw: unknown, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: LlmEndReason, done?: LlmDone) => void): () => void {
+  complete(host: string, raw: unknown, onDelta: (text: string, i: number) => void, onEnd: (ok: boolean, reason?: LlmEndReason, done?: LlmDone) => void): () => void {
     const id = ++this.seq;
     const ctx = checkCompletionContext(raw);
     const later = (ok: boolean, reason?: LlmEndReason) => queueMicrotask(() => onEnd(ok, reason));
@@ -192,7 +196,7 @@ export class LlmGateway {
     return `llm: ${t.requests} request(s): ok ${t.ok}, cancelled ${t.cancelled}, timeout ${t.timeout}, error ${t.error}; refused busy ${t.busy}${avg}; running ${this.active}`;
   }
 
-  private async run(id: number, host: string, ctx: CompletionContext, ctrl: AbortController, onDelta: (text: string) => void): Promise<{ ok: boolean; reason?: LlmEndReason; done?: LlmDone }> {
+  private async run(id: number, host: string, ctx: CompletionContext, ctrl: AbortController, onDelta: (text: string, i: number) => void): Promise<{ ok: boolean; reason?: LlmEndReason; done?: LlmDone }> {
     const t0 = Date.now();
     const timeout = AbortSignal.timeout(this.cfg.timeoutMs ?? 8_000);
     const signal = AbortSignal.any([ctrl.signal, timeout]);
@@ -200,6 +204,8 @@ export class LlmGateway {
     let chars = 0;
     let bytes = 0;
     let finish = '';
+    const n = Math.max(1, Math.min(COMPLETE_CANDIDATES, this.cfg.candidates ?? COMPLETE_CANDIDATES));
+    const ended = new Set<number>();
     const sizes = `prefix ${[...ctx.prefix].length}, suffix ${[...ctx.suffix].length}`;
     const info = (): LlmDone => ({ model: this.model!, totalMs: Date.now() - t0, ...(first ? { firstMs: first - t0 } : {}), ...(finish ? { finish } : {}) });
     const done = (outcome: string, kind: 'ok' | 'cancelled' | 'timeout' | 'error') => {
@@ -215,7 +221,7 @@ export class LlmGateway {
       const res = await this.fetch(`${this.base}/chat/completions`, {
         method: 'POST',
         headers: this.headers(false),
-        body: JSON.stringify(completionRequestBody(this.model!, ctx, this.cfg.maxTokens ?? 64)),
+        body: JSON.stringify(completionRequestBody(this.model!, ctx, this.cfg.maxTokens ?? 64, n)),
         signal,
       });
       if (!res.ok || !res.body) {
@@ -230,15 +236,23 @@ export class LlmGateway {
         const payloads = end ? [...sse.push(dec.decode()), ...sse.end()] : sse.push(dec.decode(value, { stream: true }));
         if (value) bytes += value.byteLength;
         for (const data of payloads) {
-          const d = parseStreamData(data);
+          const d = parseStreamChoices(data);
           if (!d) continue;
-          if (d.text) {
-            if (!first) first = Date.now();
-            chars += [...d.text].length;
-            onDelta(d.text);
+          for (const c of d.deltas) {
+            if (c.i >= n || ended.has(c.i)) continue;
+            if (c.text) {
+              if (!first) first = Date.now();
+              chars += [...c.text].length;
+              onDelta(c.text, c.i);
+            }
+            if (c.finish) {
+              ended.add(c.i);
+              if (!finish) finish = c.finish;
+            }
           }
-          if (d.done) {
-            finish = d.finish ?? 'done';
+          // [DONE], or every requested choice finished (a server that ignores `n` sends one and [DONE])
+          if (d.done || ended.size >= n) {
+            if (!finish) finish = 'done';
             await reader.cancel().catch(() => {});
             done('ok', 'ok');
             return { ok: true, done: info() };

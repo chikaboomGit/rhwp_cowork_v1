@@ -253,6 +253,16 @@
 - `ih.performFormatPaste()`: 글자 블록은 `applyCharPropsToRange`·`applyParaPropsToRange`, F5 셀 블록은 `applyCopiedCellPropsToSelection`(snapshot 작업, 중첩 표 셀은 미지원). 모두 `executeOperation`을 지나므로 잠금 게이트·기록·되돌리기가 그대로다. 적용되면 `formatCopyState`가 `null`이 된다(적용 여부 판단에 씀).
 - `ih.cursor.isInCellSelectionMode()`, `hasSelection()`, `getPosition().parentParaIndex`(셀 안), `ModalDialog`(`@/ui/dialog`, 창 바탕).
 
+## 12-2. 빈 줄의 글자 크기 (Ctrl+] / Ctrl+[, 0.8.3)
+
+한글은 글자가 없는 문단에서 블록 없이 글자 모양을 바꾸면 그 문단(문단 끝 모양) 자체를 바꾼다. 그래서 빈 줄의 높이가 글자 크기를 따라 바로 바뀐다. rhwp-studio는 블록이 없으면 `stagePendingCharShape`로 "다음 입력 서식"만 예약해서(#4162) 빈 줄이 그대로였다. `ApplyCharFormatCommand`도 `to <= from`인 문단을 건너뛴다. 엔진은 이미 된다: `Paragraph::char_shape_range_bounds`가 글자 없는 문단의 `0..0`을 문단 전체로 보고, `applyCharFormat`이 줄 배치를 다시 계산한다(셀 `applyCharFormatInCellByPath`·`setCharShapeId*`도 같은 경계).
+
+- **결정**: 어댑터가 `InputHandler.prototype.applyCharFormat`(private, 툴바 `format-char`, `adjustFontSize`, 굵게 등 토글이 모두 지남)을 감싼다. 선택·F5 셀 블록이 없고 머리말·꼬리말·각주가 아니며 캐럿 문단 길이가 0이면(`getParagraphLength` / `getCellParagraphLengthByPath` + `cellPathForEdit`), 대기 서식을 비우고 `EmptyParagraphCharFormat` 명령(type `applyCharFormat`)을 `executeOperation({kind:'command'})`로 실행한다. 실행은 `applyCharFormat(…, 0, 0, props)`, 되돌리기·다시 실행은 전후 `charShapeId`(`getCharPropertiesAt` / `getCellCharPropertiesAtByPath`의 offset 0)를 `setCharShapeId*`로 되돌린다(`setCharShapeRuns`는 `start == end`에서 아무것도 안 하므로 못 씀). 모두 A 연산(`format`)이라 다른 참여자에게 그대로 전해진다.
+- `adjustFontSize`도 감싼다: 블록 없이 대기 서식에 `fontSize`가 있으면 거기서 1pt씩 센다(업스트림은 캐럿 앞 글자를 다시 읽어 한 단계만 바뀜).
+- 키맵이 `Ctrl+[`/`Ctrl+]`를 물리 키(`BracketLeft`/`BracketRight`)로 받아 `format:font-size-decrease`/`-increase`를 실행한다(업스트림은 `e.key`로 맞추므로 IME 조합 중 `Process`면 놓침). 조합 중이면 확정 뒤 실행한다.
+- 쓰는 내부: `ih.getNonEmptySelection()`, `ih.getSelectedCellBlock()`, `ih.getPendingCharShape()`, `ih.pendingCharShape`/`pendingCharShapeAnchor`, `cellPathForEdit`(`@/engine/command`).
+- 참고(업스트림 동작): 표 칸의 글자를 키워도 세션 안에서는 표 개체의 저장 높이(`getControls`의 `Height`)가 그대로이고, 저장한 파일을 다시 열면 새로 잰다. 업스트림 `ApplyCharFormatCommand`(글자가 있는 칸)도 같다.
+
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 
 2026-12-14에 개발용 WASM(LTO 끔)과 `tests/e2e/coedit.e2e.ts`(chrome-headless-shell 159, 호스트와 참여자 3명)로 확인한 결과입니다.

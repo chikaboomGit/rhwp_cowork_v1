@@ -30,6 +30,8 @@ import {
   checkInviteBody,
   checkJoinBody,
   cleanCompletion,
+  encodeLlmChunk,
+  rankCompletions,
   parseLlmFeedback,
   PROMPT_VERSION,
   type CompletionContext,
@@ -235,7 +237,7 @@ class RelaySession {
   /** Running autocomplete requests of this host (tunnel id -> cancel). */
   private llmReqs = new Map<number, () => void>();
   /** Answered requests kept a minute for the editor's feedback (training record only). */
-  private answered = new Map<number, { ctx: CompletionContext; raw: string; done: LlmDone; at: number }>();
+  private answered = new Map<number, { ctx: CompletionContext; raws: string[]; done: LlmDone; at: number }>();
   /** Random per session: rows name sessions by this, never by port or address. */
   private readonly trainTag = randomBytes(6).toString('hex');
   private sockets = new Set<Socket>();
@@ -428,26 +430,26 @@ class RelaySession {
     this.llmReqs.get(id)?.(); // a reused id replaces the old request
     const req = parseJsonObject(payload, 32 * 1024);
     const ctx = this.relay.opts.train ? checkCompletionContext(req) : null;
-    let raw = '';
+    const raws: string[] = [];
     const cancel = llm.complete(
       `port ${this.port}`,
       req,
-      (text) => {
+      (text, i) => {
         if (this.llmReqs.get(id) !== cancel) return;
-        if (ctx && raw.length < 4096) raw += text;
-        this.toHost(TUN_LLM_CHUNK, id, new TextEncoder().encode(text));
+        if (ctx && (raws[i] ?? '').length < 4096) raws[i] = (raws[i] ?? '') + text;
+        this.toHost(TUN_LLM_CHUNK, id, encodeLlmChunk(i, text));
       },
       (ok, reason, done) => {
         if (this.llmReqs.get(id) !== cancel) return;
         this.llmReqs.delete(id);
-        if (ok && ctx && done && raw) this.remember(id, { ctx, raw, done, at: Date.now() });
+        if (ok && ctx && done && raws.some(Boolean)) this.remember(id, { ctx, raws: Array.from(raws, (x) => x ?? ''), done, at: Date.now() });
         end(ok, reason);
       },
     );
     this.llmReqs.set(id, cancel);
   }
 
-  private remember(id: number, a: { ctx: CompletionContext; raw: string; done: LlmDone; at: number }): void {
+  private remember(id: number, a: { ctx: CompletionContext; raws: string[]; done: LlmDone; at: number }): void {
     const old = Date.now() - 60_000;
     for (const [k, v] of this.answered) {
       if (v.at >= old && this.answered.size < 500) break;
@@ -469,8 +471,10 @@ class RelaySession {
     if (Date.now() - a.at > 60_000) return;
     const fb = parseLlmFeedback(parseJsonObject(payload, 8 * 1024));
     if (!fb) return;
-    const cleaned = cleanCompletion(a.raw, a.ctx.prefix, a.ctx.suffix);
-    if (!cleaned.startsWith(fb.shown)) return;
+    // the suggestion shown must be (the start of) one the relay made of its own samples
+    const raw = a.raws.find((x) => cleanCompletion(x, a.ctx.prefix, a.ctx.suffix).startsWith(fb.shown));
+    if (raw === undefined) return;
+    const offered = rankCompletions(a.raws, a.ctx.prefix, a.ctx.suffix);
     train.add({
       ts: Date.now(),
       session: this.trainTag,
@@ -479,8 +483,10 @@ class RelaySession {
       promptVersion: PROMPT_VERSION,
       prefix: a.ctx.prefix,
       suffix: a.ctx.suffix,
-      raw: a.raw,
+      raw,
       shown: fb.shown,
+      ...(offered.length > 1 ? { candidates: offered } : {}),
+      ...(fb.rank !== undefined ? { rank: fb.rank } : {}),
       outcome: fb.outcome,
       ...(fb.kept !== undefined ? { kept: fb.kept } : {}),
       ...(fb.undone !== undefined ? { undone: fb.undone } : {}),

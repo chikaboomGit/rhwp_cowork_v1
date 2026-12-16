@@ -1186,7 +1186,7 @@ async function runRelay(args: string[]): Promise<void> {
         { label: `등록 포트 ${c.port}, 세션 포트 ${c.ports.from}-${c.ports.to}`, enabled: false },
         { label: `업데이트 제공: ${relay.exeOffered ? '예(검증됨)' : '아니요(검증 서버 확인 전)'}`, enabled: false },
         { label: `자동완성(모델 서버): ${llmState}`, enabled: false },
-        { label: `학습 기록: ${train ? '켜짐(호스트가 허용한 공동편집만)' : '꺼짐'}`, enabled: false },
+        { label: `학습 기록: ${train ? '켜짐(호스트가 끄지 않은 공동편집)' : '꺼짐'}`, enabled: false },
         { type: 'separator' },
         ...(list.length
           ? list.map((s) => ({ label: `포트 ${s.port} — 호스트 ${s.hostIp}${s.connected ? '' : ' (연결 끊김)'}, 참여자 ${s.participants}명`, enabled: false }))

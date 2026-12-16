@@ -346,7 +346,7 @@
   position: absolute;
   z-index: 40;
   max-width: 520px;
-  padding: 4px 8px;
+  padding: 4px 2px;
   border: 1px solid #c7d2fe;
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.97);
@@ -362,14 +362,31 @@
   display: none;
 }
 
+.rc-suggest-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 .rc-suggest-text {
+  padding: 0 6px;
+  border-radius: 4px;
   color: #374151;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* the one Tab puts in (↑/↓ move it) */
+.rc-suggest-text.rc-suggest-sel {
+  background: #e0e7ff;
+  color: #1e1b4b;
 }
 
 .rc-suggest-hint {
-  margin-left: 10px;
+  margin: 2px 6px 0;
   color: #9ca3af;
   font-size: 11px;
+  line-height: 16px;
 }
 
 /* from the host PC's word dictionary (no model reachable) */

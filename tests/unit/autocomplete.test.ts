@@ -81,6 +81,8 @@ async function fakeVllm() {
     /** When set, requests without "Bearer <requireKey>" get 401 (a server that needs a key). */
     requireKey: '',
     pieces: ['회의', ' 결과를', ' 보고드립니다.'],
+    /** Texts of choices 1.. (sent whole, when the request asks for n > 1). */
+    alts: [] as string[],
     bodies: [] as Array<Record<string, unknown>>,
     auth: [] as string[],
     closed: 0,
@@ -117,11 +119,14 @@ async function fakeVllm() {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const ev = (o: unknown) => res.write(`data: ${JSON.stringify(o)}\n\n`);
       let i = 0;
+      const n = Number(st.bodies.at(-1)?.n ?? 1);
+      const alts = st.alts.slice(0, n - 1);
       const next = () => {
         if (res.destroyed) return;
         if (st.mode === 'hang' && i === 1) return; // one piece, then nothing
         if (i < st.pieces.length) {
           ev({ choices: [{ index: 0, delta: { content: st.pieces[i++] } }] });
+          if (i === 1) alts.forEach((t, k) => ev({ choices: [{ index: k + 1, delta: { content: t }, finish_reason: 'stop' }] }));
           setTimeout(next, 20);
           return;
         }
@@ -571,19 +576,21 @@ test('training record end to end: only with the host consent, the relay checks w
         await sleep(200);
         s.send({ t: 'complete', id, prefix, suffix: '' });
         await within('answer', s.until(() => of('completeEnd', id)[0]));
-        return of('completeChunk', id).map((m) => m.text).join('');
+        return of('completeChunk', id).filter((m) => (m.i ?? 0) === 0).map((m) => m.text).join('');
       };
       return { h, s, of, ask };
     };
 
     const a = await open();
-    // offered (the relay keeps a record), not on until the host allows it
+    // offered (the relay keeps a record) and on by default; the host can turn it off
     await within('train offered', a.s.until(() => a.of('train').find((m) => m.offered)));
-    assert.deepEqual(a.of('train').at(-1), { t: 'train', offered: true, on: false });
+    assert.deepEqual(a.of('train').at(-1), { t: 'train', offered: true, on: true });
+    a.h.hub.setTrainConsent(false);
+    await within('train off', a.s.until(() => a.of('train').find((m) => !m.on)));
     let raw = await a.ask('c1', '2026년 정기 회의');
     a.s.send({ t: 'completeFeedback', id: 'c1', outcome: 'accepted', shown: '결과를 보고드립니다.', kept: true, undone: false });
     await sleep(300);
-    assert.equal(rows().length, 0, 'no consent, no row');
+    assert.equal(rows().length, 0, 'the host turned it off, no row');
 
     a.h.hub.setTrainConsent(true);
     await within('train on', a.s.until(() => a.of('train').find((m) => m.on)));
@@ -612,6 +619,20 @@ test('training record end to end: only with the host consent, the relay checks w
     a.s.send({ t: 'completeFeedback', id: 'c4', outcome: 'accepted', shown, kept: true, undone: false });
     await waitFor('second row', () => rows().length === 2);
     assert.deepEqual(rows().map((x) => x.outcome), ['ignored', 'accepted']);
+    assert.equal(rows()[1]!.candidates, null, 'one suggestion: no list');
+
+    // several suggestions (vLLM n): the editor took the second; the row keeps its rank and the list
+    v.st.alts = ['검토 의견을 정리함.'];
+    await a.ask('c6', '2026년 정기 회의');
+    assert.equal(v.st.bodies.at(-1)!.n, 5, 'five samples asked for');
+    assert.equal(a.of('completeChunk', 'c6').filter((m) => m.i === 1).map((m) => m.text).join(''), '검토 의견을 정리함.');
+    a.s.send({ t: 'completeFeedback', id: 'c6', outcome: 'accepted', shown: '검토 의견을 정리함.', rank: 1, offered: 2, kept: true, undone: false });
+    await waitFor('third row', () => rows().length === 3);
+    const r2 = rows()[2]!;
+    assert.equal(r2.rank, 1);
+    assert.equal(r2.raw, '검토 의견을 정리함.', 'the chosen sample');
+    assert.deepEqual(JSON.parse(String(r2.candidates)), [shown, '검토 의견을 정리함.']);
+    v.st.alts = [];
 
     // the host stops it: no more rows
     a.h.hub.setTrainConsent(false);
@@ -619,7 +640,7 @@ test('training record end to end: only with the host consent, the relay checks w
     await a.ask('c5', '2026년 정기 회의');
     a.s.send({ t: 'completeFeedback', id: 'c5', outcome: 'dismissed', shown });
     await sleep(300);
-    assert.equal(rows().length, 2);
+    assert.equal(rows().length, 3);
 
     // a DRM document (taken from Hangul): never offered, even when the host says yes
     const d = await open(new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 7]));
@@ -628,7 +649,7 @@ test('training record end to end: only with the host consent, the relay checks w
     d.s.send({ t: 'completeFeedback', id: 'd1', outcome: 'accepted', shown });
     await sleep(300);
     assert.equal(d.of('train').filter((m) => m.offered).length, 0);
-    assert.equal(rows().length, 2);
+    assert.equal(rows().length, 3);
 
     const log = relayLog.join('\n');
     assert.ok(!log.includes('회의') && !log.includes('결과 보고'), 'the relay log has no text');

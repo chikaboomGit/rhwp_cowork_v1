@@ -11,6 +11,8 @@ export const COMPLETE_MAX_SUFFIX = 600;
 export const COMPLETE_MAX_OUTPUT = 80;
 /** No request before this many non-space characters precede the caret in its paragraph. */
 export const COMPLETE_MIN_PREFIX = 2;
+/** Suggestions offered at once (↑/↓ to choose, user request 2026-12-16): model samples and dictionary words. */
+export const COMPLETE_CANDIDATES = 5;
 /** Where the caret is in the prompt. */
 export const CURSOR_MARK = '⟨커서⟩';
 
@@ -73,14 +75,17 @@ export function buildCompletionMessages(ctx: CompletionContext): ChatMessage[] {
   return [{ role: 'user', content: rules.join('\n') }];
 }
 
-/** Request body for an OpenAI-compatible /v1/chat/completions (vLLM). */
-export function completionRequestBody(model: string, ctx: CompletionContext, maxTokens = 64): Record<string, unknown> {
+/**
+ * Request body for an OpenAI-compatible /v1/chat/completions (vLLM). With `n` > 1 the model samples
+ * that many continuations in one request (streamed with their choice index); they are sampled a
+ * little warmer so they differ, and the ones it gives most often go first (rankCompletions).
+ */
+export function completionRequestBody(model: string, ctx: CompletionContext, maxTokens = 64, n = 1): Record<string, unknown> {
   return {
     model,
     messages: buildCompletionMessages(ctx),
     stream: true,
-    temperature: 0.2,
-    top_p: 0.9,
+    ...(n > 1 ? { n, temperature: 0.7, top_p: 0.95 } : { temperature: 0.2, top_p: 0.9 }),
     max_tokens: maxTokens,
     stop: ['\n'],
   };
@@ -121,7 +126,42 @@ export interface StreamDelta {
   finish?: string;
 }
 
-/** One `data:` payload of a chat completion stream; null when it is not one. */
+export interface ChoiceDelta {
+  /** Choice index (0 when the server gives none). */
+  i: number;
+  text: string;
+  /** This choice ended. */
+  finish?: string;
+}
+
+/**
+ * One `data:` payload of a chat completion stream with any number of choices; `done` only for
+ * `[DONE]`. Null when it is not one.
+ */
+export function parseStreamChoices(data: string): { deltas: ChoiceDelta[]; done: boolean } | null {
+  if (data === '[DONE]') return { deltas: [], done: true };
+  let o: unknown;
+  try {
+    o = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (!o || typeof o !== 'object') return null;
+  const choices = (o as { choices?: unknown }).choices;
+  if (!Array.isArray(choices)) return null;
+  const deltas: ChoiceDelta[] = [];
+  for (const raw of choices) {
+    const c = raw as { index?: unknown; delta?: { content?: unknown }; text?: unknown; finish_reason?: unknown } | null;
+    if (!c || typeof c !== 'object') continue;
+    const i = Number.isInteger(c.index) && (c.index as number) >= 0 ? (c.index as number) : 0;
+    const text = typeof c.delta?.content === 'string' ? c.delta.content : typeof c.text === 'string' ? c.text : '';
+    const finish = typeof c.finish_reason === 'string' ? c.finish_reason : undefined;
+    deltas.push(finish ? { i, text, finish } : { i, text });
+  }
+  return { deltas, done: false };
+}
+
+/** One `data:` payload of a chat completion stream (first choice only); null when it is not one. */
 export function parseStreamData(data: string): StreamDelta | null {
   if (data === '[DONE]') return { text: '', done: true };
   let o: unknown;
@@ -267,10 +307,31 @@ export function cleanCompletion(raw: string, prefix: string, suffix: string, opt
   return /[\p{L}\p{N}]/u.test(s) ? s : '';
 }
 
+/**
+ * Model outputs (one per sampled choice, in choice order) -> distinct cleaned suggestions, at most
+ * COMPLETE_CANDIDATES. While streaming (`partial`) they keep choice order; at the end the text the
+ * model gave most often goes first (ties keep choice order). Shared by the editor (what it shows)
+ * and the relay (what it records), so both see the same list.
+ */
+export function rankCompletions(raws: readonly string[], prefix: string, suffix: string, opts: CleanOptions = {}): string[] {
+  const seen = new Map<string, { n: number; first: number }>();
+  raws.forEach((raw, i) => {
+    if (typeof raw !== 'string' || !raw) return;
+    const t = cleanCompletion(raw, prefix, suffix, opts);
+    if (!t) return;
+    const e = seen.get(t);
+    if (e) e.n++;
+    else seen.set(t, { n: 1, first: i });
+  });
+  const list = [...seen.entries()];
+  if (!opts.partial) list.sort((a, b) => b[1].n - a[1].n || a[1].first - b[1].first);
+  return list.slice(0, COMPLETE_CANDIDATES).map(([t]) => t);
+}
+
 // ---------------------------------------------------------------- feedback
 //
 // What became of a suggestion that was shown (docs/autocomplete.md 10), recorded by the relay for
-// training when it runs with --train-db and the host allowed it for the session. The editor
+// training when it runs with --train-db and the host has not turned it off for the session. The editor
 // observes, the host passes it on, the relay joins it with the request it answered itself.
 
 /** Version of buildCompletionMessages: stored with each record so the prompt can be rebuilt. */
@@ -292,6 +353,9 @@ export interface CompletionFeedback {
   undone?: boolean;
   /** Not accepted, but this many of its first characters were typed by hand. */
   typedMatch?: number;
+  /** Several suggestions were offered: `shown` was number `rank` (0 = the top one) of `offered`. */
+  rank?: number;
+  offered?: number;
 }
 
 /** A feedback message within the limits, or null. */
@@ -314,6 +378,13 @@ export function checkFeedback(o: unknown): CompletionFeedback | null {
     if (!Number.isInteger(r.typedMatch) || (r.typedMatch as number) < 0 || (r.typedMatch as number) > COMPLETE_MAX_OUTPUT) return null;
     fb.typedMatch = r.typedMatch as number;
   }
+  for (const k of ['rank', 'offered'] as const) {
+    if (r[k] === undefined) continue;
+    const v = r[k] as number;
+    if (!Number.isInteger(v) || v < (k === 'rank' ? 0 : 1) || v > COMPLETE_CANDIDATES) return null;
+    fb[k] = v;
+  }
+  if (fb.rank !== undefined && fb.offered !== undefined && fb.rank >= fb.offered) return null;
   return fb;
 }
 

@@ -8,8 +8,14 @@ import {
   cleanCompletion,
   completionRequestBody,
   COMPLETE_MAX_PREFIX,
+  checkFeedback,
+  COMPLETE_CANDIDATES,
   CURSOR_MARK,
+  decodeLlmChunk,
+  encodeLlmChunk,
+  parseStreamChoices,
   parseStreamData,
+  rankCompletions,
   SseReader,
 } from '../../packages/protocol/src/index.ts';
 
@@ -107,4 +113,41 @@ test('SSE: lines split across chunks, [DONE], finish reasons', () => {
   assert.deepEqual(parseStreamData(JSON.stringify({ choices: [{ text: '가' }] })), { text: '가', done: false });
   // comments and other fields are ignored, CRLF lines are read
   assert.deepEqual(new SseReader().push(': ping\r\nevent: x\r\ndata: [DONE]\r\n'), ['[DONE]']);
+});
+
+test('several suggestions: n in the request, choices by index, ranking, the tunnel chunk, feedback rank', () => {
+  // one sample: as before; several: n, a little warmer
+  assert.equal(completionRequestBody('gemma', { prefix: 'a', suffix: '' }).n, undefined);
+  const b = completionRequestBody('gemma', { prefix: 'a', suffix: '' }, 64, COMPLETE_CANDIDATES);
+  assert.equal(b.n, 5);
+  assert.ok((b.temperature as number) > 0.2);
+
+  // stream events carry the choice index; several choices in one event are read too
+  assert.deepEqual(parseStreamChoices(JSON.stringify({ choices: [{ index: 2, delta: { content: '가' } }] })), { deltas: [{ i: 2, text: '가' }], done: false });
+  assert.deepEqual(parseStreamChoices(JSON.stringify({ choices: [{ index: 0, delta: { content: '나' } }, { index: 1, delta: {}, finish_reason: 'stop' }] })), {
+    deltas: [{ i: 0, text: '나' }, { i: 1, text: '', finish: 'stop' }],
+    done: false,
+  });
+  assert.deepEqual(parseStreamChoices(JSON.stringify({ choices: [{ delta: { content: '다' } }] })), { deltas: [{ i: 0, text: '다' }], done: false }, 'no index: 0');
+  assert.deepEqual(parseStreamChoices('[DONE]'), { deltas: [], done: true });
+  assert.equal(parseStreamChoices('nope'), null);
+
+  // ranking: cleaned, distinct, the most frequent first (ties in choice order); while streaming, choice order
+  const prefix = '2026년 정기 회의';
+  const raws = ['회의 결과를 보고함.', '결과를 정리함.', '회의 결과를 보고함.', '', '회의'];
+  assert.deepEqual(rankCompletions(raws, prefix, ''), [' 결과를 보고함.', '결과를 정리함.']);
+  assert.deepEqual(rankCompletions(['가 나', '다 라', '다 라'], '앞 ', ''), ['다 라', '가 나']);
+  assert.deepEqual(rankCompletions(['가 나', '다 라', '다 라'], '앞 ', '', { partial: true }), ['가 나', '다 라']);
+  assert.equal(rankCompletions(Array.from({ length: 8 }, (_, i) => `후보 ${i}번`), '앞 ', '').length, COMPLETE_CANDIDATES);
+
+  // the tunnel chunk: index byte + text; a plain-text chunk (older relay) is not taken for one
+  assert.deepEqual(decodeLlmChunk(encodeLlmChunk(3, '보고함')), { i: 3, text: '보고함' });
+  assert.equal(decodeLlmChunk(new TextEncoder().encode('보고함')), null);
+  assert.equal(decodeLlmChunk(new Uint8Array([1])), null);
+
+  // feedback: rank within what was offered
+  assert.deepEqual(checkFeedback({ outcome: 'accepted', shown: '가', rank: 1, offered: 3 }), { outcome: 'accepted', shown: '가', rank: 1, offered: 3 });
+  assert.equal(checkFeedback({ outcome: 'accepted', shown: '가', rank: 3, offered: 3 }), null);
+  assert.equal(checkFeedback({ outcome: 'accepted', shown: '가', rank: 9 }), null);
+  assert.equal(checkFeedback({ outcome: 'accepted', shown: '가', offered: 0 }), null);
 });

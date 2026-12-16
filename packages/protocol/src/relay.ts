@@ -23,7 +23,7 @@
 // relay builds the prompt itself and streams the model's text back. The relay reads this text; the
 // model server should be reached over https (--vllm-url https://...).
 
-import { checkFeedback, type CompletionFeedback } from './complete.ts';
+import { checkFeedback, COMPLETE_CANDIDATES, type CompletionFeedback } from './complete.ts';
 import { fromBase64Url, parseHello, TAG_BYTES, toBase64Url } from './secure.ts';
 
 /** Version of the tunnel protocol (not the app version). 2: encrypted tunnel. */
@@ -40,7 +40,7 @@ export const TUN_WS_REFUSE = 22; // host -> relay {status}
 export const TUN_WS_MSG = 23; // both            kind byte || data
 export const TUN_WS_CLOSE = 24; // both          {code}
 export const TUN_LLM_REQ = 30; // host -> relay  CompletionContext     (id = request)
-export const TUN_LLM_CHUNK = 31; // relay -> host UTF-8 text (new model output)
+export const TUN_LLM_CHUNK = 31; // relay -> host choice index byte || UTF-8 text (new model output)
 export const TUN_LLM_END = 32; // relay -> host  LlmEndMsg
 export const TUN_LLM_CANCEL = 33; // host -> relay {}
 export const TUN_LLM_FEEDBACK = 34; // host -> relay LlmFeedbackMsg   (id = the answered request)
@@ -219,6 +219,21 @@ export function parseAssigned(o: Record<string, unknown> | null): AssignedMsg | 
   if (!o || !isPort(o.port) || typeof o.resume !== 'string' || typeof o.relay !== 'string' || !APP_VERSION_RE.test(o.relay)) return null;
   if (o.policy !== 'same' && o.policy !== 'verified') return null;
   return { port: o.port, resume: o.resume, relay: o.relay, policy: o.policy, ...(o.llm === true ? { llm: true } : {}), ...(o.llm === true && o.train === true ? { train: true } : {}) };
+}
+
+/** TUN_LLM_CHUNK payload: which suggestion (model choice index) and its new text. */
+export function encodeLlmChunk(i: number, text: string): Uint8Array {
+  const t = new TextEncoder().encode(text);
+  const out = new Uint8Array(1 + t.length);
+  out[0] = i;
+  out.set(t, 1);
+  return out;
+}
+
+/** Null for anything else (an index out of range, e.g. a plain-text chunk of an older relay). */
+export function decodeLlmChunk(p: Uint8Array): { i: number; text: string } | null {
+  if (p.length < 2 || p[0]! >= COMPLETE_CANDIDATES) return null;
+  return { i: p[0]!, text: new TextDecoder().decode(p.subarray(1)) };
 }
 
 /** TUN_LLM_FEEDBACK payload: the editor's feedback and a per-session pseudonym of the user (no name). */

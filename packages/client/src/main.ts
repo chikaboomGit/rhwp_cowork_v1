@@ -2,7 +2,7 @@
 // installs the hooks first, then boots the unmodified studio, then connects.
 
 import './cowork.css';
-import type { DocInfo, SequencedBatch, Step } from '../../protocol/src/index.ts';
+import type { DocInfo, ParaAddr, SequencedBatch, Step } from '../../protocol/src/index.ts';
 import { BusyDialog, installPasteProgress, showRemoteBusy } from './busy.ts';
 import { flush, installCapture, localBlob, setCaptureSuspended } from './capture.ts';
 import { Gates } from './gates.ts';
@@ -13,6 +13,8 @@ import { RemoteApplier } from './remote-apply.ts';
 import {
   bodyCharProps,
   caretContext,
+  caretScreenRect,
+  charPropsAt,
   digestSource,
   dispatchCommand,
   documentTexts,
@@ -123,6 +125,16 @@ const autocomplete = new Autocomplete({
   boldAt(para: number, off: number) {
     return bodyCharProps({ sec: 0, path: [], para }, off)?.bold ?? null;
   },
+  /** Tests: font size (HWPUNIT, 1 pt = 100) of the body character at `off` of paragraph `para` (section 0). */
+  fontSizeAt(para: number, off: number) {
+    return bodyCharProps({ sec: 0, path: [], para }, off)?.fontSize ?? null;
+  },
+  /** Tests: font size of the character at `off` of any body or table-cell paragraph. */
+  fontSizeIn(addr: ParaAddr, off: number) {
+    return charPropsAt(addr, off)?.fontSize ?? null;
+  },
+  /** Tests: the caret's top in page pixels (moves when the lines above change height). */
+  caretTop: () => caretScreenRect()?.top ?? null,
   /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
   documentTexts: () => [...documentTexts()],
   digestSource,

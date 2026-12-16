@@ -1,6 +1,6 @@
 # 인라인 자동완성 (vLLM Gemma, 중계 서버 경유)
 
-상태: 구현 끝, 사내 vLLM 실기 확인 대기 (2026-12-15)
+상태: 구현 끝, 사내 vLLM 실기 확인 대기 (2026-12-15; 추천 5개·Ctrl+Space 2026-12-16, 11절)
 
 ## 1. 목표와 사용자 결정 (2026-12-15)
 
@@ -31,7 +31,7 @@
 - 편집기에서 호스트까지는 IPC가 아니라 기존 암호 WebSocket 하나로 간다. 브라우저 참여자는 IPC를 쓸 수 없고, 호스트 창의 WebSocket도 같은 main 프로세스로 들어가기 때문이다.
 - 호스트가 모델이 있는 중계 서버에 연결된 동안만 쓸 수 있다(`assigned.llm`). hub는 바뀔 때마다 `{t:'llm', available}`를 모두에게 알린다. 직접 링크로 들어온 참여자도 쓸 수 있다(중계 서버는 호스트가 모델에 닿는 길일 뿐이다).
 - 중계 서버의 허용 목록(`relayRoute`)은 바뀌지 않았다. 새 HTTP 경로가 없고, 터널에 프레임 4종이 늘었다.
-  - `TUN_LLM_REQ{prefix,suffix}`, `TUN_LLM_CHUNK`(UTF-8 글), `TUN_LLM_END{ok,reason?}`, `TUN_LLM_CANCEL`
+  - `TUN_LLM_REQ{prefix,suffix}`, `TUN_LLM_CHUNK`(추천 번호 1바이트 + UTF-8 글, 0.8.3), `TUN_LLM_END{ok,reason?}`, `TUN_LLM_CANCEL`
   - 중계 서버는 자유 형식 프롬프트를 받지 않는다. 글자 수를 확인하고(`checkCompletionContext`: 앞 2000자, 뒤 600자) 프롬프트를 스스로 만든다(`buildCompletionMessages`).
 - 취소는 끝까지 전파된다. 새 키 → `completeCancel` → hub가 upstream 취소 → `TUN_LLM_CANCEL` → `AbortController.abort()` → 모델 서버 연결이 끊긴다(시험이 모델 서버 쪽 소켓 닫힘까지 확인).
 - 제한:
@@ -90,7 +90,7 @@
 5. 길이: 80자를 넘으면 뒤쪽 절반에서 문장 끝이나 공백을 찾아 자른다. 글자·숫자가 없으면 버린다.
 6. 스트리밍 중(`partial`)에는 지금까지의 출력이 prefix 안에 들어 있으면(되풀이가 진행 중일 수 있음) 아직 보여 주지 않는다.
 
-프롬프트(`buildCompletionMessages`): Gemma 채팅 템플릿에는 system 역할이 없으므로 규칙을 user 턴에 넣는다. 매개변수는 `temperature 0.2`, `top_p 0.9`, `max_tokens 64`, `stop ["\n"]`, `stream true`다.
+프롬프트(`buildCompletionMessages`): Gemma 채팅 템플릿에는 system 역할이 없으므로 규칙을 user 턴에 넣는다. 매개변수는 `temperature 0.2`, `top_p 0.9`, `max_tokens 64`, `stop ["\n"]`, `stream true`다(0.8.3부터 추천 5개: `n 5`, `temperature 0.7`, `top_p 0.95`, 11절).
 
 ## 5. 중계 서버 설정과 로그
 
@@ -217,7 +217,7 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
   - 세션이 기록 중일 때만(`{t:'train', on:true}`) 보낸다. 단어 사전 추천은 보내지 않는다. 기록 중이면 상자에 "기록 중"이 나온다.
 - **호스트 hub** (`hub.ts`)
   - `{t:'train', offered, on}`을 알린다. `offered`는 중계 서버가 `train: true`를 알렸고 DRM 문서가 아닐 때다.
-  - 허용은 호스트만 바꾼다(`trainConsent`, 공유 패널 스위치, 세션마다, 처음에는 꺼짐).
+  - 허용은 호스트만 바꾼다(`trainConsent`, 공유 패널 스위치, 세션마다). 처음에는 켜져 있다(사용자 결정 2026-12-16).
   - 모델이 답한 요청만 1분 동안 기억하고, 사용자별로 분당 60건까지 받는다.
   - 사용자는 `sha256(세션 소금:id)` 앞 12자로만 보낸다(`TUN_LLM_FEEDBACK`).
 - **중계 서버** (`relay-server.ts`, `train-store.ts`)
@@ -233,3 +233,16 @@ rhwp-cowork.exe --relay [--port 7800] [--ports 7801-7899]
     - 끝에서 끝: 허용 전에는 기록 없음, 허용 뒤 `ignored`와 `accepted` 한 줄씩. 중계 서버가 만들지 않은 글, 두 번째 보고, 모르는 id는 쓰지 않음. 허용을 끄면 멈춤. DRM 문서는 제공하지 않음. 로그에 글이 없음
   - e2e `--relay`: 허용하면 모든 편집기가 "기록 중"이 되고, Tab과 Esc가 각각 `accepted`(`kept=1`)와 `dismissed` 줄이 된다.
 - **C단계(남음)**: `scripts/export-training.mjs`로 KTO/DPO/SFT JSONL을 만들고, Unsloth 운영 문서를 쓴다.
+
+## 11. 추천 5개와 Ctrl+Space (0.8.3, 사용자 요청 2026-12-16)
+
+- 요청: 추천이 하나만 나오니 위아래 방향키로 고를 수 있게 상위 5개를 보여 줄 것. 기다리는 것 말고 Ctrl+Space로 바로 추천을 받을 것.
+- **모델**: 중계 서버가 한 요청에 `n: 5`로 다섯 개를 뽑는다(`COMPLETE_CANDIDATES`, `completionRequestBody(…, n)`). 서로 다르게 나오도록 `temperature 0.7`, `top_p 0.95`로 조금 덥힌다. vLLM은 선택지 번호(`index`)를 붙여 섞어 흘려 보내고, `parseStreamChoices`가 번호별로 읽는다. 다섯 개가 모두 끝나거나 `[DONE]`이면 끝이다(`n`을 모르는 서버는 하나만 보내고 `[DONE]`).
+- **순서**: `rankCompletions`가 각 출력을 `cleanCompletion`하고 같은 글을 합친다. 끝나면 **모델이 여러 번 낸 글이 위**, 같으면 선택지 순서다(스트리밍 중에는 선택지 순서). 편집기(보여 주는 목록)와 중계 서버(기록하는 목록)가 같은 함수를 쓴다.
+- **전송**: `TUN_LLM_CHUNK`는 추천 번호 1바이트 + 글(`encodeLlmChunk`/`decodeLlmChunk`; 예전 중계 서버의 글만 든 조각은 번호가 맞지 않아 버림). hub → 편집기 `completeChunk{id, text, i?}`(`i` 없으면 0). 같은 앱 버전끼리만 붙으므로(`same`) 터널 버전은 그대로 2다.
+- **단어 사전**: `LocalSuggester.suggestions(prefix, suffix, 5)`. 첫째는 예전 `suggest`와 같고, 나머지는 다음으로 그럴듯한 첫 낱말(치던 낱말의 다른 완성, 또는 앞 낱말 뒤에 두 번 이상 나온 다른 낱말)에 그 뒤 이어질 낱말을 붙인다.
+- **상자**: 줄마다 하나, 골라진 줄은 배경색(`.rc-suggest-sel`). 안내 "↑↓ 고르기 · Tab 넣기 · Esc 닫기". ↑/↓는 추천이 둘 이상일 때만 상자가 가져간다(하나면 커서 이동). 글이 자라거나 끝난 뒤 순서가 바뀌어도 사용자가 고른 글은 그대로 골라져 있다.
+- **Ctrl+Space**(`Autocomplete.askNow`): 기다림 없이 바로 요청한다. [자동완성 추천 보기]가 꺼져 있어도 되고, 낱말 가운데("보|고서")에서도 묻는다. 같은 자리에 이미 요청했거나 상자가 떠 있으면 그대로 둔다. 조합 중이면 확정된 뒤 묻는다. 쓸 수 없거나(모델·사전 없음, 남의 잠금), 글이 두 자보다 적거나, 추천이 없거나 실패하면 토스트로 알린다.
+- **학습 기록**: 피드백에 `rank`(고른 것의 순번, 0이 맨 위)와 `offered`(보인 개수)를 더한다(`checkFeedback`). 중계 서버는 보인 글이 **자기 표본 중 하나**를 정리한 것의 앞부분인지 확인하고, 그 표본을 `raw`로, 자기가 매긴 목록을 `candidates`(JSON 배열, 위부터)로, `rank`를 함께 쓴다(스키마 2: 기존 파일은 열 때 열을 더하고 `v_events`를 다시 만든다). 고른 것과 고르지 않은 것이 함께 남으므로 나중에 선호 학습(DPO 등)의 쌍으로 쓸 수 있다.
+- **모델 서버 부하**: 요청마다 최대 5배의 토큰을 만든다. 첫 글자 지연과 GPU 사용량을 실기에서 확인한다.
+- **검증**: 단위 `complete.test.ts`(n, 선택지 번호, 순서, 조각 형식, rank 검사), `local-suggest.test.ts`(사전 여러 개), `autocomplete.test.ts`(중계 서버를 거친 두 번째 추천과 `rank`·`candidates` 기록). e2e 직접 연결: 추천 3개가 줄마다 보이고 ↓↓↑로 둘째를 골라 Tab이 모두에게 반영, 자동 추천을 끄고 Ctrl+Space로 바로 추천. `--relay`: 가짜 모델의 두 번째 표본을 ↓로 골라 넣으면 기록에 `rank 1`.

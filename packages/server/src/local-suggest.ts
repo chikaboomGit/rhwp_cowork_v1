@@ -24,6 +24,8 @@ import { caretWords, codePoints, gramsOf, LEX_MIN_PARA, typedSince, type Grams }
 export interface LocalSuggester {
   /** A continuation for the caret at the end of `prefix`, or '' (never throws). */
   suggest(prefix: string, suffix: string): string;
+  /** Up to `max` different continuations, the likeliest first (never throws). */
+  suggestions(prefix: string, suffix: string, max: number): string[];
   /** `key` (a user) asked for a completion with this text before the caret: learn what was typed since. */
   learnTyping(key: string, prefix: string): void;
   /** Paragraph texts of a document; returns how many were new. */
@@ -204,52 +206,85 @@ export class LocalSuggest implements LocalSuggester {
 
   // ----------------------------------------------------------- suggesting
 
-  suggest(prefix: string, _suffix: string): string {
+  suggest(prefix: string, suffix: string): string {
+    return this.suggestions(prefix, suffix, 1)[0] ?? '';
+  }
+
+  suggestions(prefix: string, _suffix: string, max: number): string[] {
     try {
-      return this.suggestOrThrow(prefix);
+      return this.suggestOrThrow(prefix, Math.max(1, max));
     } catch (err) {
       this.log(`word dictionary: ${(err as Error).message}`);
-      return '';
+      return [];
     }
   }
 
-  private suggestOrThrow(prefix: string): string {
+  /**
+   * The first suggestion is the likeliest word with its likely next words; the others start with
+   * the next likeliest first words (completions of the word at the caret, or words seen after the
+   * previous ones), each followed by its own likely next words.
+   */
+  private suggestOrThrow(prefix: string, max: number): string[] {
     const { ctx, partial, needSpace } = caretWords(prefix);
-    let out = '';
-    let chain = ctx;
+    let firsts: string[];
     if (partial) {
-      if (codePoints(partial) < 2) return '';
-      const word = this.completeWord(partial, ctx);
-      if (!word) return '';
-      out = word.slice(partial.length);
-      chain = [...ctx, word].slice(-2);
+      if (codePoints(partial) < 2) return [];
+      firsts = this.completeWords(partial, ctx, max);
     } else if (!ctx.length) {
-      return '';
+      return [];
+    } else {
+      const top = this.nextWord(ctx, 0.3);
+      if (!top) return [];
+      firsts = [top, ...this.nextWords(ctx, max).filter((w) => w !== top)].slice(0, max);
     }
-    const more: string[] = [];
-    for (let i = 0; i < MAX_NEXT; i++) {
-      const w = this.nextWord(chain, i === 0 && !partial ? 0.3 : 0.4);
-      if (!w) break;
-      more.push(w);
-      chain = [...chain, w].slice(-2);
+    const out: string[] = [];
+    for (const first of firsts) {
+      // completing a word: only its missing letters (the query takes longer words only)
+      let text = partial ? first.slice(partial.length) : first;
+      let chain = [...ctx, first].slice(-2);
+      const more: string[] = [];
+      for (let i = 0; i < (partial ? MAX_NEXT : MAX_NEXT - 1); i++) {
+        const w = this.nextWord(chain, 0.4);
+        if (!w) break;
+        more.push(w);
+        chain = [...chain, w].slice(-2);
+      }
+      if (more.length) text += ' ' + more.join(' ');
+      const t = [...text].slice(0, MAX_OUT).join('');
+      if (t && !out.includes(t)) out.push(t);
     }
-    if (more.length) out += (partial || needSpace ? ' ' : '') + more.join(' ');
-    return [...out].slice(0, MAX_OUT).join('');
+    // a space first when the caret follows punctuation ("결과를," -> " 보고드립니다")
+    return !partial && needSpace ? out.map((t) => ' ' + t) : out;
   }
 
-  /** The likeliest longer word starting with `partial` (seen twice, or once right after `ctx`). */
-  private completeWord(partial: string, ctx: string[]): string | null {
+  /** Longer words starting with `partial` (seen twice, or once right after `ctx`), likeliest first. */
+  private completeWords(partial: string, ctx: string[], max: number): string[] {
     const rows = this.q.prefixWords.all(partial, `${partial}￿`) as unknown as Row[];
     const now = this.now();
-    let best: { w: string; score: number } | null = null;
+    const scored: Array<{ w: string; score: number }> = [];
     for (const r of rows) {
       const after1 = ctx.length ? this.pairCount('', ctx.at(-1)!, r.w) : 0;
       const after2 = ctx.length === 2 ? this.pairCount(ctx[0]!, ctx[1]!, r.w) : 0;
       if (r.n < 2 && after1 < 1) continue;
-      const score = r.n * 0.5 ** ((now - r.last) / (90 * DAY)) + 2 * after1 + 4 * after2;
-      if (!best || score > best.score) best = { w: r.w, score };
+      scored.push({ w: r.w, score: r.n * 0.5 ** ((now - r.last) / (90 * DAY)) + 2 * after1 + 4 * after2 });
     }
-    return best?.w ?? null;
+    // stable: equal scores keep the query's order (most frequent first)
+    return scored
+      .map((x, i) => ({ ...x, i }))
+      .sort((a, b) => b.score - a.score || a.i - b.i)
+      .slice(0, max)
+      .map((x) => x.w);
+  }
+
+  /** Words seen at least twice after `ctx` (the last two words, then the last one), most often first. */
+  private nextWords(ctx: string[], max: number): string[] {
+    const out: string[] = [];
+    const add = (w1: string, w2: string) => {
+      for (const r of this.q.nextOf.all(w1, w2) as unknown as Row[]) if (r.n >= 2 && !out.includes(r.w)) out.push(r.w);
+    };
+    if (ctx.length === 2) add(ctx[0]!, ctx[1]!);
+    if (ctx.length) add('', ctx.at(-1)!);
+    return out.slice(0, max);
   }
 
   /** The word that follows `ctx` most of the time (share >= minShare, seen at least twice). */

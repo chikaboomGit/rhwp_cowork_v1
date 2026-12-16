@@ -78,6 +78,18 @@ test('dictionary: completes a word, continues with likely words, learns typing o
     assert.equal(d.suggest('보고드립니다. ', ''), '', 'no guess at a new sentence');
     assert.equal(d.suggest('보고서를 ', ''), '', 'a pair seen once is not enough');
 
+    // several: the first is the one above, then other words that complete / follow
+    d.learnTexts(['결과를 보고합니다', '결과를 보고합니다 그리고', '결과를 정리합니다', '결과를 정리합니다 다시']);
+    const many = d.suggestions('이번 회의 결과를 보고', '', 5);
+    assert.equal(many[0], d.suggest('이번 회의 결과를 보고', ''));
+    assert.ok(many.includes('합니다'), `another completion of the word: ${JSON.stringify(many)}`);
+    assert.equal(new Set(many).size, many.length, 'no repeats');
+    const next = d.suggestions('이번 회의 결과를 ', '', 5);
+    assert.equal(next[0], '보고드립니다');
+    assert.ok(next.includes('정리합니다'), `another next word: ${JSON.stringify(next)}`);
+    assert.deepEqual(d.suggestions('결과를,', '', 5).map((t) => t.startsWith(' ')), d.suggestions('결과를,', '', 5).map(() => true), 'after a comma: all with a space');
+    assert.equal(d.suggestions('이번 회의 결과를 ', '', 1).length, 1);
+
     // the word whose neighbour matches wins over the more frequent one
     d.learnTexts(['예산 보고서 작성', '예산 보고서 검토', '연간 보고서 작성']);
     assert.equal(d.suggest('회의 결과를 보고', ''), '드립니다');
@@ -147,10 +159,10 @@ class FakeModel implements LlmUpstream {
   available(): boolean {
     return this.up;
   }
-  complete(_ctx: CompletionContext, onDelta: (t: string) => void, onEnd: (ok: boolean, reason?: 'unavailable' | 'busy' | 'timeout' | 'error' | 'bad-request') => void): () => void {
+  complete(_ctx: CompletionContext, onDelta: (t: string, i: number) => void, onEnd: (ok: boolean, reason?: 'unavailable' | 'busy' | 'timeout' | 'error' | 'bad-request') => void): () => void {
     this.calls++;
     queueMicrotask(() => {
-      if (this.answer.text) onDelta(this.answer.text);
+      if (this.answer.text) onDelta(this.answer.text, 0);
       onEnd(this.answer.ok, this.answer.reason);
     });
     return () => {};
@@ -162,6 +174,9 @@ class FakeDict implements LocalSuggester {
   seeds: string[] = [];
   suggest(prefix: string): string {
     return prefix.endsWith('보고드') ? '립니다' : '';
+  }
+  suggestions(prefix: string): string[] {
+    return prefix.endsWith('보고드') ? ['립니다'] : [];
   }
   learnTyping(key: string, prefix: string): void {
     this.learned.push(`${key}:${prefix}`);

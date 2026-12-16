@@ -295,6 +295,44 @@ async function autocompleteChecks(h: Peer, peers: Peer[]): Promise<void> {
   await ctrlKey(h, 'KeyB');
   await converge(peers);
   console.log('✔ autocomplete: the inserted text keeps the character format at the caret');
+
+  // several suggestions: listed, ↓ chooses the second (the caret stays), Tab puts that one in
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('여러 후보 ');
+  const list = await waitFor('three suggestions', async () => {
+    const l = (await h.page.evaluate(() => (window as Any).__rhwpCowork.autocomplete.suggestions)) as string[];
+    return l.length === 3 && l[2] === '관련 자료를 첨부합니다.' ? l : false;
+  });
+  const rows = await h.page.evaluate(() => [...document.querySelectorAll('#rc-suggest .rc-suggest-text')].map((e) => [e.textContent, e.classList.contains('rc-suggest-sel')]));
+  assert.deepEqual(rows, list.map((t, i) => [t, i === 0]), 'one row each, the top one chosen');
+  const at = (await caret(h))!;
+  await h.page.keyboard.press('ArrowDown');
+  await h.page.keyboard.press('ArrowDown');
+  await h.page.keyboard.press('ArrowUp');
+  assert.equal(await h.page.evaluate(() => (window as Any).__rhwpCowork.autocomplete.selected), 1, '↓ ↓ ↑: the second');
+  assert.equal((await caret(h))!.offset, at.offset, 'the arrows did not move the caret');
+  assert.ok(await h.page.evaluate(() => document.querySelectorAll('#rc-suggest .rc-suggest-text')[1]!.classList.contains('rc-suggest-sel')));
+  await h.page.keyboard.press('Tab');
+  await waitFor('the second one put in everywhere', async () => (await converge(peers)).includes('여러 후보 검토 의견을 정리하였습니다.'));
+  console.log(`✔ autocomplete: ${list.length} suggestions listed, ↓/↑ chose the second, Tab put it in for everyone`);
+
+  // Ctrl+Space asks at once, even with the automatic suggestions turned off
+  await h.page.evaluate(() => localStorage.setItem('rc_autocomplete_off', '1'));
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('직접 요청');
+  const a2 = await ac(h);
+  await sleep(900);
+  assert.equal((await ac(h)).stats.requests, a2.stats.requests, 'turned off: nothing after the pause');
+  await h.page.keyboard.down('Control');
+  await h.page.keyboard.press('Space');
+  await h.page.keyboard.up('Control');
+  await waitFor('suggestion on Ctrl+Space', async () => (await ac(h)).suggestion.endsWith('보고드립니다.'));
+  assert.equal((await ac(h)).stats.explicit, a2.stats.explicit + 1);
+  assert.ok(!(await converge(peers)).includes('직접 요청 '), 'Ctrl+Space typed nothing');
+  await h.page.keyboard.press('Escape');
+  await h.page.evaluate(() => localStorage.removeItem('rc_autocomplete_off'));
+  await converge(peers);
+  console.log('✔ autocomplete: Ctrl+Space asks at once (also with automatic suggestions off)');
 }
 
 const caret = (p: Peer) =>
@@ -328,6 +366,26 @@ async function autocompleteInCell(h: Peer, peers: Peer[]): Promise<void> {
   assert.equal(c2.para, '', 'Tab without a box moved to the next (empty) cell');
   console.log('✔ autocomplete in a table cell: Tab accepts in place, one undo step, Tab without a box moves to the next cell');
 
+  // Ctrl+] in the empty cell: the cell paragraph itself takes the size, for everyone; Ctrl+Z one step back
+  const cellSize = (p: Peer) => p.page.evaluate((addr: unknown) => (window as Any).__rhwpCowork.fontSizeIn(addr, 0), c2.addr) as Promise<number | null>;
+  const cs0 = (await cellSize(h))!;
+  for (let i = 0; i < 3; i++) await ctrlKey(h, 'BracketRight');
+  const cellAt = (want: number) =>
+    waitFor(`empty cell at ${want / 100} pt everywhere`, async () => {
+      for (const p of peers) if ((await cellSize(p)) !== want) return false;
+      return true;
+    });
+  await cellAt(cs0 + 300);
+  await ctrlKey(h, 'KeyZ');
+  await cellAt(cs0 + 200);
+  // back to where it was (the engine keeps a table's stored height while its text grows; a reopened
+  // file measures it again, so the save check below would see a different table height)
+  await ctrlKey(h, 'KeyZ');
+  await ctrlKey(h, 'KeyZ');
+  await cellAt(cs0);
+  await converge(peers);
+  console.log(`✔ Ctrl+] in an empty table cell: ${cs0 / 100} → ${(cs0 + 300) / 100} pt for everyone, each Ctrl+Z one step back`);
+
   // what the host's word dictionary is seeded with: body paragraphs and table cells
   const texts = (await h.page.evaluate(() => (window as Any).__rhwpCowork.documentTexts())) as string[];
   assert.ok(texts.includes('셀 내용'), 'a table cell is read');
@@ -348,11 +406,14 @@ async function fakeModel() {
     req.on('data', (d) => (body += d));
     req.on('end', () => {
       seen.requests++;
-      const content = String(JSON.parse(body).messages?.[0]?.content ?? '');
+      const req = JSON.parse(body) as { n?: number; messages?: Array<{ content?: string }> };
+      const content = String(req.messages?.[0]?.content ?? '');
       const before = content.slice(content.lastIndexOf('[문서]') + 5, content.lastIndexOf(CURSOR_MARK));
       const last = /(\S+)$/.exec(before)?.[1] ?? '';
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       for (const piece of [last, ' 확인 결과', '를 보고함.']) res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
+      // asked for several samples: a second, different one
+      if ((req.n ?? 1) > 1) res.write(`data: ${JSON.stringify({ choices: [{ index: 1, delta: { content: ' 추가 의견을 드림.' }, finish_reason: 'stop' }] })}\n\n`);
       res.end(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
     });
   });
@@ -415,6 +476,71 @@ async function formatCopyChecks(h: Peer, peers: Peer[]): Promise<void> {
 }
 
 /**
+ * Ctrl+] / Ctrl+[ on an empty line (as in Hangul): the empty paragraph itself takes the new font
+ * size, so the next line moves down / up at once, for everyone; Ctrl+Z takes back one step.
+ */
+async function emptyLineFontSizeChecks(h: Peer, peers: Peer[]): Promise<void> {
+  const size = (p: Peer, para: number) => p.page.evaluate((n: number) => (window as Any).__rhwpCowork.fontSizeAt(n, 0), para) as Promise<number | null>;
+  const top = () => h.page.evaluate(() => (window as Any).__rhwpCowork.caretTop()) as Promise<number | null>;
+  const press = async (code: string, n: number) => {
+    for (let i = 0; i < n; i++) await ctrlKey(h, code);
+  };
+  const sizesEverywhere = async (para: number, want: number) =>
+    waitFor(`empty line at ${want / 100} pt everywhere`, async () => {
+      for (const p of peers) if ((await size(p, para)) !== want) return false;
+      return true;
+    });
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('줄간격 위');
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('줄간격 아래');
+  await converge(peers);
+  const below0 = (await top())!;
+  await h.page.keyboard.press('ArrowUp');
+  const c = (await caret(h))!;
+  assert.equal(c.para, '', `the caret is on the empty line: ${JSON.stringify(c)}`);
+  const para = (c.addr as unknown as { para: number }).para;
+  const s0 = (await size(h, para))!;
+  // larger: the empty paragraph carries the size (not only the next typing), the next line moves down
+  await press('BracketRight', 4);
+  await sizesEverywhere(para, s0 + 400);
+  await h.page.keyboard.press('ArrowDown');
+  await h.page.keyboard.press('End');
+  await waitFor('next line lower', async () => ((await top()) ?? 0) > below0);
+  const below1 = (await top())!;
+  // smaller than at first: the next line moves above where it was
+  await h.page.keyboard.press('ArrowUp');
+  await press('BracketLeft', 8);
+  await sizesEverywhere(para, s0 - 400);
+  await h.page.keyboard.press('ArrowDown');
+  await h.page.keyboard.press('End');
+  await waitFor('next line higher', async () => ((await top()) ?? Infinity) < below0);
+  // one undo step per key
+  await h.page.keyboard.press('ArrowUp');
+  await ctrlKey(h, 'KeyZ');
+  await sizesEverywhere(para, s0 - 300);
+  await h.page.keyboard.press('ArrowDown');
+  await h.page.keyboard.press('End');
+  // a line with text, no block: each press counts (upstream read the character before the caret again)
+  const c2 = (await caret(h))!;
+  const line = (c2.addr as unknown as { para: number }).para;
+  await press('BracketRight', 2);
+  await h.page.keyboard.type('k');
+  await press('BracketLeft', 2);
+  await h.page.keyboard.type('l'); // back to the line's size, so later steps start as before
+  await waitFor('typed after two presses is two points larger', async () => {
+    for (const p of peers) {
+      const got = await p.page.evaluate((n: number, o: number) => [(window as Any).__rhwpCowork.fontSizeAt(n, o), (window as Any).__rhwpCowork.fontSizeAt(n, o + 1)], line, c2.offset);
+      if (JSON.stringify(got) !== JSON.stringify([s0 + 200, s0])) return false;
+    }
+    return true;
+  });
+  await converge(peers);
+  console.log(`✔ Ctrl+] / Ctrl+[ on an empty line: ${s0 / 100} → ${(s0 + 400) / 100} → ${(s0 - 400) / 100} pt for everyone, the next line moved ${Math.round(below1 - below0)} px down then above its place; Ctrl+Z took back one step; on a line with text two presses made the next typing two points larger`);
+}
+
+/**
  * No model: the host PC's word dictionary (docs/autocomplete.md 9) learns what is typed and
  * completes a word it has seen, marked as a dictionary suggestion; Tab puts it in for everyone.
  */
@@ -457,7 +583,7 @@ async function autocompleteThroughRelay(h: Peer, peers: Peer[], model: Awaited<R
 }
 
 /**
- * The training record (docs/autocomplete.md 10): once the host allows it, an accepted and a
+ * The training record (docs/autocomplete.md 10): on by default, an accepted and a
  * dismissed suggestion become rows in the relay's file, with what was shown.
  */
 async function trainingThroughRelay(h: Peer, peers: Peer[], train: TrainStore): Promise<void> {
@@ -465,15 +591,15 @@ async function trainingThroughRelay(h: Peer, peers: Peer[], train: TrainStore): 
     train.flush();
     const db = new DatabaseSync(train.path, { readOnly: true });
     try {
-      return db.prepare('SELECT outcome, shown, kept, prefix FROM v_events ORDER BY id').all() as Array<{ outcome: string; shown: string; kept: number | null; prefix: string }>;
+      return db.prepare('SELECT outcome, shown, kept, prefix, rank, candidates FROM v_events ORDER BY id').all() as Array<{ outcome: string; shown: string; kept: number | null; prefix: string; rank: number | null; candidates: string | null }>;
     } finally {
       db.close();
     }
   };
+  // on by default: earlier suggestion steps may already have left rows, so look only at this step's paragraphs
+  const mine = (end: string) => rows().filter((r) => r.prefix.endsWith(end));
   await waitFor('recording offered', () => h.page.evaluate(() => (window as Any).__rhwpCowork.session.trainOffered));
-  assert.equal(rows().length, 0, 'nothing recorded before the host allows it');
-  await h.page.evaluate(() => (window as Any).__rhwpCowork.session.setTrainConsent(true));
-  await waitFor('recording on everywhere', async () => {
+  await waitFor('recording on everywhere by default', async () => {
     for (const p of peers) if (!(await p.page.evaluate(() => (window as Any).__rhwpCowork.session.trainRecording))) return false;
     return true;
   });
@@ -484,20 +610,43 @@ async function trainingThroughRelay(h: Peer, peers: Peer[], train: TrainStore): 
   assert.ok(hint.endsWith('기록 중'), `the box says it is recorded: ${hint}`);
   await h.page.keyboard.press('Tab');
   await h.page.keyboard.press('Enter'); // leaving the paragraph ends the watch: the feedback goes out
-  await waitFor('accepted row', () => rows().some((r) => r.outcome === 'accepted'));
+  await waitFor('accepted row', () => mine('학습 기록 시험').some((r) => r.outcome === 'accepted'));
   await h.page.keyboard.type('버림 시험');
   await waitFor('suggestion to dismiss', async () => (await ac(h)).suggestion.endsWith('보고함.'));
   await h.page.keyboard.press('Escape');
   await h.page.keyboard.press('Enter');
-  await waitFor('dismissed row', () => rows().some((r) => r.outcome === 'dismissed'));
-  const r = rows();
-  const acc = r.find((x) => x.outcome === 'accepted')!;
+  await waitFor('dismissed row', () => mine('버림 시험').some((r) => r.outcome === 'dismissed'));
+  const acc = mine('학습 기록 시험').find((x) => x.outcome === 'accepted')!;
   assert.equal(acc.shown, ' 확인 결과를 보고함.');
   assert.equal(acc.kept, 1, 'the accepted text was still there');
-  assert.ok(acc.prefix.endsWith('학습 기록 시험'));
+  assert.equal(acc.rank, 0, 'the top one of the two');
+  assert.deepEqual(JSON.parse(acc.candidates ?? '[]'), [' 확인 결과를 보고함.', ' 추가 의견을 드림.']);
+  // the second suggestion chosen with ↓: its rank is recorded
+  await h.page.keyboard.type('순위 시험');
+  await waitFor('two model suggestions', async () => (await h.page.evaluate(() => (window as Any).__rhwpCowork.autocomplete.suggestions.length)) === 2);
+  await h.page.keyboard.press('ArrowDown');
+  await h.page.keyboard.press('Tab');
+  await h.page.keyboard.press('Enter');
+  await waitFor('ranked row', () => mine('순위 시험').some((r) => r.outcome === 'accepted'));
+  const second = mine('순위 시험').find((x) => x.outcome === 'accepted')!;
+  assert.equal(second.shown, ' 추가 의견을 드림.');
+  assert.equal(second.rank, 1);
+  // the host turns it off: the box no longer says so and nothing more is written
   await h.page.evaluate(() => (window as Any).__rhwpCowork.session.setTrainConsent(false));
+  await waitFor('recording off everywhere', async () => {
+    for (const p of peers) if (await p.page.evaluate(() => (window as Any).__rhwpCowork.session.trainRecording)) return false;
+    return true;
+  });
+  await h.page.keyboard.type('끈 뒤 시험');
+  await waitFor('suggestion while off', async () => (await ac(h)).suggestion.endsWith('보고함.'));
+  const offHint = await h.page.evaluate(() => document.querySelector('#rc-suggest .rc-suggest-hint')?.textContent ?? '');
+  assert.ok(!offHint.includes('기록 중'), `the box does not say it is recorded: ${offHint}`);
+  await h.page.keyboard.press('Tab');
+  await h.page.keyboard.press('Enter');
+  await sleep(1500); // past the relay's 1 s write batch
+  assert.equal(mine('끈 뒤 시험').length, 0, 'nothing recorded after the host turned it off');
   await converge(peers);
-  console.log(`✔ training record: with the host's consent an accepted and a dismissed suggestion became ${r.length} row(s) on the relay`);
+  console.log(`✔ training record: on by default, accepted (top and second of two, with their rank) and dismissed suggestions became rows on the relay; none after the host turned it off`);
 }
 
 async function main(): Promise<void> {
@@ -757,6 +906,7 @@ async function main(): Promise<void> {
     console.log('✔ Alt+Space / Ctrl+Alt+Space typed a fixed-width / non-breaking space');
 
     await formatCopyChecks(h, peers);
+    await emptyLineFontSizeChecks(h, peers);
 
     // autocomplete with the local test provider (docs/autocomplete.md, phase 1): a suggestion after a
     // pause, Tab puts it in through the typing path (shared, one undo step), Esc closes it, and nothing

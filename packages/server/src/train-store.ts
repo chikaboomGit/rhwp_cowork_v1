@@ -4,7 +4,7 @@
 // KTO / DPO / SFT, docs/자동완성-학습-수집-계획.md 3.5); other programs read it while the relay
 // runs (WAL, open it read-only, use the view v_events).
 //
-// Written only with --train-db and only for sessions whose host allowed it (never DRM documents).
+// Written only with --train-db and only for sessions whose host has not turned it off (on by default) (never DRM documents).
 // This file holds document text; the relay log never does. Names, host addresses and keys are not
 // stored: sessions and users are random per-session tags.
 
@@ -33,6 +33,9 @@ export interface TrainRow {
   firstMs?: number;
   totalMs?: number;
   finish?: string;
+  /** Several suggestions were offered (relay's own ranking, top first) and `shown` was number `rank`. */
+  candidates?: string[];
+  rank?: number;
 }
 
 export interface TrainStoreOptions {
@@ -102,12 +105,20 @@ export class TrainStore {
         finish TEXT
       );
       CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
-      CREATE VIEW IF NOT EXISTS v_events AS
+    `);
+    // schema 2 (0.8.3): the offered suggestions (JSON array, top first) and the rank of the shown one
+    const cols = new Set((db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).map((c) => c.name));
+    if (!cols.has('candidates')) db.exec('ALTER TABLE events ADD COLUMN candidates TEXT');
+    if (!cols.has('rank')) db.exec('ALTER TABLE events ADD COLUMN rank INTEGER');
+    db.exec(`
+      DROP VIEW IF EXISTS v_events;
+      CREATE VIEW v_events AS
         SELECT id, ts, session, user, model, prompt_version, prefix, suffix, raw, shown, outcome,
-               kept, undone, typed_match, followup, first_ms, total_ms, finish FROM events;
+               kept, undone, typed_match, followup, first_ms, total_ms, finish, candidates, rank FROM events;
+      INSERT OR REPLACE INTO meta VALUES ('schema', '2');
     `);
     this.insert = db.prepare(`INSERT INTO events (ts, session, user, model, prompt_version, prefix, suffix, raw, shown, outcome,
-      kept, undone, typed_match, followup, first_ms, total_ms, finish) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      kept, undone, typed_match, followup, first_ms, total_ms, finish, candidates, rank) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     this.prune();
     this.timer = setInterval(() => this.flush(), 1000);
     this.timer.unref?.();
@@ -132,7 +143,7 @@ export class TrainStore {
       this.db.exec('BEGIN');
       try {
         for (const r of rows) {
-          this.insert.run(r.ts, r.session, r.user, r.model, r.promptVersion, r.prefix, r.suffix, r.raw, r.shown, r.outcome, b(r.kept), b(r.undone), r.typedMatch ?? null, r.followup ?? null, r.firstMs ?? null, r.totalMs ?? null, r.finish ?? null);
+          this.insert.run(r.ts, r.session, r.user, r.model, r.promptVersion, r.prefix, r.suffix, r.raw, r.shown, r.outcome, b(r.kept), b(r.undone), r.typedMatch ?? null, r.followup ?? null, r.firstMs ?? null, r.totalMs ?? null, r.finish ?? null, r.candidates ? JSON.stringify(r.candidates) : null, r.rank ?? null);
         }
         this.db.exec('COMMIT');
       } catch (err) {

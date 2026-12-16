@@ -25,6 +25,7 @@ import {
   TUN_API,
   TUN_API_RESULT,
   TUN_ASSIGNED,
+  decodeLlmChunk,
   TUN_LLM_CANCEL,
   TUN_LLM_CHUNK,
   TUN_LLM_END,
@@ -63,12 +64,12 @@ export function parseRelayAddress(s: string): { host: string; port: number } | n
 
 /**
  * Where the hub sends autocomplete requests (docs/autocomplete.md): the relay, when it has a model.
- * `onDelta` gets each new piece of text, `onEnd` comes once unless cancelled.
+ * `onDelta` gets each new piece of text of suggestion `i` (< COMPLETE_CANDIDATES), `onEnd` comes once unless cancelled.
  */
 export interface LlmUpstream {
   available(): boolean;
   /** `ref` (answered requests): what feedback() names the request by. */
-  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void;
+  complete(ctx: CompletionContext, onDelta: (text: string, i: number) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void;
   /** The upstream keeps a training record of suggestion choices (docs/autocomplete.md 10). */
   trains?(): boolean;
   /** What became of answered request `ref`. */
@@ -162,7 +163,7 @@ export class RelayClient {
   private delay: number;
   private stopped = false;
   private sockets = new Map<number, RelayedSocket>();
-  private llmReqs = new Map<number, { onDelta: (text: string) => void; onEnd: (ok: boolean, reason?: string, ref?: number) => void }>();
+  private llmReqs = new Map<number, { onDelta: (text: string, i: number) => void; onEnd: (ok: boolean, reason?: string, ref?: number) => void }>();
   private nextLlm = 1;
 
   constructor(opts: RelayClientOptions) {
@@ -239,7 +240,7 @@ export class RelayClient {
   }
 
   /** Ask the relay for a completion (LlmUpstream.complete). */
-  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void {
+  complete(ctx: CompletionContext, onDelta: (text: string, i: number) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void {
     if (!this.llmAvailable()) {
       queueMicrotask(() => onEnd(false, 'unavailable'));
       return () => {};
@@ -362,7 +363,8 @@ export class RelayClient {
         return;
       case TUN_LLM_CHUNK: {
         const r = this.llmReqs.get(id);
-        if (r && payload.length) r.onDelta(new TextDecoder().decode(payload));
+        const c = r ? decodeLlmChunk(payload) : null;
+        if (r && c) r.onDelta(c.text, c.i);
         return;
       }
       case TUN_LLM_END: {
@@ -425,7 +427,7 @@ export class RelayLink implements RelayControl, LlmUpstream {
     this.client?.feedback(ref, fb);
   }
 
-  complete(ctx: CompletionContext, onDelta: (text: string) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void {
+  complete(ctx: CompletionContext, onDelta: (text: string, i: number) => void, onEnd: (ok: boolean, reason?: string, ref?: number) => void): () => void {
     if (!this.client) {
       queueMicrotask(() => onEnd(false, 'unavailable'));
       return () => {};

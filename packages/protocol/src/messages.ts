@@ -118,12 +118,15 @@ export type ServerMsg =
    * learns in this session (not for DRM documents), so the host's editor sends lexiconSeed.
    */
   | { t: 'llm'; available: boolean; source?: CompletionSource; learn?: boolean }
-  /** New text for request `id` (append it); src 'local': from the host PC's word dictionary. */
-  | { t: 'completeChunk'; id: string; text: string; src?: 'local' }
+  /**
+   * New text for suggestion `i` (0 when absent, < COMPLETE_CANDIDATES) of request `id`: append it to
+   * that one; src 'local': from the host PC's word dictionary.
+   */
+  | { t: 'completeChunk'; id: string; text: string; i?: number; src?: 'local' }
   | { t: 'completeEnd'; id: string; ok: boolean; reason?: string }
   /**
    * Recording suggestion choices for training (docs/autocomplete.md 10): `offered` when the relay
-   * keeps a training record (--train-db) and the document is not a DRM one; `on` when the host allowed it.
+   * keeps a training record (--train-db) and the document is not a DRM one; `on` unless the host turned it off.
    */
   | { t: 'train'; offered: boolean; on: boolean }
   | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' };

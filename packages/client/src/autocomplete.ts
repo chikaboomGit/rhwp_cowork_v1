@@ -1,8 +1,9 @@
-// Inline autocomplete (docs/autocomplete.md): after typing pauses, ask for a continuation of the
-// text at the caret and show it in a small box under the caret line. Tab puts it into the document
-// (through the editor's own typing path), Esc or any other key closes it.
+// Inline autocomplete (docs/autocomplete.md): after typing pauses, or at once with Ctrl+Space, ask
+// for continuations of the text at the caret and show up to COMPLETE_CANDIDATES of them in a small box
+// under the caret line. ↑/↓ choose, Tab puts the chosen one into the document (through the editor's
+// own typing path), Esc or any other key closes it.
 //
-// Rules (user requirements, 2026-12-15):
+// Rules (user requirements, 2026-12-15; several suggestions and Ctrl+Space 2026-12-16):
 // - nothing is requested or shown while the IME composes (compositionstart..compositionend);
 // - a request starts only after DEBOUNCE_MS without input, and any new key cancels the pending
 //   request at once (the provider aborts it upstream);
@@ -10,8 +11,9 @@
 //   state are exactly what the request was made for.
 
 import {
-  cleanCompletion,
   codePoints,
+  COMPLETE_CANDIDATES,
+  rankCompletions,
   commonStart,
   FEEDBACK_MAX_FOLLOWUP,
   followupOf,
@@ -24,7 +26,7 @@ import {
   sameAddr,
   type CompletionContext,
 } from '../../protocol/src/index.ts';
-import { caretContext, caretScreenRect, insertAtCaret, isComposing, onCaretMove, onRelayout, paraTextAt, scrollContent, textarea, type CaretContext } from './rhwp-adapter.ts';
+import { caretContext, caretScreenRect, insertAtCaret, isComposing, onCaretMove, onRelayout, paraTextAt, scrollContent, textarea, toast, type CaretContext } from './rhwp-adapter.ts';
 
 export const DEBOUNCE_MS = 400;
 /** How long what happens after a suggestion is watched (docs/autocomplete.md 10). */
@@ -40,20 +42,23 @@ export interface CompletionProvider {
   /** Requests can be made now (e.g. the host reaches a model). */
   available(): boolean;
   /**
-   * Start a request. `onText` gets the whole raw text received so far (`src` 'local': from the
-   * host PC's word dictionary, not a model), `onEnd` is called once (not after cancel). Returns the
-   * cancel function.
+   * Start a request. `onText` gets the whole raw text received so far of each suggestion (model
+   * choices / dictionary ranks, at most COMPLETE_CANDIDATES; `src` 'local': from the host PC's word
+   * dictionary, not a model), `onEnd` is called once (not after cancel). Returns the cancel function.
    */
-  request(ctx: CompletionContext, onText: (raw: string, src?: 'local') => void, onEnd: (ok: boolean, reason?: string) => void): CompletionCall;
-  /** Suggestion choices are recorded for training now (the host allowed it, docs/autocomplete.md 10). */
+  request(ctx: CompletionContext, onText: (raws: readonly string[], src?: 'local') => void, onEnd: (ok: boolean, reason?: string) => void): CompletionCall;
+  /** Suggestion choices are recorded for training now (the host has not turned it off, docs/autocomplete.md 10). */
   recording?(): boolean;
   /** What became of a shown suggestion of request `id`. */
   feedback?(id: string, fb: CompletionFeedback): void;
 }
 
+/** The test provider's other suggestions (the first one starts with the last word before the caret). */
+export const DUMMY_ALTERNATIVES = ['검토 의견을 정리하였습니다.', '관련 자료를 첨부합니다.'];
+
 /**
- * Test provider (localStorage rc_autocomplete=dummy): streams a fixed sentence after a short delay,
- * starting with the last word before the caret so the echo clean-up is exercised too.
+ * Test provider (localStorage rc_autocomplete=dummy): streams fixed sentences after a short delay,
+ * the first starting with the last word before the caret so the echo clean-up is exercised too.
  */
 export class DummyProvider implements CompletionProvider {
   requests = 0;
@@ -62,22 +67,23 @@ export class DummyProvider implements CompletionProvider {
   available(): boolean {
     return true;
   }
-  request(ctx: CompletionContext, onText: (raw: string) => void, onEnd: (ok: boolean) => void): CompletionCall {
+  request(ctx: CompletionContext, onText: (raws: readonly string[]) => void, onEnd: (ok: boolean) => void): CompletionCall {
     this.requests++;
     const last = /(\S+)$/.exec(ctx.prefix)?.[1] ?? '';
-    const raw = (last ? last + ' ' : '') + '검토 결과를 보고드립니다.';
+    const full = [(last ? last + ' ' : '') + '검토 결과를 보고드립니다.', ...DUMMY_ALTERNATIVES];
+    const longest = Math.max(...full.map((t) => t.length));
     // every piece is scheduled now: chained timers are throttled hard in background tabs
     const timers: number[] = [];
     for (let sent = 4, i = 0; ; sent += 4, i++) {
-      const upTo = Math.min(raw.length, sent);
-      const last = upTo === raw.length;
+      const upTo = Math.min(longest, sent);
+      const end = upTo === longest;
       timers.push(
         window.setTimeout(() => {
-          onText(raw.slice(0, upTo));
-          if (last) onEnd(true);
+          onText(full.map((t) => t.slice(0, upTo)));
+          if (end) onEnd(true);
         }, this.delayMs + i * 30),
       );
-      if (last) break;
+      if (end) break;
     }
     return {
       cancel: () => {
@@ -96,10 +102,18 @@ interface Pending {
   /** The request's id (feedback), when the provider gives one. */
   id?: string;
   cancel: (() => void) | null;
-  text: string;
+  /** The suggestions as shown (cleaned, distinct), and the chosen one (↑/↓). */
+  texts: string[];
+  sel: number;
   /** The text came from the host's word dictionary. */
   local: boolean;
+  /** Asked for with Ctrl+Space: say so when nothing comes. */
+  explicit: boolean;
+  /** The user chose with ↑/↓ (keep that choice when the list changes). */
+  moved?: boolean;
 }
+
+const chosen = (p: Pending): string => p.texts[p.sel] ?? '';
 
 export interface AutocompleteOptions {
   provider: () => CompletionProvider | null;
@@ -114,12 +128,14 @@ export class Autocomplete {
   private timer = 0;
   private pending: Pending | null = null;
   private composing = false;
+  /** Ctrl+Space while a syllable was being composed: ask once it is committed. */
+  private askAfterComposition = false;
   /** A suggestion that was shown and closed: what happens next at its place is watched (feedback). */
   private observed: { p: Pending; outcome: FeedbackOutcome; timer: number } | null = null;
   private inserting = false;
   private box: HTMLDivElement | null = null;
   /** Diagnostics for tests (window.__rhwpCowork.autocomplete). */
-  readonly stats = { requests: 0, cancels: 0, shown: 0, accepted: 0, duringComposition: 0, feedback: 0 };
+  readonly stats = { requests: 0, cancels: 0, shown: 0, accepted: 0, duringComposition: 0, feedback: 0, explicit: 0 };
 
   constructor(private readonly opts: AutocompleteOptions) {}
 
@@ -132,6 +148,12 @@ export class Autocomplete {
     });
     ta.addEventListener('compositionend', () => {
       this.composing = false;
+      if (this.askAfterComposition) {
+        this.askAfterComposition = false;
+        this.reset();
+        window.setTimeout(() => this.askNow(), 0); // after the editor has taken the syllable in
+        return;
+      }
       this.schedule();
     });
     ta.addEventListener('input', (e) => {
@@ -152,38 +174,74 @@ export class Autocomplete {
     onRelayout(() => this.recheck());
   }
 
-  /** Visible suggestion text ('' when none). */
+  /** The chosen visible suggestion ('' when none). */
   get suggestion(): string {
-    return this.pending?.text ?? '';
+    return this.pending ? chosen(this.pending) : '';
+  }
+
+  /** All visible suggestions, top first (tests). */
+  get suggestions(): string[] {
+    return [...(this.pending?.texts ?? [])];
+  }
+
+  /** Index of the chosen one (tests). */
+  get selected(): number {
+    return this.pending?.sel ?? -1;
   }
 
   /**
-   * Keydown, before rhwp and the other shortcuts (hwp-keymap, window capture phase).
-   * True when the key was used here (Tab accepts, Esc closes a visible suggestion).
+   * Keydown, before rhwp and the other shortcuts (hwp-keymap, window capture phase). True when the
+   * key was used here: Ctrl+Space asks now; with suggestions shown, Tab accepts the chosen one, Esc
+   * closes them, ↑/↓ choose (when there are several).
    */
   handleKey(e: KeyboardEvent): boolean {
     if (MODIFIER_KEYS.has(e.key)) return false;
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
     const composingKey = e.isComposing || e.keyCode === 229;
-    if (this.pending?.text && plain && !composingKey && (e.key === 'Tab' || e.key === 'Escape')) {
+    if (e.code === 'Space' && e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      if (composingKey) this.askAfterComposition = true;
+      else this.askNow();
+      return true;
+    }
+    const p = this.pending;
+    if (p?.texts.length && plain && !composingKey) {
       if (e.key === 'Escape') {
         this.reset('dismissed');
         return true;
       }
-      return this.accept();
+      if (e.key === 'Tab') return this.accept();
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && p.texts.length > 1) {
+        const n = p.texts.length;
+        p.sel = (p.sel + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+        p.moved = true;
+        this.show(p);
+        return true;
+      }
     }
     this.reset(); // any other key: the next input decides whether to ask again
     return false;
   }
 
-  /** Put the visible suggestion into the document. */
+  /**
+   * Ctrl+Space: ask now (no pause needed, also when the automatic suggestions are turned off). A
+   * request already made for this very place is kept (its suggestions are on the way or shown).
+   */
+  askNow(): void {
+    const p = this.pending;
+    if (p && this.stillValid(p.ctx)) return;
+    this.reset();
+    this.stats.explicit++;
+    this.fire(true);
+  }
+
+  /** Put the chosen suggestion into the document. */
   accept(): boolean {
     const p = this.pending;
-    if (!p?.text || !this.stillValid(p.ctx)) {
+    if (!p?.texts.length || !this.stillValid(p.ctx)) {
       this.reset();
       return false;
     }
-    const text = p.text;
+    const text = chosen(p);
     this.reset(null);
     this.inserting = true;
     let ok = false;
@@ -212,7 +270,7 @@ export class Autocomplete {
       this.stats.cancels++;
     }
     this.hide();
-    if (p?.text && outcome) this.observe(p, outcome);
+    if (p?.texts.length && outcome) this.observe(p, outcome);
   }
 
   // ------------------------------------------------------------ feedback
@@ -234,13 +292,18 @@ export class Autocomplete {
     const { p, outcome } = o;
     const now = paraTextAt(p.ctx.addr);
     const written = now === null ? null : followupOf(p.ctx.para, now, p.ctx.offset);
-    const fb: CompletionFeedback = { outcome, shown: p.text };
+    const shown = chosen(p);
+    const fb: CompletionFeedback = { outcome, shown };
+    if (p.texts.length > 1) {
+      fb.rank = p.sel;
+      fb.offered = p.texts.length;
+    }
     if (outcome === 'accepted') {
-      fb.kept = written !== null && written.startsWith(p.text);
+      fb.kept = written !== null && written.startsWith(shown);
       fb.undone = written === '';
     } else if (written !== null) {
       fb.followup = headChars(written, FEEDBACK_MAX_FOLLOWUP);
-      fb.typedMatch = commonStart(written, p.text);
+      fb.typedMatch = Math.max(...p.texts.map((t) => commonStart(written, t)));
     }
     if (!p.provider.recording?.()) return;
     p.provider.feedback?.(p.id!, fb);
@@ -253,62 +316,81 @@ export class Autocomplete {
     this.timer = window.setTimeout(() => this.fire(), this.opts.debounceMs ?? DEBOUNCE_MS);
   }
 
-  private fire(): void {
+  /** Start a request at the caret (`explicit`: Ctrl+Space, which says why when it cannot). */
+  private fire(explicit = false): void {
     this.timer = 0;
-    if (this.composing || isComposing() || this.opts.blocked()) return;
+    const tell = (text: string) => {
+      if (explicit) toast(text);
+    };
+    if (this.composing || isComposing()) return;
+    const why = this.opts.blocked();
+    if (why) return tell(why);
     const provider = this.opts.provider();
-    if (!provider?.available()) return;
+    if (!provider?.available()) return tell('지금은 자동완성 추천을 쓸 수 없습니다(호스트가 모델이 있는 중계 서버나 단어 사전을 써야 합니다).');
     const ctx = caretContext(COMPLETE_MAX_PREFIX, COMPLETE_MAX_SUFFIX);
-    if (!ctx) return;
+    if (!ctx) return tell('이곳에서는 자동완성 추천을 쓸 수 없습니다.');
     const line = [...ctx.para].slice(0, ctx.offset).join('');
-    if (codePoints(line.replace(/\s+/g, '')) < COMPLETE_MIN_PREFIX) return;
-    // not inside a word ("보|고서")
+    if (codePoints(line.replace(/\s+/g, '')) < COMPLETE_MIN_PREFIX) return tell('추천을 받으려면 이 줄에 글자를 두 자 이상 쓰세요.');
+    // not inside a word ("보|고서"), unless asked for
     const after = ctx.suffix[0];
-    if (after && /[\p{L}\p{N}]/u.test(after) && /[\p{L}\p{N}]$/u.test(line)) return;
+    if (!explicit && after && /[\p{L}\p{N}]/u.test(after) && /[\p{L}\p{N}]$/u.test(line)) return;
 
-    const p: Pending = { ctx, provider, cancel: null, text: '', local: false };
+    const p: Pending = { ctx, provider, cancel: null, texts: [], sel: 0, local: false, explicit };
     this.pending = p;
     this.stats.requests++;
     const req = { prefix: ctx.prefix, suffix: ctx.suffix };
-    let raw = '';
+    let raws: readonly string[] = [];
     let ended = false;
     const call = provider.request(
       req,
-      (text, src) => {
-        raw = text;
+      (got, src) => {
+        raws = got.slice(0, COMPLETE_CANDIDATES);
         p.local = src === 'local';
-        this.update(p, cleanCompletion(raw, req.prefix, req.suffix, { partial: true }), false);
+        this.update(p, rankCompletions(raws, req.prefix, req.suffix, { partial: true }), false);
       },
       (ok) => {
         ended = true;
         p.cancel = null;
         if (this.pending !== p) return;
-        if (!ok) return this.reset();
-        this.update(p, cleanCompletion(raw, req.prefix, req.suffix), true);
+        if (!ok) {
+          this.reset();
+          return tell('추천을 받지 못했습니다. 잠시 후 다시 누르세요.');
+        }
+        this.update(p, rankCompletions(raws, req.prefix, req.suffix), true);
       },
     );
     p.id = call.id;
     if (!ended) p.cancel = () => call.cancel();
   }
 
-  /** New text for request `p`; `final` when the stream ended (an empty result closes the box). */
-  private update(p: Pending, text: string, final: boolean): void {
+  /**
+   * New suggestions for request `p`; `final` when the stream ended (no result closes the box). The
+   * chosen one stays chosen while its text grows or the final order moves it.
+   */
+  private update(p: Pending, texts: string[], final: boolean): void {
     if (this.pending !== p) return;
     if (this.composing || isComposing()) {
       this.stats.duringComposition++;
       return this.reset();
     }
     if (!this.stillValid(p.ctx)) return this.reset();
-    if (!text) {
-      if (final) this.reset();
+    if (!texts.length) {
+      if (final) {
+        this.reset();
+        if (p.explicit) toast('추천할 글이 없습니다.');
+      }
       return;
     }
-    if (!p.text) {
+    if (!p.texts.length) {
       this.stats.shown++;
       this.endObservation(); // a new suggestion: the previous one's watch ends here
     }
-    p.text = text;
-    this.show(text, p.local, !p.local && Boolean(p.provider.recording?.()));
+    const was = chosen(p);
+    let sel = p.moved && was ? texts.findIndex((t) => t === was || t.startsWith(was)) : 0;
+    if (sel < 0) sel = Math.min(p.sel, texts.length - 1);
+    p.texts = texts;
+    p.sel = sel;
+    this.show(p);
   }
 
   /** The caret, its paragraph and the editor state are still those of the request. */
@@ -321,27 +403,38 @@ export class Autocomplete {
   private recheck(): void {
     if (this.inserting) return;
     if (this.pending && !this.stillValid(this.pending.ctx)) return this.reset();
-    if (this.pending?.text) this.place();
+    if (this.pending?.texts.length) this.place();
   }
 
   // ------------------------------------------------------------------ box
 
-  private show(text: string, local: boolean, recording: boolean): void {
+  /** The box with `p`'s suggestions, the chosen one marked. */
+  private show(p: Pending): void {
     const host = scrollContent();
     if (!host) return;
     if (!this.box) {
       this.box = document.createElement('div');
       this.box.id = 'rc-suggest';
-      this.box.innerHTML = '<span class="rc-suggest-text"></span><span class="rc-suggest-hint">Tab 넣기 · Esc 닫기</span>';
+      this.box.innerHTML = '<ol class="rc-suggest-list"></ol><div class="rc-suggest-hint"></div>';
     }
     if (this.box.parentElement !== host) {
       if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
       host.appendChild(this.box);
     }
-    (this.box.firstElementChild as HTMLElement).textContent = text;
+    const list = this.box.firstElementChild as HTMLOListElement;
+    list.replaceChildren(
+      ...p.texts.map((t, i) => {
+        const li = document.createElement('li');
+        li.className = i === p.sel ? 'rc-suggest-text rc-suggest-sel' : 'rc-suggest-text';
+        li.textContent = t;
+        return li;
+      }),
+    );
+    const recording = !p.local && Boolean(p.provider.recording?.());
     // suggestions from the host PC's word dictionary (no model reachable) say so
-    (this.box.lastElementChild as HTMLElement).textContent = (local ? '단어 추천 · ' : '') + 'Tab 넣기 · Esc 닫기' + (recording ? ' · 기록 중' : '');
-    this.box.classList.toggle('rc-suggest-local', local);
+    (this.box.lastElementChild as HTMLElement).textContent =
+      (p.local ? '단어 추천 · ' : '') + (p.texts.length > 1 ? '↑↓ 고르기 · ' : '') + 'Tab 넣기 · Esc 닫기' + (recording ? ' · 기록 중' : '');
+    this.box.classList.toggle('rc-suggest-local', p.local);
     this.box.hidden = false;
     this.place();
   }

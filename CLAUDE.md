@@ -66,7 +66,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `--vllm-key` or env `RHWP_VLLM_KEY`, never from `rhwp-cowork.json`; `--vllm-model`) and answers hosts over the tunnel
   (`TUN_LLM_*`, `llm-gateway.ts`, Electron `net.fetch`); editors ask their host hub over the encrypted WebSocket
   (`complete`/`completeCancel`, one per user). The relay builds the prompt itself (`complete.ts`): hosts send only
-  prefix/suffix within limits. Suggestions show in a box under the caret (no ghost text), are inserted only through
+  prefix/suffix within limits. Suggestions (up to 5: vLLM `n`, ranked by `rankCompletions`; ↑/↓ choose, Ctrl+Space asks at once) show in a box under the caret (no ghost text), are inserted only through
   `insertAtCaret` (the editor's typing path: locks, capture, one undo step), never while the IME composes, after a 400 ms
   pause, and any key cancels the request up to the model. The relay reads this context (not end to end); the tunnel itself
   is encrypted (user decision 2026-12-16, tunnel v2, `tunnel-cipher.ts`: per-connection X25519 + HKDF from `node:crypto`,
@@ -76,8 +76,8 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `userData/autocomplete-local.sqlite` via `node:sqlite`: word and word-sequence counts plus paragraph hashes, no
   sentences; never learns from DRM sessions, `SessionMeta.drm`; `"localSuggest": false` turns it off).
   Training record (phase B, `train-store.ts`, `--train-db`, docs/autocomplete.md 10): the one place document text is
-  stored on the relay, and only when the relay has `--train-db` AND the host allowed it for the session (share panel,
-  default off; never DRM sessions). The relay writes a row only for its own answered requests whose shown text is a
+  stored on the relay, and only when the relay has `--train-db` AND the host has not turned it off for the session (share panel,
+  on by default since user decision 2026-12-16, the host can turn it off; never DRM sessions). The relay writes a row only for its own answered requests whose shown text is a
   prefix of its own `cleanCompletion`; users are per-session hash tags, no names or addresses; logs stay text-free.
   Relay logging: `--relay-log-file`, `--relay-log-level error|info|debug` (not `--log-*`: Chromium switches); never log
   document text, suggestions or keys. Start failures go to relay.log and an error dialog, never a silent exit.
