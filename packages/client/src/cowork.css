@@ -522,3 +522,83 @@
 .rc-qr-box button {
   padding: 4px 18px;
 }
+
+/* zoom out / percentage / zoom in, left of the [공동편집] chip (its own control) */
+#rc-zoom {
+  position: fixed;
+  right: 140px;
+  bottom: 36px;
+  z-index: 9998;
+  display: flex;
+  align-items: center;
+  border: 1px solid #d1d5db;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
+  overflow: hidden;
+  font: 13px/1.5 system-ui, 'Malgun Gothic', sans-serif;
+  color: #374151;
+  user-select: none;
+}
+
+#rc-zoom button {
+  height: 30px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+#rc-zoom button:hover {
+  background: #f3f4f6;
+}
+
+#rc-zoom button:active {
+  background: #e5e7eb;
+}
+
+.rc-zoom-btn {
+  width: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rc-zoom-pct {
+  min-width: 50px;
+  padding: 0 4px;
+  border-left: 1px solid #e5e7eb !important;
+  border-right: 1px solid #e5e7eb !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* floating buttons (zoom, [공동편집]) let the page show through; solid while pointed at or pressed */
+#rc-zoom,
+.rc-chip {
+  background: rgba(255, 255, 255, 0.55);
+  border-color: rgba(156, 163, 175, 0.6);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  opacity: 0.7;
+  transition: opacity 0.15s, background-color 0.15s;
+}
+
+#rc-zoom:hover,
+#rc-zoom:active,
+.rc-chip:hover,
+.rc-chip:active,
+.rc-chip:focus-visible,
+.rc-panel:has(.rc-panel-body:not([hidden])) .rc-chip {
+  background: #fff;
+  opacity: 1;
+}
+
+#rc-zoom button:hover {
+  background: rgba(243, 244, 246, 0.9);
+}
+
+/* a lost connection must not fade away */
+.rc-chip:has(.rc-status[data-state='offline']) {
+  background: #fff;
+  opacity: 1;
+}

@@ -770,6 +770,28 @@ async function main(): Promise<void> {
     await waitFor('QR dialog closed', () => h.page.evaluate(() => !document.getElementById('rc-qr')));
     console.log('✔ invite link shown as a QR code');
 
+    // zoom buttons next to the [공동편집] chip: + and - step the view zoom, the percentage goes back to 100 %
+    const zoomPct = () => h.page.evaluate(() => document.querySelector('#rc-zoom .rc-zoom-pct')?.textContent ?? '');
+    const z0 = await zoomPct();
+    assert.match(z0, /^\d+%$/, `zoom shown: ${z0}`);
+    await h.page.click('#rc-zoom .rc-zoom-btn[aria-label="확대"]');
+    const z1 = await waitFor('zoomed in', async () => {
+      const z = parseInt(await zoomPct(), 10);
+      return z > parseInt(z0, 10) ? z : false;
+    });
+    await h.page.click('#rc-zoom .rc-zoom-pct');
+    await waitFor('back to 100 %', async () => (await zoomPct()) === '100%');
+    await h.page.click('#rc-zoom .rc-zoom-btn[aria-label="축소"]');
+    await waitFor('zoomed out', async () => parseInt(await zoomPct(), 10) < 100);
+    assert.ok(await h.page.evaluate(() => document.activeElement?.closest('#rc-zoom') == null), 'the buttons do not take the focus');
+    const zr = await h.page.evaluate(() => {
+      const a = document.getElementById('rc-zoom')!.getBoundingClientRect();
+      const b = document.querySelector('.rc-chip')!.getBoundingClientRect();
+      return { gap: b.left - a.right, dy: Math.abs(a.bottom - b.bottom) };
+    });
+    assert.ok(zr.gap >= 0 && zr.gap <= 16 && zr.dy <= 2, `zoom control left of the chip: ${JSON.stringify(zr)}`);
+    console.log(`✔ zoom buttons: ${z0} → ${z1}% → 100% → smaller, left of the [공동편집] chip`);
+
     // the key left the address bar; a tab with the cookie but without the key (or with another key)
     // is refused and does not take over the real participant's connection
     assert.equal(await kim.page.evaluate(() => location.hash), '', 'key removed from the address bar');

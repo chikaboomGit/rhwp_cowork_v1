@@ -1172,6 +1172,16 @@ export function onRelayout(cb: () => void): void {
   window.addEventListener('resize', cb);
 }
 
+/** Current zoom of the editor view (1 = 100 %). */
+export function viewZoom(): number {
+  return studio ? Number(studio.canvas.getViewportManager().getZoom()) || 1 : 1;
+}
+
+/** `cb` runs whenever the zoom changes (also during a smooth zoom). */
+export function onZoomChange(cb: (zoom: number) => void): void {
+  getStudio().bus.on('zoom-changed', () => cb(viewZoom()));
+}
+
 export function onCaretMove(cb: () => void): void {
   const s = getStudio();
   for (const ev of ['cursor-rect-updated', 'cursor-para-changed', 'table-object-selection-changed', 'picture-object-selection-changed', 'headerFooterModeChanged', 'footnoteModeChanged']) {

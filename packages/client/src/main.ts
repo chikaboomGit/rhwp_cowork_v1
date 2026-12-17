@@ -9,6 +9,7 @@ import { Gates } from './gates.ts';
 import { Autocomplete, DummyProvider, type CompletionProvider } from './autocomplete.ts';
 import { installHwpKeymap, setSuggestionKeys } from './hwp-keymap.ts';
 import { ChangeStrip, HighlightOverlay, LockOverlay } from './overlays.ts';
+import { installZoomButtons } from './zoom-buttons.ts';
 import { RemoteApplier } from './remote-apply.ts';
 import {
   bodyCharProps,
@@ -285,6 +286,7 @@ async function boot(): Promise<void> {
   highlights.onToggle = () => strip.invalidate();
   Object.assign((window as unknown as { __rhwpCowork: object }).__rhwpCowork, { highlights }); // tests
   const panel = new SharePanel(session, highlights);
+  installZoomButtons(); // after the panel: it sits to the left of the [공동편집] chip
   const busy = new BusyDialog();
   installPasteProgress({
     busy,
