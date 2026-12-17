@@ -234,8 +234,16 @@ export class HighlightOverlay {
 
 /** Paragraphs measured exactly per redraw; the rest are placed by page (see bodyParaOffsets). */
 const STRIP_PRECISE = 40;
+/** Width of the strip and height of a tick (px). */
+const STRIP_WIDTH = 12;
+const STRIP_TICK = 5;
 /** Marks closer than this (px on the strip) are drawn as one. */
-const STRIP_BUCKET = 4;
+const STRIP_BUCKET = 6;
+/** Name labels closer than this (px) would overlap: the later tick goes without one (its title still names everyone). */
+const STRIP_LABEL_GAP = 18;
+const STRIP_LABEL_HEIGHT = 16;
+/** Ticks of the same label closer than this (px) form one stretch, named once at its top. */
+const STRIP_STRETCH_GAP = 24;
 /** Redraw delay after the first drawing, so typing does not measure on every key. */
 const STRIP_DELAY_MS = 400;
 
@@ -244,6 +252,8 @@ interface StripMark {
   /** Scroll position to jump to. */
   at: number;
   color: string;
+  /** Author of the latest run (the tick's colour and its label). */
+  author: string;
   latest: number;
   names: Set<string>;
 }
@@ -251,7 +261,9 @@ interface StripMark {
 /**
  * Marks next to the scroll bar where text was written in this session (the same runs as the
  * author highlights, so it follows the "작성자 하이라이트 보기" switch): one tick per paragraph
- * in the colour of its latest author; clicking a tick scrolls there. Deletions and format
+ * in the colour of its latest author, with that author's name to its left at the top of each
+ * stretch of ticks by the same people when there is room ("홍길동 +2" when others wrote there
+ * too); clicking a tick or its name scrolls there. Deletions and format
  * changes leave no runs, so they have no tick. Ticks are recomputed only when the runs or the
  * page layout change, never on scroll.
  */
@@ -296,7 +308,7 @@ export class ChangeStrip {
     }
     // over the right edge of the page area, just left of the native scroll bar
     const r = sc.getBoundingClientRect();
-    const width = 8;
+    const width = STRIP_WIDTH;
     this.el.style.left = `${r.left + sc.clientWidth - width - 1}px`;
     this.el.style.top = `${r.top}px`;
     this.el.style.height = `${sc.clientHeight}px`;
@@ -341,28 +353,51 @@ export class ChangeStrip {
     list.forEach((p, i) => {
       const docY = pos.y[i];
       if (docY == null) return;
-      const y = Math.min(sc.clientHeight - 3, Math.max(0, docY * scale));
+      const y = Math.min(sc.clientHeight - STRIP_TICK, Math.max(0, docY * scale));
       const last = marks[marks.length - 1];
       if (last && y - last.y < STRIP_BUCKET) {
         for (const n of p.names) last.names.add(n);
         if (p.ts > last.latest) {
           last.latest = p.ts;
+          last.author = p.author;
           last.color = this.session.userColor(p.author);
         }
         return;
       }
-      marks.push({ y, at: docY, color: this.session.userColor(p.author), latest: p.ts, names: new Set(p.names) });
+      marks.push({ y, at: docY, color: this.session.userColor(p.author), author: p.author, latest: p.ts, names: new Set(p.names) });
     });
 
     const frag = document.createDocumentFragment();
+    let labelY = -Infinity;
+    let prevY = -Infinity;
+    let prevText = '';
     for (const m of marks) {
+      const go = () => sc.scrollTo({ top: Math.max(0, m.at - sc.clientHeight / 3), behavior: 'smooth' });
+      const who = [...m.names].map((id) => this.session.userName(id));
+      const title = `바뀐 곳: ${who.slice(0, 3).join(', ')}${who.length > 3 ? ` 외 ${who.length - 3}명` : ''} · ${hhmm(m.latest)}`;
       const d = document.createElement('div');
       d.className = 'rc-change-mark';
       d.style.cssText = `top:${m.y}px;background:${m.color}`;
-      const who = [...m.names].map((id) => this.session.userName(id));
-      d.title = `바뀐 곳: ${who.slice(0, 3).join(', ')}${who.length > 3 ? ` 외 ${who.length - 3}명` : ''} · ${hhmm(m.latest)}`;
-      d.addEventListener('click', () => sc.scrollTo({ top: Math.max(0, m.at - sc.clientHeight / 3), behavior: 'smooth' }));
+      d.title = title;
+      d.addEventListener('click', go);
       frag.appendChild(d);
+      // the latest author's name beside the first tick of a stretch, unless it would cover the previous label
+      const text = this.session.userName(m.author) + (m.names.size > 1 ? ` +${m.names.size - 1}` : '');
+      // (a stretch whose first tick had no room for its name takes it at the first tick that has)
+      const sameStretch = text === prevText && m.y - prevY < STRIP_STRETCH_GAP;
+      prevY = m.y;
+      if (sameStretch) continue;
+      const top = Math.min(sc.clientHeight - STRIP_LABEL_HEIGHT, Math.max(0, m.y + STRIP_TICK / 2 - STRIP_LABEL_HEIGHT / 2));
+      if (top - labelY < STRIP_LABEL_GAP) continue;
+      labelY = top;
+      prevText = text;
+      const label = document.createElement('div');
+      label.className = 'rc-change-name';
+      label.style.cssText = `top:${top}px;border-left-color:${m.color}`;
+      label.textContent = text;
+      label.title = title;
+      label.addEventListener('click', go);
+      frag.appendChild(label);
     }
     this.el.replaceChildren(frag);
     this.el.style.display = 'block';

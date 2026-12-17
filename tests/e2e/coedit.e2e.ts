@@ -870,6 +870,8 @@ async function main(): Promise<void> {
       const m = await marks();
       return m.some((t) => t.startsWith('바뀐 곳:') && t.includes(kimName)) ? m : false;
     });
+    const labels = await lee.page.evaluate(() => [...document.querySelectorAll('#rc-change-strip .rc-change-name')].map((d) => d.textContent ?? ''));
+    assert.ok(labels.some((t) => t.startsWith(kimName)), `the strip names the latest author: ${JSON.stringify(labels)}`);
     await lee.page.evaluate(() => (window as Any).__rhwpCowork.highlights.setEnabled(false));
     await waitFor('strip hidden', async () => (await marks()).length === 0);
     await lee.page.evaluate(() => (window as Any).__rhwpCowork.highlights.setEnabled(true));

@@ -49,16 +49,41 @@
   position: absolute;
   left: 0;
   width: 100%;
-  height: 3px;
-  border-radius: 1px;
+  height: 5px;
+  border-radius: 2px;
   pointer-events: auto;
   cursor: pointer;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.8);
 }
 
 .rc-change-mark:hover {
-  height: 5px;
+  height: 7px;
   margin-top: -1px;
+}
+
+/* the latest author's name, left of the tick */
+.rc-change-name {
+  position: absolute;
+  right: calc(100% + 3px);
+  height: 16px;
+  max-width: 88px;
+  padding: 0 5px 0 4px;
+  border-left: 4px solid;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.93);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  color: #1f2937;
+  font: 11px/16px system-ui, 'Malgun Gothic', sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.rc-change-name:hover {
+  max-width: 200px;
+  z-index: 1;
 }
 
 .rc-tip {
