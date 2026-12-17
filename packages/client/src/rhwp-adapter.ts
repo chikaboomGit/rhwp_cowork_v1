@@ -200,6 +200,88 @@ async function redetectIfListChanged(fonts: ShellFonts): Promise<void> {
   }
 }
 
+// ------------------------------------------------- canvas metrics while editing
+
+/** Edits closer than this follow each other (typing, a held key): their metric passes wait for a pause. */
+const METRIC_QUIET_MS = 300;
+/** Longest stretch of skipped passes while edits go on (new glyphs get their measured widths). */
+const METRIC_MAX_SKIP_MS = 2000;
+let lastMutationAt = -Infinity;
+/**
+ * Creation times of the last two key/input events (event.timeStamp, not when they were handled:
+ * a held key repeats every ~33 ms even when each repeat waits behind a slow paint), and when the
+ * last one was handled.
+ */
+let inputAt = -Infinity;
+let prevInputAt = -Infinity;
+let inputSeen = -Infinity;
+function noteInput(e: Event): void {
+  prevInputAt = inputAt;
+  inputAt = e.timeStamp;
+  inputSeen = performance.now();
+}
+const metricStats = { run: 0, runAfterEdit: 0, skipped: 0 };
+/** Canvas metric passes run and skipped since the page loaded (tests and diagnostics). */
+export function canvasMetricStats(): { run: number; runAfterEdit: number; skipped: number } {
+  return { ...metricStats };
+}
+
+/**
+ * After every edit rhwp prepares the canvas text metrics again, and the first step
+ * (HwpDocument.collectCanvasMetricRequests) walks every paragraph of the document: ~55 ms per
+ * key on a 30-page report on a PC, 0.3 s and more on a tablet, so holding Backspace fell
+ * seconds behind (plain rhwp-studio too). The edited page is laid out and painted without it;
+ * the pass only refines the widths of newly used glyphs. While edits follow each other, a pass
+ * caused by an edit is answered "nothing changed" at once (the state rhwp already handles when
+ * a pass is superseded), and one real pass runs when the edits pause (a view refresh), or at
+ * least every METRIC_MAX_SKIP_MS. Passes not caused by edits (opening, fonts) run as before.
+ */
+function coalesceCanvasMetrics(W: Any): void {
+  const orig = W.prepareCanvasMetrics;
+  if (typeof orig !== 'function') return;
+  let running = 0; // a pass awaits fonts before its heavy step: edits meanwhile must not start another
+  let skippingSince = 0;
+  let trailing: ReturnType<typeof setTimeout> | undefined;
+  for (const type of ['keydown', 'beforeinput', 'compositionupdate']) window.addEventListener(type, noteInput, true);
+  W.prepareCanvasMetrics = function (this: Any, ...args: unknown[]) {
+    if (this !== partial.wasm) return orig.apply(this, args);
+    const now = performance.now();
+    const fromEdit = now - lastMutationAt < 200;
+    const typing = now - inputSeen < 1000 && inputAt - prevInputAt < METRIC_QUIET_MS;
+    if (fromEdit && (running > 0 || typing) && (!skippingSince || now - skippingSince < METRIC_MAX_SKIP_MS)) {
+      if (!skippingSince) skippingSince = now;
+      metricStats.skipped++;
+      clearTimeout(trailing);
+      // the timer may come due while queued keys still wait behind a long paint: fire only
+      // once no edit has come for METRIC_QUIET_MS
+      const settle = () => {
+        const quiet = performance.now() - lastMutationAt;
+        if (quiet < METRIC_QUIET_MS) {
+          trailing = setTimeout(settle, METRIC_QUIET_MS - quiet);
+          return;
+        }
+        trailing = undefined;
+        skippingSince = 0;
+        (studio?.bus ?? partial.bus)?.emit('document-view-changed');
+      };
+      trailing = setTimeout(settle, METRIC_QUIET_MS);
+      return Promise.resolve(false);
+    }
+    skippingSince = 0;
+    clearTimeout(trailing);
+    trailing = undefined;
+    metricStats.run++;
+    if (fromEdit) metricStats.runAfterEdit++;
+    running++;
+    const done = () => {
+      running--;
+    };
+    const p = orig.apply(this, args) as Promise<boolean>;
+    p.then(done, done);
+    return p;
+  };
+}
+
 export function installStudioHooks(hooks: StudioHooks): void {
   const W = WasmBridge.prototype as Any;
   const origInit = W.initialize;
@@ -222,9 +304,12 @@ export function installStudioHooks(hooks: StudioHooks): void {
     };
   }
 
+  coalesceCanvasMetrics(W);
+
   const E = EventBus.prototype as Any;
   const origEmit = E.emit;
   E.emit = function (this: Any, event: string, ...args: Any[]) {
+    if (event === 'document-page-invalidated' || event === 'document-changed') lastMutationAt = performance.now();
     if (event === 'open-document-bytes' || event === 'create-new-document') {
       const p = args[0] ?? {};
       const ours = typeof p.requestId === 'string' && p.requestId.startsWith('cowork-');

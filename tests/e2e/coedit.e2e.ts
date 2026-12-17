@@ -755,6 +755,21 @@ async function main(): Promise<void> {
     await ready(lee);
     console.log('✔ two participants joined after the host approved them');
 
+    // the invite link as a QR code (share panel [QR] next to the link), closed with Esc
+    await h.page.evaluate(() => ([...document.querySelectorAll('.rc-host .rc-row button')].find((b) => b.textContent === 'QR') as HTMLElement).click());
+    const qr = await waitFor('QR dialog', () =>
+      h.page.evaluate(() => {
+        const d = document.getElementById('rc-qr');
+        const c = d?.querySelector('canvas');
+        return d && c ? { link: d.querySelector('.rc-qr-link')?.textContent ?? '', width: c.width } : null;
+      }),
+    );
+    assert.match(qr.link, /\/j\/[\w-]+#k=[\w-]{43}$/, 'the QR code carries the invite link with its key');
+    assert.ok(qr.width >= 150, `QR canvas ${qr.width}px`);
+    await h.page.keyboard.press('Escape');
+    await waitFor('QR dialog closed', () => h.page.evaluate(() => !document.getElementById('rc-qr')));
+    console.log('✔ invite link shown as a QR code');
+
     // the key left the address bar; a tab with the cookie but without the key (or with another key)
     // is refused and does not take over the real participant's connection
     assert.equal(await kim.page.evaluate(() => location.hash), '', 'key removed from the address bar');
@@ -881,6 +896,8 @@ async function main(): Promise<void> {
     // steady typing (100 keys, 10 per second) goes out in a few batches, sent when the typing pauses
     const batches = () => kim.page.evaluate(() => Number((window as Any).__rhwpCowork.session.sync.counter));
     const before = await batches();
+    const metrics = () => kim.page.evaluate(() => (window as Any).__rhwpCowork.canvasMetricStats() as { run: number; skipped: number });
+    const m0 = await metrics();
     const burst = '0123456789'.repeat(10);
     await kim.page.keyboard.type(burst, { delay: 100 });
     const typedAt = Date.now();
@@ -889,7 +906,13 @@ async function main(): Promise<void> {
     const sent = (await batches()) - before;
     text = await converge(peers);
     assert.ok(sent <= 33, `typing is held back until it pauses: ${sent} batches for 100 keys`);
-    console.log(`✔ 100 keys typed at 10/s went out in ${sent} batches; others saw the end ${seenAfter} ms after the last key`);
+    // rhwp's whole-document canvas metric pass runs once the typing pauses, not after every key
+    const m1 = await waitFor('metric pass after the pause', async () => {
+      const m = await metrics();
+      return m.run > m0.run ? m : false;
+    });
+    assert.ok(m1.skipped - m0.skipped >= 50 && m1.run - m0.run <= 25, `metric passes while typing: ${JSON.stringify({ run: m1.run - m0.run, skipped: m1.skipped - m0.skipped })}`);
+    console.log(`✔ 100 keys typed at 10/s went out in ${sent} batches; others saw the end ${seenAfter} ms after the last key; canvas metric passes ${m1.run - m0.run} (skipped ${m1.skipped - m0.skipped})`);
 
     // newcomer replays the log (or the compacted base) and matches
     const park = await joinPeer(browser, host, viaBase, '박지훈');

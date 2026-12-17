@@ -263,6 +263,23 @@
 - 쓰는 내부: `ih.getNonEmptySelection()`, `ih.getSelectedCellBlock()`, `ih.getPendingCharShape()`, `ih.pendingCharShape`/`pendingCharShapeAnchor`, `cellPathForEdit`(`@/engine/command`).
 - 참고(업스트림 동작): 표 칸의 글자를 키워도 세션 안에서는 표 개체의 저장 높이(`getControls`의 `Height`)가 그대로이고, 저장한 파일을 다시 열면 새로 잰다. 업스트림 `ApplyCharFormatCommand`(글자가 있는 칸)도 같다.
 
+## 12-3. 편집마다 도는 글자 폭 준비 (0.9.1)
+
+- **현상(사용자 보고 2026-12-17)**: 태블릿에서 삭제 키를 누르고 있으면 지워지는 속도가 손을 따라가지 못하고 몇 초씩 밀린다.
+- **원인**: 편집 한 번마다 `CanvasView`가 `WasmBridge.prepareCanvasMetrics()`를 부르고, 그 안의 `HwpDocument.collectCanvasMetricRequests()`(Rust `collect_canvas_metric_requests`)가 문서의 모든 문단을 훑는다. 공동편집과 상관없는 rhwp 동작이다.
+  - 91쪽 보고서(`tests/fixtures/pr8734/employment_service_interim_report.hwp`)에서 CPU를 6배 느리게 하고 120번 지우면(초당 30번) 공동편집 편집기는 45.8초, rhwp-studio 단독은 41.5초가 걸렸다(이상값 4.0초). 그중 40초가 이 함수였다.
+  - 전송 지연과는 무관하다. 편집은 이미 0.4초 쉬는 틈마다 묶어서 보내고, 문단 잠금은 응답을 기다리지 않는다. 왕복 300ms 프록시를 넣어도 120번 지우기는 4.05초로 같았다.
+- **대응(`rhwp-adapter.ts` `coalesceCanvasMetrics`, 업스트림은 고치지 않음)**:
+  - 편집 화면은 이 준비 없이 바로 다시 그려진다. 이 준비는 새로 쓰인 글자의 폭을 다듬기만 한다.
+  - 키·입력 이벤트가 300ms 안쪽 간격으로 이어지는 동안(타이핑, 누르고 있는 키), 편집이 부른 준비에는 바로 "바뀐 것 없음"(`false`)으로 답한다. 이것은 rhwp가 앞선 준비를 버릴 때와 같은 상태다.
+    간격은 처리 시각이 아니라 `event.timeStamp`로 잰다. 처리 시각으로 재면, 느린 기기에서 처리가 밀린 만큼 간격이 벌어져 잇따른 편집으로 잡히지 않았다.
+  - 편집이 300ms 멈추면 `document-view-changed`로 한 번 다시 준비하고 다시 그린다. 계속 편집하더라도 2초에 한 번은 준비한다. 문서 열기, 글꼴 변경처럼 편집이 부르지 않은 준비는 그대로 둔다.
+  - 결과: 같은 조건에서 5.5초. 누르고 있는 동안 준비는 4번 돌고 117번 건너뛰었으며, 화면은 0.5초마다 계속 다시 그려졌다. e2e의 초당 10타 100타에서는 준비 6번, 건너뜀 96번(`__rhwpCowork.canvasMetricStats()`).
+- rhwp를 올릴 때 다시 볼 것:
+  - `prepareCanvasMetrics(backend, isCurrent, editedPage)`의 이름과 반환값(`Promise<boolean>`)
+  - `document-page-invalidated`, `document-changed`, `document-view-changed`가 `CanvasView`에서 하는 일
+  - 업스트림이 이 준비를 스스로 묶게 되면 이 감싸기를 뺀다.
+
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 
 2026-12-14에 개발용 WASM(LTO 끔)과 `tests/e2e/coedit.e2e.ts`(chrome-headless-shell 159, 호스트와 참여자 3명)로 확인한 결과입니다.

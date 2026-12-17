@@ -12,6 +12,7 @@ import { ChangeStrip, HighlightOverlay, LockOverlay } from './overlays.ts';
 import { RemoteApplier } from './remote-apply.ts';
 import {
   bodyCharProps,
+  canvasMetricStats,
   caretContext,
   caretScreenRect,
   charPropsAt,
@@ -113,6 +114,8 @@ const autocomplete = new Autocomplete({
   get dummyProvider() {
     return dummyProvider;
   },
+  /** Canvas metric passes run and skipped (edits in a row share one pass). */
+  canvasMetricStats,
   /** Caret paragraph and offset (and the body character format there), for tests. */
   caret() {
     const c = caretContext(0, 0);

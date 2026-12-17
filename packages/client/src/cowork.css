@@ -472,3 +472,53 @@
   color: #6b7280;
   font-size: 12px;
 }
+
+/* QR code of an invite link (share panel [QR]) */
+#rc-qr {
+  position: fixed;
+  inset: 0;
+  z-index: 10001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(17, 24, 39, 0.45);
+  font: 13px/1.5 system-ui, 'Malgun Gothic', sans-serif;
+  color: #111827;
+}
+
+.rc-qr-box {
+  max-width: min(440px, 92vw);
+  padding: 16px 18px 14px;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
+  text-align: center;
+}
+
+.rc-qr-title {
+  margin-bottom: 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.rc-qr-code {
+  display: block;
+  margin: 0 auto 8px;
+  image-rendering: pixelated;
+}
+
+.rc-qr-note {
+  margin: 2px 0;
+  color: #4b5563;
+}
+
+.rc-qr-link {
+  margin: 6px 0 10px;
+  font: 11px/1.4 ui-monospace, Consolas, monospace;
+  color: #6b7280;
+  word-break: break-all;
+}
+
+.rc-qr-box button {
+  padding: 4px 18px;
+}

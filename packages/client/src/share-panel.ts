@@ -6,6 +6,7 @@
 import { AUTHOR_COLORS, compareVersions, type UserInfo } from '../../protocol/src/index.ts';
 import type { HighlightOverlay } from './overlays.ts';
 import { saveProfile } from './profile-store.ts';
+import { showLinkQr } from './qr-dialog.ts';
 import type { CoworkSession } from './session.ts';
 
 interface AdminState {
@@ -41,6 +42,8 @@ const RELAY_REASONS: Record<string, string> = {
   blocked: '중계 서버가 이 PC를 막았습니다. 관리자에게 문의하세요.',
   'bad-request': '중계 서버가 요청을 거절했습니다.',
 };
+
+const QR_NOTE = '이 코드에는 링크의 보안 키가 들어 있습니다. 참여할 사람에게만 보여 주세요.';
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> & { cls?: string } = {}, ...kids: Array<Node | string>): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
@@ -379,7 +382,10 @@ export class SharePanel {
       link.select();
       void navigator.clipboard?.writeText(link.value).catch(() => document.execCommand('copy'));
     });
-    sec.append(h('div', { cls: 'rc-row' }, link, copy));
+    const qr = h('button', { type: 'button', textContent: 'QR', title: '휴대폰·태블릿 카메라로 찍을 QR 코드' });
+    qr.disabled = s.invite.revoked;
+    qr.addEventListener('click', () => showLinkQr(s.invite.url, '같은 망(직접 연결) 참여 링크', QR_NOTE));
+    sec.append(h('div', { cls: 'rc-row' }, link, copy, qr));
     const left = Math.max(0, Math.round((s.invite.expiresAt - Date.now()) / 60_000));
     sec.append(h('p', { cls: 'rc-muted' }, s.invite.revoked ? '새 참여가 중지되었습니다.' : `링크 유효: ${time(s.invite.expiresAt)}까지 (${left}분 남음)`));
 
@@ -469,7 +475,10 @@ export class SharePanel {
         link.select();
         void navigator.clipboard?.writeText(link.value).catch(() => document.execCommand('copy'));
       });
-      out.push(h('div', { cls: 'rc-row' }, link, copy));
+      const qr = h('button', { type: 'button', textContent: 'QR', title: '휴대폰·태블릿 카메라로 찍을 QR 코드' });
+      const url = r.url;
+      qr.addEventListener('click', () => showLinkQr(url, '다른 망(중계 서버) 참여 링크', QR_NOTE));
+      out.push(h('div', { cls: 'rc-row' }, link, copy, qr));
       out.push(h('div', { cls: 'rc-row' }, h('span', { cls: 'rc-muted' }, `${r.address} 연결됨 (포트 ${r.port})`), disconnect));
       return out;
     }
