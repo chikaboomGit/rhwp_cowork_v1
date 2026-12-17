@@ -150,7 +150,8 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
 - Dev host: `npm run host -- <doc.hwp> [--relay 127.0.0.1:7800]` (serves `packages/client/dist`, prints host and invite URLs).
 - Dev relay: `npm run relay -- [--port 7800] [--session-port 7801] [--vllm-url=http://h:8000] [--relay-log-level debug]` (serves `packages/client/dist` without a hash list).
-- `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json` and copies `rhwp-cowork-relay.bat`;
+- `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json`, copies `rhwp-cowork-relay.bat`
+  and keeps a versioned copy `rhwp-cowork-<version>.exe` (same bytes; `build-exe.ps1` too);
   its last step (`electron-crypto-check.sh`) checks direct and relayed encrypted joins inside the packaged Electron.
 - Training data from a relay's record: `node scripts/export-training.ts <train.sqlite> --format kto|dpo|sft|stats [--out f.jsonl]`
   (read-only; `--since`/`--until`/`--model`, `--eval-share 0.1 --eval-out eval.jsonl`).

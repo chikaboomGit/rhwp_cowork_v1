@@ -10,7 +10,8 @@
 #
 # Steps: (optional) rhwp WASM -> editor bundle -> desktop bundle (+ trust server default) -> hash list
 # of the served files -> electron-builder (portable, x64) -> trust server file release\<version>.json
-# (with the exe hash) and the relay launcher rhwp-cowork-relay.bat (docs/relay-server.md).
+# (with the exe hash), the relay launcher rhwp-cowork-relay.bat (docs/relay-server.md) and a copy
+# of the exe named rhwp-cowork-<version>.exe (kept when the next build overwrites rhwp-cowork.exe).
 # Needs: Node 24+, vendor\rhwp (scripts\fetch-rhwp.ps1); for -Wasm also rustup (the toolchain
 # pinned in vendor\rhwp\rust-toolchain.toml is installed on first use) and wasm-pack 0.15.0
 # (cargo install wasm-pack@0.15.0 --locked). The first run downloads npm packages, crates and
@@ -139,6 +140,10 @@ if (-not (Test-Path -LiteralPath $exe)) { throw "the build finished but $exe is 
 $size = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB)
 Copy-Item -LiteralPath (Join-Path $desktop 'relay\rhwp-cowork-relay.bat') -Destination (Join-Path $desktop 'release') -Force
 Invoke-Checked 'trust server file' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version --exe $exe }
+# same bytes, so the hash in <version>.json holds for the copy too
+$versioned = Join-Path $desktop "release\rhwp-cowork-$version.exe"
+Copy-Item -LiteralPath $exe -Destination $versioned -Force
 Invoke-Checked 'site defaults' { & node (Join-Path $root 'scripts\site-defaults.mjs') }
 Write-Host "done: $exe ($size MB)"
+Write-Host "versioned copy: $versioned"
 Write-Host "give packages\desktop\release\$version.json to the administrator to take in and upload to the trust server"
