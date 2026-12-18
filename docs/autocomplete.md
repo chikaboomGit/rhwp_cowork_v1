@@ -326,3 +326,22 @@ rhwp-cowork.exe --relay [--port 7800] [--max-sessions 100]   (0.9.0: 공동편�
   - `n: 8`의 GPU 부하와 지연, 실제로 서로 다른 추천 수(`distinct avg`)
   - vLLM의 logprobs 지원과 그 값이 온도 적용 전 값인지 후 값인지(`--logprobs-mode`)
   - 그림자 기간 뒤 기준값
+
+## 14. LLM 추천은 공동편집마다 동의 (0.9.3, 사용자 결정 2026-12-18)
+
+- **결정**
+  - LLM 추천은 공동편집마다 **꺼진 채** 시작한다. 켤 때마다 경고(글이 LLM 서버로 가고 학습용으로 기록될 수 있음)에 동의해야 한다.
+  - 호스트 PC 단어 사전 추천("단어 추천")은 그대로 기본으로 켠다. 호스트 PC 밖으로 나가지 않고 기록되지 않는다.
+  - 호스트의 [학습용 기록 허용] 기본값(켜짐, 2026-12-16)은 그대로 둔다. 실제로는 LLM 추천을 켠 사람의 선택만 기록된다.
+- **프로토콜**: `complete`에 `model?: boolean`(`packages/protocol/src/messages.ts`). 그 사람이 이 공동편집에서 LLM 추천을 켰을 때만 `true`다.
+- **허브** (`hub.ts` `onComplete`)
+  - `model !== true`면 모델로 보내지 않는다. 사전이 있으면 `answerLocally`로 답하고, 없으면 `end(false, 'model-off')`(모델이 없을 때는 예전처럼 `unavailable`).
+  - 모델이 답하지 않았으므로 `rememberAnswer`가 없고, 그 요청의 피드백은 중계 서버로 가지 않는다(학습 기록 없음).
+- **편집기**
+  - `session.ts`: 메모리 상태 `modelOptIn`(새로 고침하면 꺼짐), `setLlmOn(on)`, `llmOn`.
+  - 기록이 꺼진 동안 켰는데 호스트가 기록을 켜면(`train` 메시지) LLM 추천을 끄고 "학습용 기록이 켜져 LLM 추천을 껐습니다. 다시 켜려면 공유 패널에서 켜세요."라고 알린다. 기록이 켜진 동안 동의했으면 기록이 꺼졌다 다시 켜져도(재연결 포함) 그대로 둔다(`optInRecorded`).
+  - `share-panel.ts`: 호스트가 모델이 있는 중계 서버에 연결됐을 때(`autocompleteSource === 'model'`)만 [LLM 추천 사용(이 공동편집)]을 보인다. 켜면 `confirm()` 경고, [취소]면 꺼진 채로 둔다. 안내 문구는 "호스트 PC의 단어 사전으로 추천합니다(LLM 추천은 꺼져 있음)".
+  - `autocomplete.ts`: Ctrl+Space도 같은 스위치를 따른다. `model-off`로 끝나면 "LLM 추천이 꺼져 있습니다. 공유 패널에서 켜세요."
+- **검증**
+  - 단위: `autocomplete.test.ts`(플래그 없으면 `model-off`·모델 요청 0건, 학습 기록 0행), `local-suggest.test.ts`(모델이 있어도 플래그 없으면 사전이 답함)
+  - e2e `--relay`: 꺼진 동안 가짜 모델의 요청 수가 그대로, 켜면 경고("LLM 서버", "기록", "보안 문서") 뒤 모델 추천, 기록이 꺼진 동안 켜면 호스트가 기록을 켤 때 꺼짐

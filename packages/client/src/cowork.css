@@ -602,3 +602,11 @@
   background: #fff;
   opacity: 1;
 }
+
+/* Participants do not print (0.9.3): the browser's own print (its menu) gives an empty page.
+   The editor's print and "PDF로 저장" commands are refused in main.ts. */
+@media print {
+  html.rc-no-print body {
+    display: none !important;
+  }
+}

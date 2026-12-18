@@ -1189,6 +1189,16 @@ export function onCaretMove(cb: () => void): void {
   }
 }
 
+/**
+ * Hide rhwp-studio's menu items and toolbar buttons of these commands (`data-cmd`). A style rule, so
+ * items rhwp builds later (dropdowns, re-rendered toolbars) stay hidden too.
+ */
+export function hideCommands(ids: readonly string[]): void {
+  const style = document.createElement('style');
+  style.textContent = ids.map((id) => `[data-cmd="${id}"]`).join(',\n') + ' { display: none !important; }';
+  document.head.appendChild(style);
+}
+
 export function toast(text: string): void {
   // rhwp-studio has no public toast API; main.ts renders cowork notices itself.
   window.dispatchEvent(new CustomEvent('cowork-toast', { detail: text }));

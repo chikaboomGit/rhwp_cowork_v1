@@ -369,12 +369,14 @@ export class Autocomplete {
         p.local = src === 'local';
         this.update(p, rankCompletions(raws, req.prefix, req.suffix, { partial: true }), false);
       },
-      (ok, _reason, result) => {
+      (ok, reason, result) => {
         ended = true;
         p.cancel = null;
         if (this.pending !== p) return;
         if (!ok) {
           this.reset();
+          // a model without a dictionary, and LLM suggestions not turned on in this session (0.9.3)
+          if (reason === 'model-off') return tell('LLM 추천이 꺼져 있습니다. 공유 패널에서 켜세요.');
           return tell('추천을 받지 못했습니다. 잠시 후 다시 누르세요.');
         }
         if (result) {

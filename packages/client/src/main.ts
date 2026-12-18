@@ -21,6 +21,7 @@ import {
   dispatchCommand,
   documentTexts,
   exportDocumentBytes,
+  hideCommands,
   installStudioHooks,
   detectInstalledFonts,
   installDigestOnInsecurePages,
@@ -139,6 +140,8 @@ const autocomplete = new Autocomplete({
   },
   /** Tests: the caret's top in page pixels (moves when the lines above change height). */
   caretTop: () => caretScreenRect()?.top ?? null,
+  /** Tests: run an editor command as the menus and shortcuts do (true when it ran). */
+  command: (id: string) => dispatchCommand(id),
   /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
   documentTexts: () => [...documentTexts()],
   digestSource,
@@ -147,6 +150,19 @@ const autocomplete = new Autocomplete({
 // edit:document-history keeps whole-document snapshots in this browser's IndexedDB: no local copies of
 // the shared document on participant PCs, and a relay's sessions share one origin (0.9.0)
 const BLOCKED_COMMANDS = new Set(['file:new-doc', 'file:open', 'file:open-recent', 'edit:compare-documents', 'edit:document-history']);
+// Only the host saves, exports or prints (0.9.3, user decision 2026-12-18): no copies on participant PCs
+// or tablets. These are all of rhwp-studio's commands that write a file (print: "PDF로 저장").
+const HOST_ONLY_COMMANDS = ['file:save-as', 'file:save-as-hwp', 'file:save-as-hwpx', 'file:print-to-pdf', 'file:export-html', 'file:export-doc', 'file:print'];
+const HOST_ONLY_TEXT = '공동편집 중에는 호스트만 저장·인쇄할 수 있습니다. 문서는 호스트 PC에 저장됩니다.';
+/** This editor joined as a participant: saving and printing stay closed, also after the session ends. */
+let participant = false;
+
+function becameParticipant(): void {
+  if (participant) return;
+  participant = true;
+  hideCommands(HOST_ONLY_COMMANDS);
+  document.documentElement.classList.add('rc-no-print'); // the browser's own print shows nothing (cowork.css)
+}
 
 installStudioHooks({
   beforeOperation: (desc, rerun) => (started ? gates.beforeOperation(desc, rerun) : true),
@@ -161,6 +177,10 @@ installStudioHooks({
       runFormatPaste();
       return false;
     }
+    if (participant && (id === 'file:save' || HOST_ONLY_COMMANDS.includes(id))) {
+      toast(HOST_ONLY_TEXT);
+      return false;
+    }
     if (!started) return true;
     if (BLOCKED_COMMANDS.has(id)) {
       toast(id === 'edit:document-history' ? '공동편집 중에는 문서 이력을 쓸 수 없습니다. 버전은 호스트가 공유 패널의 [현재 버전 확인]으로 남깁니다.' : '공동편집 중에는 다른 문서를 열 수 없습니다.');
@@ -171,7 +191,7 @@ installStudioHooks({
         session.save();
         toast('저장하는 중입니다…');
       } else {
-        toast("문서는 호스트 PC에 저장됩니다. 내 PC에 사본이 필요하면 '다른 이름으로 저장'을 쓰세요.");
+        toast(HOST_ONLY_TEXT);
       }
       return false;
     }
@@ -333,6 +353,7 @@ async function boot(): Promise<void> {
         updateInput();
         break;
       case 'ready': {
+        if (e.you.role !== 'host') becameParticipant();
         // the first colour given to this PC is kept for next time (a chosen one is saved by the panel)
         void loadSavedProfile().then((saved) => {
           if (!saved.color) saveProfile({ color: e.you.color });

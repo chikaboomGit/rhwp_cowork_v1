@@ -55,8 +55,12 @@ export type ClientMsg =
   | { t: 'snapshotError'; reqId: string; error: string }
   /** Change my display name and / or author colour (#rrggbb: a palette colour or one mixed in the picker). */
   | { t: 'profile'; name?: string; color?: string }
-  /** Autocomplete at my caret (docs/autocomplete.md): one at a time, a new one replaces the last. */
-  | { t: 'complete'; id: string; prefix: string; suffix: string; explicit?: boolean }
+  /**
+   * Autocomplete at my caret (docs/autocomplete.md): one at a time, a new one replaces the last.
+   * `model`: the user turned LLM suggestions on in this session (after the warning, docs/autocomplete.md 14);
+   * without it the hub answers from the host PC's word dictionary only (or ends with 'model-off').
+   */
+  | { t: 'complete'; id: string; prefix: string; suffix: string; explicit?: boolean; model?: boolean }
   | { t: 'completeCancel'; id: string }
   /**
    * The host's own editor: paragraph texts of the opened document for the host PC's word dictionary

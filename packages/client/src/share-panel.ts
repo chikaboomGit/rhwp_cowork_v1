@@ -175,6 +175,17 @@ export class SharePanel {
     this.render();
   }
 
+  /** What turning LLM suggestions on means (the confirm() text). */
+  private llmWarning(): string {
+    const lines = ['LLM 추천을 켭니다.', '', '글을 쓰다 멈추면 커서 앞뒤 글(앞 최대 2000자, 뒤 600자)이 중계 서버를 거쳐 LLM 서버로 갑니다.'];
+    if (this.session.trainOffered) {
+      lines.push('', '추천 문구를 받았는지·버렸는지와 대신 쓴 글이 커서 앞뒤 글과 함께 LLM 서버(중계 서버)에 학습용으로 기록됩니다.');
+      if (!this.session.trainRecording) lines.push('지금은 호스트가 기록을 꺼 두었지만, 호스트가 켜면 기록됩니다.');
+    }
+    lines.push('', '보안 문서에서는 켜지 마세요. 켤까요?');
+    return lines.join('\n');
+  }
+
   render(): void {
     const online = this.session.online;
     const n = this.session.users.filter((u) => u.connected).length;
@@ -232,14 +243,28 @@ export class SharePanel {
       this.render();
     });
     const src = this.session.autocompleteSource;
+    const llmOn = this.session.llmOn;
     const acNote = !acOn
       ? ''
       : src === 'model'
-        ? ' — 잠시 멈추면 추천, Tab 넣기 · Esc 닫기'
+        ? llmOn
+          ? ' — 잠시 멈추면 추천, Tab 넣기 · Esc 닫기'
+          : ' — 호스트 PC의 단어 사전으로 추천합니다(LLM 추천은 꺼져 있음)'
         : src === 'local'
           ? ' — 모델 서버에 닿지 않아 호스트 PC의 단어 사전으로 추천합니다'
           : ' — 지금은 쓸 수 없음(호스트가 모델이 있는 중계 서버에 연결되어야 함)';
     out.push(h('label', { cls: 'rc-row' }, ac, ` 자동완성 추천 보기`, h('small', {}, acNote)));
+
+    // LLM suggestions (0.9.3, docs/autocomplete.md 14): off at the start of every session, on only after the warning
+    if (src === 'model') {
+      const llm = h('input', { type: 'checkbox', checked: llmOn, cls: 'rc-llm' });
+      llm.addEventListener('change', () => {
+        if (llm.checked && !window.confirm(this.llmWarning())) llm.checked = false;
+        this.session.setLlmOn(llm.checked);
+        this.render();
+      });
+      out.push(h('label', { cls: 'rc-row' }, llm, ' LLM 추천 사용(이 공동편집)', h('small', {}, ' — 켜면 커서 앞뒤 글이 LLM 서버로 갑니다')));
+    }
 
     // training record of suggestion choices (docs/autocomplete.md 10): the host decides per session
     if (this.session.trainOffered) {

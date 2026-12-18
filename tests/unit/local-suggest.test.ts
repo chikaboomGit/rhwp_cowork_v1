@@ -227,12 +227,18 @@ test('hub: the dictionary answers when no model does, for every editor; learning
     assert.equal(model.calls, 0);
     assert.ok(dict.learned.some((l) => l.endsWith(':회의 결과를 보고드')), 'it learns from every editor');
 
-    // the model comes: it answers first
+    // the model comes: still the dictionary for those who did not turn LLM suggestions on (0.9.3) ...
     model.up = true;
     s.hub.llmChanged();
     assert.equal(s.guest.c.all('llm').at(-1)?.source, 'model');
     s.tick();
-    s.guest.send({ t: 'complete', id: 'a2', prefix: '회의 결과를 보고드', suffix: '' });
+    s.guest.send({ t: 'complete', id: 'a2off', prefix: '회의 결과를 보고드', suffix: '' });
+    await settle();
+    assert.equal(model.calls, 0, 'the model is not asked');
+    assert.deepEqual(s.guest.c.all('completeChunk').at(-1), { t: 'completeChunk', id: 'a2off', text: '립니다', src: 'local' });
+    // ... and the model answers first for those who did
+    s.tick();
+    s.guest.send({ t: 'complete', id: 'a2', prefix: '회의 결과를 보고드', suffix: '', model: true });
     await settle();
     assert.equal(model.calls, 1);
     assert.deepEqual(s.guest.c.all('completeChunk').at(-1), { t: 'completeChunk', id: 'a2', text: '모델 글' });
@@ -240,14 +246,14 @@ test('hub: the dictionary answers when no model does, for every editor; learning
     // the model fails before any text: the dictionary answers the same request
     model.answer = { ok: false, reason: 'timeout' };
     s.tick();
-    s.guest.send({ t: 'complete', id: 'a3', prefix: '회의 결과를 보고드', suffix: '' });
+    s.guest.send({ t: 'complete', id: 'a3', prefix: '회의 결과를 보고드', suffix: '', model: true });
     await settle();
     assert.deepEqual(s.guest.c.all('completeChunk').at(-1), { t: 'completeChunk', id: 'a3', text: '립니다', src: 'local' });
     assert.deepEqual(s.guest.c.all('completeEnd').at(-1), { t: 'completeEnd', id: 'a3', ok: true });
     // ... but not a request the model refused as malformed
     model.answer = { ok: false, reason: 'bad-request' };
     s.tick();
-    s.guest.send({ t: 'complete', id: 'a4', prefix: '회의 결과를 보고드', suffix: '' });
+    s.guest.send({ t: 'complete', id: 'a4', prefix: '회의 결과를 보고드', suffix: '', model: true });
     await settle();
     assert.deepEqual(s.guest.c.all('completeEnd').at(-1), { t: 'completeEnd', id: 'a4', ok: false, reason: 'bad-request' });
 

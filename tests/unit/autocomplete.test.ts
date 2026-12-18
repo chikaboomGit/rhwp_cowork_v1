@@ -425,7 +425,16 @@ test('autocomplete end to end: editor -> host -> relay -> model server; cancel r
     await within('message', s.until(() => of('llm').find((m) => m.available)));
     await sleep(200); // the next request is not "too fast" for the host
 
-    s.send({ t: 'complete', id: 'c1', prefix: '2026년 정기 회의', suffix: '' });
+    // LLM suggestions not turned on in this session (no model flag, 0.9.3): the model is not asked;
+    // without a dictionary the request ends with 'model-off'
+    const asked = v.st.bodies.length;
+    s.send({ t: 'complete', id: 'c00', prefix: '2026년 정기 회의', suffix: '' });
+    const e00 = await within('message', s.until(() => of('completeEnd', 'c00')[0]));
+    assert.deepEqual(e00, { t: 'completeEnd', id: 'c00', ok: false, reason: 'model-off' });
+    assert.equal(v.st.bodies.length, asked, 'the model server was not asked');
+    await sleep(200);
+
+    s.send({ t: 'complete', id: 'c1', prefix: '2026년 정기 회의', suffix: '', model: true });
     const e1 = await within('message', s.until(() => of('completeEnd', 'c1')[0]));
     assert.equal(e1.ok, true);
     assert.equal(of('completeChunk', 'c1').map((m) => m.text).join(''), '회의 결과를 보고드립니다.');
@@ -441,16 +450,16 @@ test('autocomplete end to end: editor -> host -> relay -> model server; cancel r
     // a cancel from the editor stops the model's stream
     v.st.mode = 'hang';
     await sleep(200);
-    s.send({ t: 'complete', id: 'c2', prefix: '보고서를', suffix: ' 제출함' });
+    s.send({ t: 'complete', id: 'c2', prefix: '보고서를', suffix: ' 제출함', model: true });
     await within('message', s.until(() => of('completeChunk', 'c2')[0]));
     s.send({ t: 'completeCancel', id: 'c2' });
     await waitFor('model stream closed by the cancel', () => v.st.closed === 1, 3000);
     // a new request replaces the running one (the old one is cancelled at the model too)
     await sleep(200);
-    s.send({ t: 'complete', id: 'c3', prefix: '보고서를', suffix: '' });
+    s.send({ t: 'complete', id: 'c3', prefix: '보고서를', suffix: '', model: true });
     await within('message', s.until(() => of('completeChunk', 'c3')[0]));
     await sleep(200);
-    s.send({ t: 'complete', id: 'c4', prefix: '보고서를', suffix: '' });
+    s.send({ t: 'complete', id: 'c4', prefix: '보고서를', suffix: '', model: true });
     await waitFor('replaced request closed at the model', () => v.st.closed === 2, 3000);
     // the editor leaving cancels its request
     await within('message', s.until(() => of('completeChunk', 'c4')[0]));
@@ -576,9 +585,9 @@ test('training record end to end: only with the host consent, the relay checks w
       await within('welcome', s.until(() => s.texts.find((m) => m.t === 'welcome')));
       await within('model offered', s.until(() => s.texts.find((m) => m.t === 'llm' && m.source === 'model')));
       const of = <T extends ServerMsg['t']>(t: T, id?: string) => s.texts.filter((m): m is Extract<ServerMsg, { t: T }> => m.t === t && (id === undefined || (m as { id?: string }).id === id));
-      const ask = async (id: string, prefix: string) => {
+      const ask = async (id: string, prefix: string, model = true) => {
         await sleep(200);
-        s.send({ t: 'complete', id, prefix, suffix: '' });
+        s.send({ t: 'complete', id, prefix, suffix: '', ...(model ? { model: true } : {}) });
         await within('answer', s.until(() => of('completeEnd', id)[0]));
         return of('completeChunk', id).filter((m) => (m.i ?? 0) === 0).map((m) => m.text).join('');
       };
@@ -598,6 +607,14 @@ test('training record end to end: only with the host consent, the relay checks w
 
     a.h.hub.setTrainConsent(true);
     await within('train on', a.s.until(() => a.of('train').find((m) => m.on)));
+    // recording on, but this editor has not turned LLM suggestions on: no model answer, nothing to record
+    const asked = v.st.bodies.length;
+    await a.ask('c1x', '2026년 정기 회의', false);
+    assert.equal(a.of('completeEnd', 'c1x')[0]!.reason, 'model-off');
+    a.s.send({ t: 'completeFeedback', id: 'c1x', outcome: 'accepted', shown: '결과를 보고드립니다.', kept: true, undone: false });
+    await sleep(300);
+    assert.equal(v.st.bodies.length, asked, 'the model server was not asked');
+    assert.equal(rows().length, 0, 'no row without LLM suggestions turned on');
     raw = await a.ask('c2', '2026년 정기 회의');
     assert.equal(raw, '회의 결과를 보고드립니다.');
     const shown = cleanShown(raw, '2026년 정기 회의');
@@ -705,7 +722,7 @@ test('suggestion pick through the relay (0.8.4): floor for automatic requests, C
     const of = <T extends ServerMsg['t']>(t: T, id?: string) => s.texts.filter((m): m is Extract<ServerMsg, { t: T }> => m.t === t && (id === undefined || (m as { id?: string }).id === id));
     const ask = async (id: string, explicit = false) => {
       await sleep(200);
-      s.send({ t: 'complete', id, prefix: '2026년 정기 회의', suffix: '', ...(explicit ? { explicit: true } : {}) });
+      s.send({ t: 'complete', id, prefix: '2026년 정기 회의', suffix: '', model: true, ...(explicit ? { explicit: true } : {}) });
       await within('answer', s.until(() => of('completeEnd', id)[0]));
       return { chunks: of('completeChunk', id), end: of('completeEnd', id)[0]! };
     };

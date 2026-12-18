@@ -155,9 +155,12 @@ async function ready(p: Peer): Promise<void> {
 /** Put the caret at the start of the document and focus the editor. */
 async function focusDoc(p: Peer): Promise<void> {
   const box = await p.page.evaluate(() => {
-    const c = document.querySelector('#scroll-content canvas') as HTMLElement | null;
-    const r = c?.getBoundingClientRect();
-    return r ? { x: r.left + r.width * 0.3, y: r.top + 120 } : null;
+    // a page in view: a click outside the window only takes the focus away from the editor
+    const pages = [...document.querySelectorAll('#scroll-content canvas')].map((c) => c.getBoundingClientRect());
+    const r = pages.find((b) => b.top + 120 > 0 && b.top + 120 < innerHeight);
+    if (r) return { x: r.left + r.width * 0.3, y: r.top + 120 };
+    const v = pages.find((b) => b.bottom > 0 && b.top < innerHeight);
+    return v ? { x: v.left + v.width * 0.3, y: (Math.max(v.top, 0) + Math.min(v.bottom, innerHeight)) / 2 } : null;
   });
   assert.ok(box, `${p.name}: page canvas`);
   await p.page.mouse.click(box.x, box.y);
@@ -575,10 +578,43 @@ async function dictionaryChecks(h: Peer, peers: Peer[]): Promise<void> {
   console.log("✔ autocomplete without a model: the host PC's word dictionary completed a typed word for everyone");
 }
 
+/**
+ * Turn LLM suggestions on in the share panel (0.9.3): the warning comes as a confirm() and is accepted.
+ * Clicked from the page (not the mouse), so the editor keeps its caret. Returns the warning text.
+ */
+async function turnLlmOn(p: Peer): Promise<string> {
+  let warning = '';
+  p.page.once('dialog', (d: Any) => {
+    warning = String(d.message());
+    void d.accept();
+  });
+  await p.page.evaluate(() => {
+    // a closed panel keeps its last body hidden (not rebuilt): open it first
+    const closed = (document.querySelector('.rc-panel-body') as HTMLElement).hidden;
+    if (closed) (document.querySelector('.rc-chip') as HTMLElement).click();
+    (document.querySelector('.rc-llm') as HTMLInputElement).click();
+    if (closed) (document.querySelector('.rc-chip') as HTMLElement).click(); // close it again
+  });
+  await waitFor('LLM suggestions on', () => p.page.evaluate(() => (window as Any).__rhwpCowork.session.llmOn));
+  return warning;
+}
+
 /** Autocomplete the real way: the host's editor asks its hub, which asks the relay's model. */
 async function autocompleteThroughRelay(h: Peer, peers: Peer[], model: Awaited<ReturnType<typeof fakeModel>>): Promise<void> {
   await h.page.evaluate(() => (window as Any).__rhwpCowork.useDummyAutocomplete(false));
-  await waitFor('autocomplete offered', () => h.page.evaluate(() => (window as Any).__rhwpCowork.session.autocompleteAvailable));
+  await waitFor('model offered', () => h.page.evaluate(() => (window as Any).__rhwpCowork.session.autocompleteSource === 'model'));
+  // LLM suggestions are off at the start of every session: requests go to the hub, never to the model server
+  const modelBefore = model.seen.requests;
+  await h.page.keyboard.press('Enter');
+  const reqBefore = (await ac(h)).stats.requests;
+  await h.page.keyboard.type('모델 끔 시험');
+  await waitFor('a request while LLM suggestions are off', async () => (await ac(h)).stats.requests > reqBefore);
+  await sleep(800);
+  assert.equal(model.seen.requests, modelBefore, 'the model server is not asked while LLM suggestions are off');
+  await h.page.keyboard.press('Escape');
+  const warning = await turnLlmOn(h);
+  assert.ok(warning.includes('LLM 서버') && warning.includes('기록') && warning.includes('보안 문서'), `the warning: ${warning}`);
+  console.log('✔ LLM suggestions: off at the start (the model server is not asked), turned on after the warning');
   await h.page.keyboard.press('Enter');
   await h.page.keyboard.type('모델 연동 시험');
   await waitFor('model suggestion', async () => (await ac(h)).suggestion.endsWith('보고함.'));
@@ -674,6 +710,16 @@ async function trainingThroughRelay(h: Peer, peers: Peer[], train: TrainStore): 
   assert.equal(mine('끈 뒤 시험').length, 0, 'nothing recorded after the host turned it off');
   await converge(peers);
   console.log(`✔ training record: on by default, accepted (top and second of two, with their rank) and dismissed suggestions became rows on the relay; none after the host turned it off`);
+  // LLM suggestions turned on while nothing is recorded go off again when the host turns recording on (0.9.3)
+  await h.page.evaluate(() => (window as Any).__rhwpCowork.session.setLlmOn(false));
+  const offWarning = await turnLlmOn(h);
+  assert.ok(offWarning.includes('호스트가 켜면 기록됩니다'), `the warning says recording may start: ${offWarning}`);
+  await h.page.evaluate(() => (window as Any).__rhwpCowork.session.setTrainConsent(true));
+  await waitFor('LLM suggestions off again', () => h.page.evaluate(() => !(window as Any).__rhwpCowork.session.llmOn));
+  await waitFor('told why', () =>
+    h.page.evaluate(() => [...document.querySelectorAll('.rc-toast')].some((t) => (t.textContent ?? '').includes('학습용 기록이 켜져 LLM 추천을 껐습니다'))),
+  );
+  console.log('✔ LLM suggestions turned on while recording was off went off again when the host turned recording on');
 }
 
 async function main(): Promise<void> {
@@ -1092,8 +1138,48 @@ async function main(): Promise<void> {
     assert.ok(after.length > 0 && after.every((e) => e.runs.every((r) => r.author === sKim.you)), 'only edits after the checkpoint are highlighted');
     console.log('✔ checkpoint saved a confirmed copy and reset the highlights');
 
-    // "다른 이름으로 저장" (Ctrl+Shift+S) offers HWPX even though the editor holds an HWP document
+    // participants do not save, export or print (0.9.3): every such command only explains, nothing is
+    // written, the menu items are hidden and the browser's own print shows nothing
     await kim.page.evaluate(() => {
+      const w = window as Any;
+      w.__picker = false;
+      w.__printed = false;
+      w.showSaveFilePicker = async () => {
+        w.__picker = true;
+        throw new DOMException('cancelled by the test', 'AbortError');
+      };
+      w.print = () => (w.__printed = true);
+    });
+    for (const cmd of ['file:save', 'file:save-as', 'file:save-as-hwp', 'file:save-as-hwpx', 'file:print', 'file:print-to-pdf', 'file:export-html', 'file:export-doc']) {
+      const ran = await kim.page.evaluate((c: string) => (window as Any).__rhwpCowork.command(c), cmd);
+      assert.equal(ran, false, `a participant cannot run ${cmd}`);
+    }
+    await focusDoc(kim);
+    for (const key of ['KeyS', 'KeyP']) {
+      await kim.page.keyboard.down('Control');
+      if (key === 'KeyS') await kim.page.keyboard.down('Shift');
+      await kim.page.keyboard.press(key);
+      if (key === 'KeyS') await kim.page.keyboard.up('Shift');
+      await kim.page.keyboard.up('Control');
+    }
+    await sleep(500);
+    const blocked = await kim.page.evaluate(() => ({
+      dialog: Boolean(document.querySelector('.modal-overlay input[type="text"]')),
+      picker: (window as Any).__picker,
+      printed: (window as Any).__printed,
+      toast: [...document.querySelectorAll('.rc-toast')].some((t) => (t.textContent ?? '').includes('호스트만 저장·인쇄')),
+      hidden: [...document.querySelectorAll('[data-cmd^="file:save-as"], [data-cmd="file:print"], [data-cmd="file:print-to-pdf"], [data-cmd^="file:export"]')].every((e) => getComputedStyle(e).display === 'none'),
+      items: document.querySelectorAll('[data-cmd="file:print"]').length,
+      noPrint: document.documentElement.classList.contains('rc-no-print'),
+    }));
+    assert.deepEqual(blocked, { dialog: false, picker: false, printed: false, toast: true, hidden: true, items: blocked.items, noPrint: true }, JSON.stringify(blocked));
+    assert.ok(blocked.items > 0, 'the print menu item exists (hidden)');
+    const hostSees = await h.page.evaluate(() => [...document.querySelectorAll('[data-cmd="file:save-as"]')].some((e) => getComputedStyle(e).display !== 'none') && !document.documentElement.classList.contains('rc-no-print'));
+    assert.ok(hostSees, "the host's save-as stays");
+    console.log('✔ participants cannot save, export or print (commands, Ctrl+Shift+S, Ctrl+P); the items are hidden');
+
+    // the host's "다른 이름으로 저장" (Ctrl+Shift+S) offers HWPX even though the editor holds an HWP document
+    await h.page.evaluate(() => {
       const w = window as Any;
       w.__pickerTypes = null;
       w.showSaveFilePicker = async (o: Any) => {
@@ -1101,17 +1187,17 @@ async function main(): Promise<void> {
         throw new DOMException('cancelled by the test', 'AbortError');
       };
     });
-    await focusDoc(kim);
-    await kim.page.keyboard.down('Control');
-    await kim.page.keyboard.down('Shift');
-    await kim.page.keyboard.press('KeyS');
-    await kim.page.keyboard.up('Shift');
-    await kim.page.keyboard.up('Control');
-    await waitFor('save-as dialog', async () => kim.page.evaluate(() => Boolean(document.querySelector('.modal-overlay input[type="text"]'))));
-    await kim.page.evaluate(() => {
+    await focusDoc(h);
+    await h.page.keyboard.down('Control');
+    await h.page.keyboard.down('Shift');
+    await h.page.keyboard.press('KeyS');
+    await h.page.keyboard.up('Shift');
+    await h.page.keyboard.up('Control');
+    await waitFor('save-as dialog', async () => h.page.evaluate(() => Boolean(document.querySelector('.modal-overlay input[type="text"]'))));
+    await h.page.evaluate(() => {
       document.querySelector<HTMLButtonElement>('.modal-overlay .dialog-footer .dialog-btn-primary')!.click();
     });
-    const pickerTypes = await waitFor('save picker', async () => kim.page.evaluate(() => (window as Any).__pickerTypes));
+    const pickerTypes = await waitFor('save picker', async () => h.page.evaluate(() => (window as Any).__pickerTypes));
     const exts = JSON.stringify(pickerTypes);
     assert.ok(exts.includes('.hwpx') && !exts.includes('".hwp"'), `save-as asks for .hwpx only: ${exts}`);
     console.log('✔ save-as offers .hwpx');

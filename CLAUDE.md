@@ -73,6 +73,11 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   list, its messages ignored) until the host's `entry/approve` (admin API, host only); `entry/deny`, and `kick` while approval is
   on, ban the name for the session (`denied`, also in the relay's `JOIN_REASONS`); requests end after 10 min (`expired`).
   Approved names cannot change while approval is on (colours can). Keep the waiting state before `hub.attach`.
+- Saving and printing are the host's (0.9.3, user decision 2026-12-18): anyone who joined as a participant (admins and
+  tablets too) cannot run `file:save` or `HOST_ONLY_COMMANDS` (save-as ×3, print, print-to-pdf, export-html/doc) in
+  `main.ts` `beforeCommand`, even after the session ends; the items are hidden through the adapter (`hideCommands`) and
+  `html.rc-no-print` blanks the browser's own print. [현재 버전 확인] stays (written on the host). Copy, screenshots and
+  developer tools are not blocked (manual ch.3, ch.10).
 - Autocomplete (`docs/autocomplete.md`, user decisions 2026-12-15): the **relay** exe holds the model server (`--vllm-url`,
   `--vllm-key` or env `RHWP_VLLM_KEY`, never from `rhwp-cowork.json`; `--vllm-model`) and answers hosts over the tunnel
   (`TUN_LLM_*`, `llm-gateway.ts`, Electron `net.fetch`); editors ask their host hub over the encrypted WebSocket
@@ -88,6 +93,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   is encrypted (user decision 2026-12-16, tunnel v2, `tunnel-cipher.ts`: per-connection X25519 + HKDF from `node:crypto`,
   ChaCha20-Poly1305 from `@noble/ciphers` over whole tunnel frames, no pinned relay key), and the model server is reached
   over https (`--vllm-url=https://...`).
+  LLM suggestions need consent per session (0.9.3, user decision 2026-12-18, docs/autocomplete.md 14): an editor sends
+  `complete.model: true` only after its user accepted the share panel's warning ([LLM 추천 사용(이 공동편집)], off at every
+  start and reload); without it the hub never asks the model (dictionary answer, else `model-off`), so nothing is recorded.
+  Turned on while recording was off, it goes off again when the host turns recording on.
   Without a model, the host hub answers from the host PC's word dictionary (`local-suggest.ts`, `lexicon.ts`,
   `userData/autocomplete-local.sqlite` via `node:sqlite`: word and word-sequence counts plus paragraph hashes, no
   sentences; never learns from DRM sessions, `SessionMeta.drm`; `"localSuggest": false` turns it off).

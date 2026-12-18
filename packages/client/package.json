@@ -1,6 +1,6 @@
 {
   "name": "@rhwp-cowork/client",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "private": true,
   "type": "module",
   "description": "rhwp-studio wrapper for co-editing (built with rhwp-studio's own Vite)",

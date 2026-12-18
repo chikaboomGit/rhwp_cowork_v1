@@ -651,8 +651,10 @@ export class CoworkHub {
     const end = (ok: boolean, reason?: string) => this.send(userId, { t: 'completeEnd', id, ok, ...(reason ? { reason } : {}) });
     const ctx = checkCompletionContext(msg);
     if (!ctx) return end(false, 'bad-request');
-    const model = this.llm?.available() ? this.llm : null;
-    if (!model && !this.local) return end(false, 'unavailable');
+    // the model only for those who turned LLM suggestions on in this session (0.9.3, docs/autocomplete.md 14)
+    const modelUp = Boolean(this.llm?.available());
+    const model = modelUp && msg.model === true ? this.llm : null;
+    if (!model && !this.local) return end(false, modelUp ? 'model-off' : 'unavailable');
     const now = this.now();
     // editors wait for a pause in typing; anything faster is not a person typing
     if (now - (this.completionAt.get(userId) ?? -Infinity) < 150) return end(false, 'busy');

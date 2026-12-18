@@ -138,6 +138,10 @@ export class CoworkSession {
   private llmSource: CompletionSource = 'off';
   private llmLearn = false;
   private train = { offered: false, on: false };
+  /** LLM suggestions turned on (after the warning) in this session; off at every start (0.9.3). */
+  private modelOptIn = false;
+  /** The warning that was accepted said the choices are recorded (training record on at that time). */
+  private optInRecorded = false;
   private completion: PendingCompletion | null = null;
   private completionSeq = 0;
 
@@ -148,7 +152,14 @@ export class CoworkSession {
       this.dropCompletion(true);
       const c: PendingCompletion = { id: `c${++this.completionSeq}`, raws: [], onText, onEnd };
       this.completion = c;
-      this.send({ t: 'complete', id: c.id, prefix: ctx.prefix, suffix: ctx.suffix, ...(opts?.explicit ? { explicit: true } : {}) });
+      this.send({
+        t: 'complete',
+        id: c.id,
+        prefix: ctx.prefix,
+        suffix: ctx.suffix,
+        ...(opts?.explicit ? { explicit: true } : {}),
+        ...(this.modelOptIn ? { model: true } : {}),
+      });
       return {
         id: c.id,
         cancel: () => {
@@ -177,6 +188,19 @@ export class CoworkSession {
   /** Host: allow or stop recording suggestion choices in this session. */
   setTrainConsent(on: boolean): void {
     this.send({ t: 'trainConsent', on });
+  }
+
+  /** LLM suggestions are on in this session (the user accepted the warning, docs/autocomplete.md 14). */
+  get llmOn(): boolean {
+    return this.modelOptIn;
+  }
+
+  /** Turn LLM suggestions on (after the share panel's warning) or off for this session. */
+  setLlmOn(on: boolean): void {
+    if (this.modelOptIn === on) return;
+    this.modelOptIn = on;
+    this.optInRecorded = on && this.train.on;
+    this.emit({ t: 'llm', available: this.llmAvailable });
   }
 
   get autocompleteAvailable(): boolean {
@@ -534,10 +558,17 @@ export class CoworkSession {
         this.emit({ t: 'llm', available: msg.available });
         return;
       }
-      case 'train':
+      case 'train': {
         this.train = { offered: msg.offered === true, on: msg.offered === true && msg.on === true };
+        // the warning was accepted while nothing was recorded: ask again now that it is
+        if (this.modelOptIn && !this.optInRecorded && this.train.on) {
+          this.modelOptIn = false;
+          this.emit({ t: 'notice', level: 'warn', text: '학습용 기록이 켜져 LLM 추천을 껐습니다. 다시 켜려면 공유 패널에서 켜세요.' });
+          this.emit({ t: 'llm', available: this.llmAvailable });
+        }
         this.emit({ t: 'train' });
         return;
+      }
       case 'completeChunk': {
         const c = this.completion;
         if (!c || c.id !== msg.id || typeof msg.text !== 'string') return;
