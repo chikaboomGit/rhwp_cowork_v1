@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>rhwp 공동편집 소개 카드뉴스</title>
+<!-- 카드 한 장 = 1080×1080. render.mjs가 .card마다 PNG로 저장한다. 글꼴은 vendor/rhwp의 것을 쓴다. -->
+<style>
+@font-face { font-family: 'P'; font-weight: 400; src: url('../../vendor/rhwp/assets/fonts/Pretendard-Regular.woff2') format('woff2'); }
+@font-face { font-family: 'P'; font-weight: 600; src: url('../../vendor/rhwp/assets/fonts/Pretendard-SemiBold.woff2') format('woff2'); }
+@font-face { font-family: 'P'; font-weight: 700; src: url('../../vendor/rhwp/assets/fonts/Pretendard-Bold.woff2') format('woff2'); }
+@font-face { font-family: 'P'; font-weight: 800; src: url('../../vendor/rhwp/assets/fonts/Pretendard-ExtraBold.woff2') format('woff2'); }
+@font-face { font-family: 'S'; font-weight: 400; src: url('../../vendor/rhwp/assets/fonts/NotoSerifKR-Regular.woff2') format('woff2'); }
+@font-face { font-family: 'S'; font-weight: 700; src: url('../../vendor/rhwp/assets/fonts/NotoSerifKR-Bold.woff2') format('woff2'); }
+
+:root {
+  --blue: #2563eb; --blue-d: #1d4ed8; --blue-dd: #1e3a8a; --blue-l: #dbeafe; --blue-ll: #eff6ff;
+  --ink: #0f172a; --sub: #475569; --mute: #94a3b8; --line: #e2e8f0; --bg: #f4f7fc;
+  --orange: #f97316; --orange-l: #ffedd5;
+  /* 편집기의 작성자 색(packages/protocol AUTHOR_COLORS) */
+  --a1: #ffd6a5; --a2: #caffbf; --a3: #9bf6ff; --a4: #bdb2ff; --a5: #ffc6ff; --a7: #a0c4ff;
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 40px; background: #cbd5e1; font-family: 'P', 'Pretendard', 'Noto Sans CJK KR', sans-serif; }
+.card {
+  width: 1080px; height: 1080px; position: relative; overflow: hidden; margin: 0 auto 40px;
+  background: var(--bg); color: var(--ink); padding: 150px 88px 80px; word-break: keep-all;
+}
+.hd { position: absolute; top: 56px; left: 88px; right: 88px; display: flex; justify-content: space-between; align-items: center;
+  font-size: 24px; font-weight: 700; color: var(--blue); }
+.hd .logo { display: flex; align-items: center; gap: 12px; }
+.hd img { width: 40px; height: 40px; }
+.hd .pg { color: var(--mute); font-weight: 600; letter-spacing: 0.04em; }
+.kicker { display: inline-block; font-size: 26px; font-weight: 700; color: var(--blue); background: var(--blue-l);
+  padding: 8px 20px; border-radius: 999px; }
+h2 { font-size: 64px; line-height: 1.22; font-weight: 800; letter-spacing: -0.035em; margin: 24px 0 0; }
+h2 em { font-style: normal; color: var(--blue); }
+.lead { font-size: 30px; line-height: 1.5; color: var(--sub); margin: 20px 0 0; letter-spacing: -0.01em; }
+.ft { position: absolute; left: 88px; right: 88px; bottom: 52px; font-size: 22px; color: var(--mute); }
+
+/* 문서 그림 */
+.page { position: relative; background: #fff; border-radius: 18px; box-shadow: 0 18px 50px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.06);
+  font-family: 'S', 'Noto Serif CJK KR', serif; color: #1f2937; }
+.page p { margin: 0; position: relative; }
+.hl { border-radius: 4px; padding: 1px 0; }
+.lockbar { position: absolute; left: -22px; top: 4px; bottom: 4px; width: 8px; border-radius: 4px; }
+.tag { position: absolute; font-family: 'P', sans-serif; font-weight: 700; color: #111; white-space: nowrap;
+  border-radius: 8px 8px 8px 0; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18); }
+.caret { display: inline-block; width: 3px; background: #111; vertical-align: -0.15em; }
+.toast { position: absolute; font-family: 'P', sans-serif; background: #1f2937; color: #fff; font-weight: 600; white-space: nowrap;
+  border-radius: 12px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); }
+
+/* 목록 */
+.bul { list-style: none; padding: 0; margin: 0; }
+.bul li { position: relative; padding-left: 40px; font-size: 29px; line-height: 1.45; color: #1e293b; letter-spacing: -0.015em; }
+.bul li + li { margin-top: 14px; }
+.bul li::before { content: ''; position: absolute; left: 6px; top: 13px; width: 14px; height: 14px; border-radius: 50%; background: var(--blue); }
+.bul b { font-weight: 700; }
+kbd { font-family: 'P', sans-serif; font-weight: 700; font-size: 0.86em; background: #fff; border: 2px solid #cbd5e1; border-bottom-width: 4px;
+  border-radius: 8px; padding: 0 10px; color: var(--ink); white-space: nowrap; }
+.btn { display: inline-block; font-weight: 700; font-size: 0.9em; background: #fff; border: 2px solid #cbd5e1; border-radius: 8px;
+  padding: 0 10px; white-space: nowrap; }
+.btn.b { background: var(--blue); border-color: var(--blue); color: #fff; }
+
+/* 타일 */
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.tile { background: #fff; border-radius: 24px; padding: 30px 32px; box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06); }
+.tile .ic { width: 64px; height: 64px; border-radius: 18px; background: var(--blue-l); display: flex; align-items: center; justify-content: center; }
+.tile .ic svg { width: 36px; height: 36px; stroke: var(--blue); fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.tile h3 { font-size: 32px; font-weight: 800; margin: 20px 0 10px; letter-spacing: -0.03em; }
+.tile p { font-size: 25px; line-height: 1.45; color: var(--sub); margin: 0; letter-spacing: -0.015em; }
+.tile code { font-family: 'P', sans-serif; font-weight: 700; color: var(--ink); background: var(--blue-ll); border-radius: 6px; padding: 0 6px; }
+
+/* ---------- 1. 표지 ---------- */
+#c1 { background: linear-gradient(150deg, #2f6cf0 0%, #2563eb 45%, #1d4ed8 100%); color: #fff; padding-top: 170px; }
+#c1 .hd { color: #fff; }
+#c1 .hd .pg { color: rgba(255, 255, 255, 0.6); }
+#c1 .badge { display: inline-block; font-size: 28px; font-weight: 700; background: rgba(255, 255, 255, 0.16); border: 2px solid rgba(255, 255, 255, 0.35);
+  padding: 8px 22px; border-radius: 999px; }
+#c1 h1 { font-size: 100px; line-height: 1.16; font-weight: 800; letter-spacing: -0.045em; margin: 30px 0 0; }
+#c1 h1 .u { color: #fde68a; }
+#c1 .sub { font-size: 34px; line-height: 1.45; margin: 32px 0 0; color: rgba(255, 255, 255, 0.92); letter-spacing: -0.015em; }
+#c1 .chips { position: absolute; left: 88px; bottom: 96px; display: flex; flex-direction: column; gap: 16px; }
+#c1 .chip { display: inline-flex; align-items: center; gap: 14px; font-size: 30px; font-weight: 700; background: #fff; color: var(--blue-d);
+  padding: 14px 26px 14px 20px; border-radius: 999px; box-shadow: 0 8px 20px rgba(15, 23, 42, 0.18); width: fit-content; }
+#c1 .chip i { width: 30px; height: 30px; border-radius: 50%; background: var(--blue); display: inline-flex; align-items: center; justify-content: center; }
+#c1 .chip i svg { width: 18px; height: 18px; stroke: #fff; stroke-width: 3.4; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+#c1 .page { position: absolute; left: 560px; top: 680px; width: 600px; height: 500px; transform: rotate(-5deg); padding: 46px 48px 0 60px;
+  font-size: 23px; line-height: 1.95; }
+#c1 .page .t { font-weight: 700; font-size: 27px; text-align: center; margin-bottom: 14px; }
+#c1 .page .in { padding-left: 26px; }
+
+/* ---------- 2. 이런 경험 ---------- */
+#c2 .rows { margin-top: 44px; display: flex; flex-direction: column; gap: 20px; }
+#c2 .row { display: flex; align-items: center; gap: 28px; background: #fff; border-radius: 26px; padding: 24px 34px; box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06); }
+#c2 .num { flex: none; width: 60px; height: 60px; border-radius: 50%; background: var(--orange-l); color: var(--orange); font-size: 30px; font-weight: 800;
+  display: flex; align-items: center; justify-content: center; }
+#c2 .row h3 { margin: 0; font-size: 34px; font-weight: 800; letter-spacing: -0.03em; }
+#c2 .row .ex { margin-top: 10px; display: inline-block; font-size: 24px; font-weight: 600; color: #9a3412; background: #fff7ed; border: 2px dashed #fdba74;
+  border-radius: 10px; padding: 4px 14px; }
+#c2 .ans { position: absolute; left: 0; right: 0; bottom: 0; height: 150px; background: var(--blue); color: #fff; display: flex; align-items: center;
+  padding: 0 88px; font-size: 38px; font-weight: 800; letter-spacing: -0.03em; gap: 22px; }
+#c2 .ans svg { width: 46px; height: 46px; stroke: #fff; stroke-width: 3; fill: none; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* ---------- 3. 구조 ---------- */
+#c3 .dia { position: absolute; left: 88px; right: 88px; top: 470px; height: 420px; }
+#c3 .dia svg.lines { position: absolute; inset: 0; width: 100%; height: 100%; }
+#c3 .host { position: absolute; left: 50%; top: 0; transform: translateX(-50%); width: 500px; background: var(--blue); color: #fff; border-radius: 28px;
+  padding: 26px 30px; text-align: center; box-shadow: 0 14px 30px rgba(37, 99, 235, 0.3); }
+#c3 .host .k { font-size: 24px; font-weight: 600; opacity: 0.85; }
+#c3 .host .n { font-size: 38px; font-weight: 800; margin-top: 4px; letter-spacing: -0.03em; }
+#c3 .host .d { font-size: 23px; margin-top: 8px; opacity: 0.9; }
+#c3 .lbl { position: absolute; left: 50%; top: 182px; transform: translateX(-50%); font-size: 23px; font-weight: 700; color: var(--blue);
+  background: var(--bg); padding: 4px 16px; border: 2px solid var(--blue); border-radius: 999px; white-space: nowrap; }
+#c3 .ps { position: absolute; left: 0; right: 0; bottom: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+#c3 .p { background: #fff; border-radius: 24px; padding: 26px 20px; text-align: center; box-shadow: 0 6px 20px rgba(15, 23, 42, 0.07); border: 2px solid var(--line); }
+#c3 .p svg { width: 54px; height: 54px; stroke: var(--blue); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#c3 .p .k { font-size: 21px; font-weight: 700; color: var(--mute); margin-top: 8px; }
+#c3 .p .n { font-size: 28px; font-weight: 800; margin-top: 2px; letter-spacing: -0.03em; }
+#c3 .note { position: absolute; left: 88px; right: 88px; bottom: 64px; font-size: 25px; color: var(--sub); text-align: center; }
+
+/* ---------- 4. 문단 잠금 ---------- */
+#c4 .page { margin-top: 48px; padding: 44px 50px 44px 70px; font-size: 27px; line-height: 1.85; }
+#c4 .page p + p { margin-top: 26px; }
+#c4 .bul { margin-top: 44px; }
+
+/* ---------- 5. 작성자 표시 ---------- */
+#c5 .wrap { margin-top: 44px; position: relative; }
+#c5 .page { margin-right: 96px; padding: 34px 46px 40px; font-size: 26px; line-height: 1.95; }
+#c5 .legend { display: flex; gap: 12px; margin-bottom: 18px; font-family: 'P', sans-serif; }
+#c5 .legend span { font-size: 21px; font-weight: 700; padding: 3px 14px; border-radius: 999px; color: #111; }
+#c5 .tip { position: absolute; font-family: 'P', sans-serif; background: #fff; color: #111; font-size: 21px; font-weight: 600; white-space: nowrap;
+  border: 2px solid #cbd5e1; border-radius: 10px; padding: 4px 12px; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.14); }
+#c5 .strip { position: absolute; right: 0; top: 0; bottom: 0; width: 64px; background: #e9eef6; border-radius: 14px; }
+#c5 .strip .sb { position: absolute; right: 8px; top: 14px; width: 14px; height: 120px; background: #b6c2d4; border-radius: 7px; }
+#c5 .strip .m { position: absolute; left: 10px; width: 26px; height: 9px; border-radius: 3px; box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.12); }
+#c5 .strip .nt { position: absolute; right: 64px; transform: translateY(-50%); font-size: 19px; font-weight: 700; padding: 2px 10px; border-radius: 8px; color: #111;
+  white-space: nowrap; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18); }
+#c5 .bul { margin-top: 40px; }
+#c5 .bul li { font-size: 27px; }
+#c5 .bul li + li { margin-top: 10px; }
+
+/* ---------- 6. 안심 ---------- */
+#c6 .grid { margin-top: 48px; }
+#c6 .tile { padding: 26px 30px; }
+#c6 .tile .row { display: flex; align-items: center; gap: 18px; }
+#c6 .tile .ic { width: 56px; height: 56px; border-radius: 16px; flex: none; }
+#c6 .tile .ic svg { width: 32px; height: 32px; }
+#c6 .tile h3 { margin: 0; font-size: 31px; }
+#c6 .tile p { margin-top: 14px; }
+#c6 .tile code { white-space: nowrap; }
+#c6 .rec { margin-top: 24px; background: var(--blue-dd); color: #fff; border-radius: 24px; padding: 24px 32px; font-size: 26px; line-height: 1.45;
+  display: flex; gap: 20px; align-items: center; }
+#c6 .rec svg { flex: none; width: 44px; height: 44px; stroke: #fff; fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---------- 7. 편의 ---------- */
+#c7 .grid { margin-top: 44px; gap: 20px; }
+#c7 .tile { display: flex; gap: 22px; align-items: flex-start; padding: 26px 26px; }
+#c7 .tile .ic { flex: none; }
+#c7 .tile h3 { margin: 2px 0 6px; font-size: 29px; }
+#c7 .tile p { font-size: 23px; }
+#c7 .fn { position: absolute; left: 88px; right: 88px; bottom: 48px; font-size: 20px; color: var(--sub); line-height: 1.45; }
+
+/* ---------- 8. 시작하기 ---------- */
+#c8 .steps { margin-top: 46px; display: flex; flex-direction: column; gap: 20px; }
+#c8 .st { display: flex; gap: 26px; align-items: flex-start; background: #fff; border-radius: 26px; padding: 26px 30px; box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06); }
+#c8 .st .n { flex: none; width: 58px; height: 58px; border-radius: 50%; background: var(--blue); color: #fff; font-size: 30px; font-weight: 800;
+  display: flex; align-items: center; justify-content: center; }
+#c8 .st .w { font-size: 21px; font-weight: 700; color: var(--blue); }
+#c8 .st h3 { margin: 2px 0 0; font-size: 30px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.45; }
+#c8 .st .tip { margin-top: 8px; font-size: 22px; font-weight: 600; color: #9a3412; }
+#c8 .need { margin-top: 20px; border: 2px solid var(--blue); border-radius: 22px; padding: 18px 28px; font-size: 23px; line-height: 1.55; color: #1e293b; background: var(--blue-ll); }
+#c8 .need b { color: var(--blue); }
+#c8 .ft { bottom: 40px; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+
+<!-- 1. 표지 -->
+<section class="card" id="c1">
+  <div class="hd"><span class="logo"><img src="../../packages/desktop/start/icon.png" alt="">rhwp 공동편집</span><span class="pg">01 / 08</span></div>
+  <span class="badge">새 업무 도구 소개</span>
+  <h1>한글 문서,<br>이제 <span class="u">여럿이 동시에</span><br>씁니다</h1>
+  <p class="sub">여러 PC에서 한 문서를<br>실시간으로 함께 편집해요</p>
+  <div class="chips">
+    <span class="chip"><i><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></i>설치 없이</span>
+    <span class="chip"><i><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></i>인터넷 없이</span>
+    <span class="chip"><i><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></i>관리자 권한 없이</span>
+  </div>
+  <div class="page">
+    <div class="t">업무 개선 계획(안)</div>
+    <p>□ 추진 배경</p>
+    <p class="in">ㅇ 나눠 쓴 문서를 <span class="hl" style="background:var(--a1)">다시 모아 합치는</span> 데</p>
+    <p class="in">&nbsp;&nbsp;&nbsp;시간이 많이 걸림</p>
+    <p class="in"><span class="lockbar" style="background:#8b7cf6;left:-6px"></span><span class="tag" style="background:var(--a4);font-size:18px;padding:1px 10px;left:-40px;top:-22px">이영희</span>ㅇ <span class="hl" style="background:var(--a2)">여럿이 동시에</span> 고칠</p>
+    <p class="in">&nbsp;&nbsp;&nbsp;방법 필요<span class="caret" style="height:26px;background:#0891b2"></span><span class="tag" style="background:var(--a3);font-size:18px;padding:1px 10px;position:relative;top:-4px;left:6px;border-radius:8px">박민수</span></p>
+    <p>□ 추진 내용</p>
+  </div>
+</section>
+
+<!-- 2. 이런 경험 -->
+<section class="card" id="c2">
+  <div class="hd"><span class="logo"><img src="../../packages/desktop/start/icon.png" alt="">rhwp 공동편집</span><span class="pg">02 / 08</span></div>
+  <span class="kicker">이럴 때 필요해요</span>
+  <h2>여럿이 쓰는 보고서,<br>이런 경험 있으시죠?</h2>
+  <div class="rows">
+    <div class="row"><div class="num">1</div><div><h3>파일 이름은 점점 길어지고</h3><span class="ex">보고서_최종_수정_진짜최종_v3.hwp</span></div></div>
+    <div class="row"><div class="num">2</div><div><h3>수정본은 메일로 오가고</h3><span class="ex">RE: RE: FW: 의견 반영본 보내드립니다</span></div></div>
+    <div class="row"><div class="num">3</div><div><h3>누가 어디를 고쳤는지 다시 대조하고</h3><span class="ex">원본 ↔ 수정본 한 줄씩 비교 중…</span></div></div>
+  </div>
+  <div class="ans"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>이제 한 문서를 열어 두고 함께 고치세요</div>
+</section>
+
+<!-- 3. 구조 -->
+<section class="card" id="c3">
+  <div class="hd"><span class="logo"><img src="../../packages/desktop/start/icon.png" alt="">rhwp 공동편집</span><span class="pg">03 / 08</span></div>
+  <span class="kicker">어떻게 동작하나요</span>
+  <h2>문서를 연 PC는 <em>호스트</em>,<br>링크를 받은 PC는 <em>참여자</em></h2>
+  <p class="lead">호스트가 보낸 링크 하나로 모두가 같은 문서를 봅니다.</p>
+  <div class="dia">
+    <svg class="lines" viewBox="0 0 904 420" preserveAspectRatio="none">
+      <g stroke="#93b4f5" stroke-width="4" fill="none" stroke-dasharray="10 9" stroke-linecap="round">
+        <path d="M452 160 V 250"/>
+        <path d="M452 202 H 161 Q 141 202 141 222 V 250"/>
+        <path d="M452 202 H 743 Q 763 202 763 222 V 250"/>
+      </g>
+    </svg>
+    <div class="host"><div class="k">호스트 PC</div><div class="n">rhwp-cowork.exe</div><div class="d">문서를 열고 참여 링크를 보냄</div></div>
+    <div class="lbl">참여 링크</div>
+    <div class="ps">
+      <div class="p"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 3 2.8 15 0 18M12 3c-2.8 3-2.8 15 0 18"/></svg><div class="k">브라우저</div><div class="n">Chrome · Edge</div></div>
+      <div class="p"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><div class="k">전용 프로그램</div><div class="n">같은 exe 파일</div></div>
+      <div class="p"><svg viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18.5h3"/></svg><div class="k">태블릿 · 휴대폰</div><div class="n">QR 코드로</div></div>
+    </div>
+  </div>
+  <p class="note">손을 잠깐 멈추면 내가 쓴 글이 모두의 화면에 나타나고, 문서는 호스트 PC에 저장됩니다.</p>
+</section>
+
+<!-- 4. 문단 잠금 -->
+<section class="card" id="c4">
+  <div class="hd"><span class="logo"><img src="../../packages/desktop/start/icon.png" alt="">rhwp 공동편집</span><span class="pg">04 / 08</span></div>
+  <span class="kicker">기능 ① 문단 잠금</span>
+  <h2>같은 곳을 동시에 고쳐도<br>글이 꼬이지 않아요</h2>
+  <div class="page">
+    <p><span class="lockbar" style="background:#8b7cf6;left:-30px"></span><span class="tag" style="background:var(--a4);font-size:20px;padding:2px 12px;left:-30px;top:-30px">이영희</span>ㅇ 부서별 자료를 <span class="hl" style="background:var(--a4)">한 문서에서 바로 모으고</span>,<br>검토 의견도 그 자리에서 곧바로 반영</p>
+    <p>ㅇ 표·그림 편집도 다른 PC에 다시 불러오기 없이 반영<span class="caret" style="height:30px;margin-left:2px"></span></p>
+    <div class="toast" style="font-size:24px;padding:14px 24px;right:40px;top:96px">이영희님이 편집 중인 곳입니다</div>
+  </div>
+  <ul class="bul">
+    <li><b>커서를 둔 문단</b>은 내가 편집하는 동안 다른 사람이 고칠 수 없어요</li>
+    <li>잠긴 문단 옆에는 편집하는 사람의 <b>색 막대와 이름표</b>가 보여요</li>
+    <li>표 안에서는 <b>칸(셀) 안의 문단</b> 단위로 잠겨요</li>
+    <li>커서를 옮기거나 <b>60초</b> 동안 입력이 없으면 저절로 풀려요</li>
+  </ul>
+</section>
+
+<!-- 5. 작성자 표시 -->
+<section class="card" id="c5">
+  <div class="hd"><span class="logo"><img src="../../packages/desktop/start/icon.png" alt="">rhwp 공동편집</span><span class="pg">05 / 08</span></div>
+  <span class="kicker">기능 ② 작성자 표시</span>
+  <h2>누가 어디를 썼는지<br>색으로 한눈에</h2>
+  <div class="wrap">
+    <div class="page">
+      <div class="legend"><span style="background:var(--a1)">홍길동</span><span style="background:var(--a2)">이영희</span><span style="background:var(--a3)">박민수</span></div>
+      <p>□ 기대 효과</p>
+      <p>ㅇ 취합·대조 작업 없이 <span class="hl" style="background:var(--a1)">한 번에 최종본 완성</span></p>
+      <p>ㅇ <span class="hl" style="background:var(--a2)">검토 의견을 문서 안에서 바로 반영</span>하고</p>
+      <p>&nbsp;&nbsp;&nbsp;<span class="hl" style="background:var(--a3)">수정 이력을 작성자별로 확인</span></p>
+      <div class="tip" style="left:400px;top:112px">작성: 홍길동 · 14:32</div>
+    </div>
+    <div class="strip">
+      <div class="sb"></div>
+      <div class="m" style="top:150px;background:var(--a1)"></div>
+      <div class="m" style="top:196px;background:var(--a2)"></div>
+      <div class="m" style="top:232px;background:var(--a3)"></div>
+      <div class="nt" style="top:154px;background:var(--a1)">홍길동</div>
+      <div class="nt" style="top:216px;background:var(--a2)">이영희 +1</div>
+    </div>
+  </div>
+  <ul class="bul">
+    <li>사람마다 다른 색. 마우스를 올리면 <b>작성자와 시각</b>이 나와요</li>
+    <li>스크롤 바 옆 <b>바뀐 곳 표시줄</b>을 누르면 그곳으로 바로 이동</li>
+    <li><span class="btn">현재 버전 확인</span>으로 확인본을 남기고 색을 새로 시작</li>
+    <li>색은 화면에만 보이고 <b>한글 파일에는 들어가지 않아요</b></li>
+  </ul>
+</section>
+
+<!-- 6. 안심 -->
+<section class="card" id="c6">
+  <div class="hd"><span class="logo"><img src="../../packages/desktop/start/icon.png" alt="">rhwp 공동편집</span><span class="pg">06 / 08</span></div>
+  <span class="kicker">안심하고 쓰세요</span>
+  <h2>원본은 그대로,<br>주고받는 내용은 암호화</h2>
+  <div class="grid">
+    <div class="tile">
+      <div class="row"><div class="ic"><svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 14l2 2 4-4"/></svg></div><h3>원본은 덮어쓰지 않아요</h3></div>
+      <p>[저장]하면 원본 옆의 새 파일<br><code>이름_공동편집.hwpx</code>에 써요</p>
+    </div>
+    <div class="tile">
+      <div class="row"><div class="ic"><svg viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5M12 14.5v2.5"/></svg></div><h3>링크마다 다른 보안 키</h3></div>
+      <p>문서와 편집 내용은 암호화돼요.<br>링크는 필요한 사람에게만!</p>
+    </div>
+    <div class="tile">
+      <div class="row"><div class="ic"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M15.5 11.5l2 2 4-4"/></svg></div><h3>호스트가 입장 승인</h3></div>
+      <p>링크를 받은 사람도 호스트가<br>[승인]해야 문서를 볼 수 있어요</p>
+    </div>
+    <div class="tile">
+      <div class="row"><div class="ic"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg></div><h3>보안(DRM) 문서도</h3></div>
+      <p>호스트 PC의 한컴 한글로 열어<br>내용을 가져와 편집해요</p>
+    </div>
+  </div>
+  <div class="rec"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>호스트 PC가 갑자기 꺼져도 [이전 세션 복구]로 이어서 편집해요</div>
+</section>
+
+<!-- 7. 편의 -->
+<section class="card" id="c7">
+  <div class="hd"><span class="logo"><img src="../../packages/desktop/start/icon.png" alt="">rhwp 공동편집</span><span class="pg">07 / 08</span></div>
+  <span class="kicker">더 편하게</span>
+  <h2>한글 쓰던 손 그대로</h2>
+  <div class="grid">
+    <div class="tile"><div class="ic"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg></div>
+      <div><h3>한글 단축키</h3><p>전용 프로그램에서는 <code>Ctrl+N, T</code> 같은 단축키가 그대로</p></div></div>
+    <div class="tile"><div class="ic"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 4v16M15 4v16"/></svg></div>
+      <div><h3>표·그림도 함께</h3><p>표 만들기, 줄·칸 편집도 다시 불러오기 없이 반영</p></div></div>
+    <div class="tile"><div class="ic"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h4v-3"/></svg></div>
+      <div><h3>QR 코드로 참여</h3><p>태블릿·휴대폰은 카메라로 찍어서 바로 참여</p></div></div>
+    <div class="tile"><div class="ic"><svg viewBox="0 0 24 24"><rect x="2.5" y="3.5" width="7" height="6" rx="1"/><rect x="14.5" y="14.5" width="7" height="6" rx="1"/><path d="M6 9.5V13a2 2 0 0 0 2 2h6.5M18 14.5V11a2 2 0 0 0-2-2H9.5"/></svg></div>
+      <div><h3>다른 층·부서에서도</h3><p>중계 서버 링크로 망이 달라도 참여</p></div></div>
+    <div class="tile"><div class="ic"><svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg></div>
+      <div><h3>자동완성 추천<sup>*</sup></h3><p>잠깐 멈추면 이어 쓸 글을 추천하고 <code>Tab</code>으로 넣어요</p></div></div>
+    <div class="tile"><div class="ic"><svg viewBox="0 0 24 24"><path d="M18 4H7a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><path d="M20 7h1v5h-9v3M12 15h0a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-3 0v-3A1.5 1.5 0 0 1 12 15z"/></svg></div>
+      <div><h3>모양 복사 <code>Alt+C</code></h3><p>글자·문단 모양을 다른 곳에 그대로</p></div></div>
+  </div>
+  <p class="fn">* 사내 모델 서버에 연결된 중계 서버를 쓸 때. 추천을 만들려고 커서 앞뒤 글이 사내 서버로 가므로, 보안 문서를 편집할 때는 공유 패널에서 꺼 주세요.</p>
+</section>
+
+<!-- 8. 시작하기 -->
+<section class="card" id="c8">
+  <div class="hd"><span class="logo"><img src="../../packages/desktop/start/icon.png" alt="">rhwp 공동편집</span><span class="pg">08 / 08</span></div>
+  <span class="kicker">시작하기</span>
+  <h2>링크 하나면<br>바로 함께 편집</h2>
+  <div class="steps">
+    <div class="st"><div class="n">1</div><div><div class="w">호스트</div><h3><b>rhwp-cowork.exe</b> 실행 → <span class="btn">문서 열기…</span></h3></div></div>
+    <div class="st"><div class="n">2</div><div><div class="w">호스트</div><h3>오른쪽 아래 <span class="btn b">● 공동편집</span> → 링크 [복사] → 메신저로 전달</h3><div class="tip">링크 끝의 #k=… 까지 빠짐없이 보내세요 (보안 키)</div></div></div>
+    <div class="st"><div class="n">3</div><div><div class="w">참여자</div><h3>링크를 Chrome·Edge에서 열고 이름 입력 → 호스트 승인 후 시작</h3></div></div>
+  </div>
+  <div class="need"><b>준비물</b> &nbsp;Windows 10 이상(LTSC 2019·2021 포함) PC, 파일 <b>rhwp-cowork.exe</b> 하나<br>
+    참여 PC는 Chrome·Edge면 충분하고, 전용 프로그램은 참여 화면에서 바로 받아요</div>
+  <div class="ft"><span>자세한 사용법은 사용설명서를 확인하세요</span><span>오픈소스 한글 편집기 rhwp 기반 · v0.9.2</span></div>
+</section>
+
+</body>
+</html>
