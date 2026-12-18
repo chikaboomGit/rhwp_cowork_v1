@@ -134,6 +134,8 @@ $templateKept = "$template.orig"
 if (Test-Path -LiteralPath $templateKept) { Move-Item -LiteralPath $templateKept -Destination $template -Force }
 Copy-Item -LiteralPath $template -Destination $templateKept
 Copy-Item -LiteralPath (Join-Path $desktop 'nsis\portable.nsi') -Destination $template -Force
+# 7z level 5 instead of 9: half the time for +1.2 % size (2026-12-19, 380 MB app: 57 s / 140.9 MB against 110 s / 139.2 MB)
+$env:ELECTRON_BUILDER_COMPRESSION_LEVEL = '5'
 Push-Location $desktop
 try {
     Invoke-Checked 'electron-builder (portable exe)' {

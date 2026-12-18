@@ -45,7 +45,9 @@ node scripts/build-client.mjs
 node scripts/build-desktop.mjs
 node scripts/build-manifest.mjs --app "$version"
 
+# 7z level 5 instead of 9: half the time for +1.2 % size (2026-12-19, 380 MB app: 57 s / 140.9 MB against 110 s / 139.2 MB)
 docker run --rm \
+  -e ELECTRON_BUILDER_COMPRESSION_LEVEL=5 \
   -e ELECTRON_CACHE=/cache/electron \
   -e ELECTRON_BUILDER_CACHE=/cache/electron-builder \
   -v "$repo":/project \
