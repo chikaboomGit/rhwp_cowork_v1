@@ -112,6 +112,15 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - Windows Electron ends the exe before any JS (exit code 255, no window, no log) when any argument follows a URL-like
   one (`https://h`, `h.corp:8443`): write URL values as `--flag=https://...`, keep a link the last argument when
   spawning the exe (`launchUpdate`), and check new command lines with `electronRefusesArgs` (`relay-config.ts`).
+- Portable launcher (user decision 2026-12-19): `packages/desktop/nsis/portable.nsi` replaces electron-builder's
+  `templates/nsis/portable.nsi` during the build (bind mount in `build-exe.sh`, copy and restore in `build-exe.ps1`; the path is
+  fixed inside app-builder-lib, so the `afterSign` hook `nsis/cache-hashes.cjs` refuses any app-builder-lib but 26.18.0 and
+  electron-builder's own template: re-check the template on upgrades). The app is unpacked once into
+  `%LOCALAPPDATA%\rhwp-cowork\app-<version>-<16 hex of APP_64_HASH>` and kept (not deleted at exit). Every start compares the
+  file count and each file's SHA-256 (CNG through the System plugin) with the list the hook bakes in (`cache-hashes.nsh`,
+  plus `resources\elevate.exe`, which electron-builder adds after the hook) and unpacks again on any difference; other builds'
+  folders are removed only when their exe can be deleted (not running). `scripts/portable-cache-check.sh` (run by
+  `build-exe.sh`) checks this under wine. Chromium locales are cut to `ko` and `en-US` (`electronLanguages`).
 - Trust server for hash lists (manifests): `https://otmgt.fss.or.kr/rhwp/manifests/<version>.json` (user decision 2026-12-15;
   default in `site-defaults.json`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
   exe hash) for the administrator to take in and upload. Desktop updates (`updater.ts`) download from the relay, check against the

@@ -9,7 +9,8 @@
 #       defaults ('' = none); the defaults live in site-defaults.json (scripts\site-defaults.mjs)
 #
 # Steps: (optional) rhwp WASM -> editor bundle -> desktop bundle (+ trust server default) -> hash list
-# of the served files -> electron-builder (portable, x64) -> trust server file release\<version>.json
+# of the served files -> electron-builder (portable, x64; our launcher packages\desktop\nsis\portable.nsi
+# swapped in for electron-builder's template during the build) -> trust server file release\<version>.json
 # (with the exe hash), the relay launcher rhwp-cowork-relay.bat (docs/relay-server.md) and a copy
 # of the exe named rhwp-cowork-<version>.exe (kept when the next build overwrites rhwp-cowork.exe).
 # Needs: Node 24+, vendor\rhwp (scripts\fetch-rhwp.ps1); for -Wasm also rustup (the toolchain
@@ -126,6 +127,13 @@ Invoke-Checked 'editor bundle' { & node (Join-Path $root 'scripts\build-client.m
 Invoke-Checked 'desktop bundle' { & node (Join-Path $root 'scripts\build-desktop.mjs') }
 Invoke-Checked 'hash list (manifest)' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version }
 
+# our launcher (keeps the app and checks it before every start) replaces electron-builder's template for
+# this build only; the original is put back afterwards, also after a build that was interrupted before
+$template = Join-Path $root 'node_modules\app-builder-lib\templates\nsis\portable.nsi'
+$templateKept = "$template.orig"
+if (Test-Path -LiteralPath $templateKept) { Move-Item -LiteralPath $templateKept -Destination $template -Force }
+Copy-Item -LiteralPath $template -Destination $templateKept
+Copy-Item -LiteralPath (Join-Path $desktop 'nsis\portable.nsi') -Destination $template -Force
 Push-Location $desktop
 try {
     Invoke-Checked 'electron-builder (portable exe)' {
@@ -133,6 +141,7 @@ try {
     }
 } finally {
     Pop-Location
+    Move-Item -LiteralPath $templateKept -Destination $template -Force
 }
 
 $exe = Join-Path $desktop 'release\rhwp-cowork.exe'

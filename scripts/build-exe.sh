@@ -7,7 +7,8 @@
 #                                   override this build's organisation defaults ('' = none); the defaults
 #                                   live in site-defaults.json (scripts/site-defaults.mjs, docs/윈도우-빌드.md)
 # Steps: editor bundle -> desktop bundle (+ trust server default) -> hash list of the served files ->
-# electron-builder (portable, x64) inside the electronuserland/builder:wine image -> trust server file
+# electron-builder (portable, x64) inside the electronuserland/builder:wine image, with our launcher
+# packages/desktop/nsis/portable.nsi mounted over electron-builder's template -> trust server file
 # release/<version>.json (with the exe hash), the relay launcher rhwp-cowork-relay.bat and a copy of the exe
 # named after the version (rhwp-cowork-<version>.exe, kept when the next build overwrites rhwp-cowork.exe).
 # Needs Docker and Node 24 (npm install done).
@@ -49,6 +50,7 @@ docker run --rm \
   -e ELECTRON_BUILDER_CACHE=/cache/electron-builder \
   -v "$repo":/project \
   -v rhwp-cowork-builder-cache:/cache \
+  -v "$repo/packages/desktop/nsis/portable.nsi":/project/node_modules/app-builder-lib/templates/nsis/portable.nsi:ro \
   -w /project/packages/desktop \
   electronuserland/builder:wine \
   bash -ec "node /project/node_modules/electron-builder/cli.js --win portable --x64 --config electron-builder.yml --publish never $builder_args; chown -R $(id -u):$(id -g) release"
@@ -63,3 +65,5 @@ node scripts/site-defaults.mjs
 echo "give packages/desktop/release/$version.json to the administrator to take in and upload to the trust server"
 # the host runs in Electron's Node (BoringSSL): check the encrypted WebSocket there, not only in plain Node
 scripts/electron-crypto-check.sh
+# the launcher keeps the app and checks it before every start: check that under wine too
+scripts/portable-cache-check.sh
