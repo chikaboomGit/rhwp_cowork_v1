@@ -14,4 +14,6 @@ out/
 
 # local toolchain (Node 24 for development)
 /.tools/
+# kept rhwp WASM builds (scripts/wasm-cache.mjs)
+/.cache/
 packages/desktop/release/

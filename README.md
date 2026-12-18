@@ -76,7 +76,7 @@ Node.js 24 이상과 Docker가 필요합니다.
 
 ```bash
 scripts/fetch-rhwp.sh
-(cd vendor/rhwp && cp .env.docker.example .env.docker && docker compose --env-file .env.docker run --rm wasm)
+scripts/build-wasm.sh           # rhwp 엔진(WASM). 처음 한 번 오래 걸리고, 다음부터는 .cache/wasm의 보관본을 씀
 npm install
 scripts/build-exe.sh
 ```

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Build the single portable Windows exe (packages/desktop/release/rhwp-cowork.exe) on Linux.
-#   scripts/build-exe.sh            (expects vendor/rhwp/pkg from the WASM build)
-#   scripts/build-exe.sh --dev      test build: version "<next>-dev" (scripts/dev-version.mjs). Use it
-#                                   whenever vendor/rhwp/pkg comes from the quick (no LTO) WASM build.
+#   scripts/build-exe.sh            release: takes the release WASM of this rhwp and patch set from .cache/wasm
+#                                   (scripts/build-wasm.sh builds and keeps it) and stops when there is none
+#   scripts/build-exe.sh --dev      test build: version "<next>-dev" (scripts/dev-version.mjs), with whatever
+#                                   vendor/rhwp/pkg holds (also the quick WASM, scripts/build-wasm.sh --quick)
 #   scripts/build-exe.sh [--dev] [--relay-default <host[:port]>] [--manifest-url <https://...>]
 #                                   override this build's organisation defaults ('' = none); the defaults
 #                                   live in site-defaults.json (scripts/site-defaults.mjs, docs/윈도우-빌드.md)
@@ -36,9 +37,21 @@ else
   version="$(node -p "require('./packages/desktop/package.json').version")"
 fi
 
-if [ ! -f vendor/rhwp/pkg/rhwp_bg.wasm ]; then
-  echo "vendor/rhwp/pkg is missing: build the WASM package first (see CLAUDE.md)" >&2
-  exit 1
+if [ "$dev" = 1 ]; then
+  if [ ! -f vendor/rhwp/pkg/rhwp_bg.wasm ]; then
+    echo "vendor/rhwp/pkg is missing: run scripts/build-wasm.sh --quick (or without --quick) first" >&2
+    exit 1
+  fi
+  node scripts/wasm-cache.mjs status
+else
+  # a release exe carries upstream's release WASM of this rhwp and patch set only
+  rc=0
+  node scripts/wasm-cache.mjs restore release || rc=$?
+  if [ "$rc" = 3 ]; then
+    echo "a release exe needs the release WASM: run scripts/build-wasm.sh first (about 30 min), or build a test exe with --dev" >&2
+    exit 1
+  fi
+  [ "$rc" = 0 ] || exit "$rc"
 fi
 
 node scripts/build-client.mjs

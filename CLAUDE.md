@@ -158,9 +158,13 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   (needs Node 24, and for `-Wasm` rustup + `wasm-pack@0.15.0`; uses upstream's `scripts\wasm-pack-locked.ps1`).
   Keep the `.ps1` files ASCII only (Windows PowerShell 5.1 reads BOM-less scripts in the system code page) and pass
   native arguments without double quotes (5.1 strips them).
-- WASM build with Docker (Linux), from `vendor/rhwp`: `cp .env.docker.example .env.docker && docker compose --env-file .env.docker run --rm wasm`.
-  Upstream's release profile (LTO, 1 codegen unit) takes hours; for development add
-  `-e CARGO_PROFILE_RELEASE_LTO=off -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8` to `run`. Release packages use the upstream profile.
+- WASM build with Docker (Linux): `scripts/build-wasm.sh [--quick]` (upstream's `docker compose ... run --rm wasm`; `--quick` adds
+  `CARGO_PROFILE_RELEASE_LTO=off`, `CODEGEN_UNITS=8`). Release packages use upstream's release profile (LTO, 1 codegen unit; 32 min
+  on an 8-thread PC, hours on Windows). Every WASM build is kept in the git-ignored `.cache/wasm/<rhwp commit>-<hash of the patches
+  outside rhwp-studio/>-<release|quick>/` (`scripts/wasm-cache.mjs`, user decision 2026-12-19) and taken back instead of building
+  again (`--quick` and `-DevWasm` take a kept release build); delete that folder to force a rebuild. A release exe (`build-exe.sh`
+  without `--dev`, `build-exe.ps1` without `-Dev`) stops unless `vendor/rhwp/pkg` is (or is restored to) the kept release build.
+  Both build scripts set 7z level 5 (`ELECTRON_BUILDER_COMPRESSION_LEVEL`; 9 took twice the time for 1.2 % less).
 - Studio build flags for offline use: `RHWP_DISABLE_EXTERNAL_WEBFONTS=1 RHWP_WITHOUT_AI=1`.
 - Editor (client) build: `npm run build:client` → `packages/client/dist` (uses rhwp-studio's own Vite/tsc; runs `npm ci` there once).
   Type-check: `npm run typecheck:client` (needs `vendor/rhwp/pkg`).

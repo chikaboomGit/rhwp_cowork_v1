@@ -1,10 +1,13 @@
 # Windows version of scripts/build-exe.sh: builds packages\desktop\release\rhwp-cowork.exe
 # natively on Windows 10/11, without Docker (Windows PowerShell 5.1 or PowerShell 7).
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Wasm         # release build (hours)
+#   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Wasm         # release build (hours the first time)
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Wasm -DevWasm # quicker WASM, for testing
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Dev          # reuse pkg, version <next>-dev
-#   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1               # reuse vendor\rhwp\pkg
+#   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1               # release with the kept release WASM
+# A WASM build is kept in .cache\wasm per rhwp commit and patch set (scripts\wasm-cache.mjs): -Wasm takes it from
+# there instead of building again, and a release build (no -Dev) stops unless pkg is the release WASM of this rhwp
+# and patch set. To build again although a build is kept, delete its folder under .cache\wasm.
 #   ... -RelayDefault host[:port] -ManifestUrl https://host/path/   override this build's organisation
 #       defaults ('' = none); the defaults live in site-defaults.json (scripts\site-defaults.mjs)
 #
@@ -69,7 +72,17 @@ if (-not (Test-Path -LiteralPath (Join-Path $rhwp 'rhwp-studio\package.json'))) 
 }
 
 # ---------------------------------------------------------------- rhwp WASM
+$wasmCache = Join-Path $root 'scripts\wasm-cache.mjs'
+$wasmProfile = if ($DevWasm) { 'quick' } else { 'release' }
+$wasmBuild = $false
 if ($Wasm -or -not (Test-Path -LiteralPath (Join-Path $pkg 'rhwp_bg.wasm'))) {
+    # exit code 3: no build of this rhwp and patch set is kept
+    & node $wasmCache restore $wasmProfile
+    if ($LASTEXITCODE -eq 3) { $wasmBuild = $true } elseif ($LASTEXITCODE -ne 0) { throw 'scripts\wasm-cache.mjs failed' }
+} else {
+    Write-Host '==> reusing vendor\rhwp\pkg (pass -Wasm to rebuild it)'
+}
+if ($wasmBuild) {
     Assert-Command 'cargo' 'Install Rust with rustup (https://rustup.rs) and open a new PowerShell window.'
     Assert-Command 'wasm-pack' 'Install it with: cargo install wasm-pack@0.15.0 --locked'
     $saved = @{}
@@ -94,8 +107,7 @@ if ($Wasm -or -not (Test-Path -LiteralPath (Join-Path $pkg 'rhwp_bg.wasm'))) {
             [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
         }
     }
-} else {
-    Write-Host '==> reusing vendor\rhwp\pkg (pass -Wasm to rebuild it)'
+    Invoke-Checked 'keep the WASM (.cache\wasm)' { & node $wasmCache save $wasmProfile }
 }
 
 # ---------------------------------------------------------------- npm packages
@@ -122,6 +134,14 @@ if ($Dev -or $DevWasm) {
 } else {
     $version = (& node (Join-Path $root 'scripts\dev-version.mjs') --release).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'scripts\dev-version.mjs failed' }
+}
+if ($Dev -or $DevWasm) {
+    Invoke-Checked 'WASM in vendor\rhwp\pkg' { & node $wasmCache status }
+} else {
+    # a release exe carries upstream's release WASM of this rhwp and patch set only
+    & node $wasmCache restore release
+    if ($LASTEXITCODE -eq 3) { throw 'a release exe needs the release WASM: run with -Wasm (hours the first time), or build a test exe with -Dev' }
+    if ($LASTEXITCODE -ne 0) { throw 'scripts\wasm-cache.mjs failed' }
 }
 Invoke-Checked 'editor bundle' { & node (Join-Path $root 'scripts\build-client.mjs') }
 Invoke-Checked 'desktop bundle' { & node (Join-Path $root 'scripts\build-desktop.mjs') }
