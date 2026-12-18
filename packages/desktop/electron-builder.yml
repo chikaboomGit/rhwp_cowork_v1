@@ -26,6 +26,8 @@ extraResources:
     to: licenses/noble-hashes-LICENSE.txt
 asar: true
 compression: maximum
+# Chromium's UI strings: Korean, and en-US as its fallback (the other 53 locales are ~50 MB unpacked)
+electronLanguages: [ko, en-US]
 protocols:
   - name: rhwp-cowork
     schemes: [rhwp-cowork]
