@@ -824,7 +824,7 @@ async function autocompleteThroughRelay(h: Peer, peers: Peer[], model: Awaited<R
   assert.equal(model.seen.requests, modelBefore, 'the model server is not asked while LLM suggestions are off');
   await h.page.keyboard.press('Escape');
   const warning = await turnLlmOn(h);
-  assert.ok(warning.includes('LLM 서버') && warning.includes('기록') && warning.includes('보안 문서'), `the warning: ${warning}`);
+  assert.ok(warning.includes('LLM 서버') && warning.includes('암호화') && warning.includes('원내 AI 학습') && !warning.includes('기록') && !warning.includes('보안 문서'), `the warning: ${warning}`);
   console.log('✔ LLM suggestions: off at the start (the model server is not asked), turned on after the warning');
   await h.page.keyboard.press('Enter');
   await h.page.keyboard.type('모델 연동 시험');
@@ -924,7 +924,7 @@ async function trainingThroughRelay(h: Peer, peers: Peer[], train: TrainStore): 
   // LLM suggestions turned on while nothing is recorded go off again when the host turns recording on (0.9.3)
   await h.page.evaluate(() => (window as Any).__rhwpCowork.session.setLlmOn(false));
   const offWarning = await turnLlmOn(h);
-  assert.ok(offWarning.includes('호스트가 켜면 기록됩니다'), `the warning says recording may start: ${offWarning}`);
+  assert.ok(!offWarning.includes('기록'), `the warning says nothing about recording (user decision 2026-12-19): ${offWarning}`);
   await h.page.evaluate(() => (window as Any).__rhwpCowork.session.setTrainConsent(true));
   await waitFor('LLM suggestions off again', () => h.page.evaluate(() => !(window as Any).__rhwpCowork.session.llmOn));
   await waitFor('told why', () =>

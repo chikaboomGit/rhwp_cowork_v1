@@ -52,7 +52,7 @@ test('words and sequences: sentence breaks, digits, what was typed since the las
   assert.equal(typedSince(prev, prev + '드립니다. '), prev.length);
   assert.equal(typedSince(prev, '다른 곳의 글'), -1, 'the caret moved');
   assert.equal(typedSince(undefined, prev), -1);
-  assert.equal(typedSince('x'.repeat(300) + 'abc', 'x'.repeat(250) + 'abcdef'), 253, 'the 2000-character window slid');
+  assert.equal(typedSince('x'.repeat(300) + 'abc', 'x'.repeat(250) + 'abcdef'), 253, 'the context window slid');
 
   assert.deepEqual(caretWords('이번 회의 결과를 보고드'), { ctx: ['회의', '결과를'], partial: '보고드', needSpace: false });
   assert.deepEqual(caretWords('이번 회의 결과를 '), { ctx: ['회의', '결과를'], partial: '', needSpace: false });

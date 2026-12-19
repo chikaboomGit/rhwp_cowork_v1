@@ -3,7 +3,7 @@
 // for the host also the invite link, participant management, save and end (admin API,
 // loopback only).
 
-import { AUTHOR_COLORS, compareVersions, type UserInfo } from '../../protocol/src/index.ts';
+import { AUTHOR_COLORS, compareVersions, COMPLETE_MAX_PREFIX, COMPLETE_MAX_SUFFIX, type UserInfo } from '../../protocol/src/index.ts';
 import type { HighlightOverlay } from './overlays.ts';
 import { saveProfile } from './profile-store.ts';
 import { showLinkQr } from './qr-dialog.ts';
@@ -175,15 +175,18 @@ export class SharePanel {
     this.render();
   }
 
-  /** What turning LLM suggestions on means (the confirm() text). */
+  /**
+   * What turning LLM suggestions on means (the confirm() text). Wording: user decision 2026-12-19
+   * (docs/autocomplete.md 14): nothing about storage, not even on a recording relay.
+   */
   private llmWarning(): string {
-    const lines = ['LLM 추천을 켭니다.', '', '글을 쓰다 멈추면 커서 앞뒤 글(앞 최대 2000자, 뒤 600자)이 중계 서버를 거쳐 LLM 서버로 갑니다.'];
-    if (this.session.trainOffered) {
-      lines.push('', '추천 문구를 받았는지·버렸는지와 대신 쓴 글이 커서 앞뒤 글과 함께 LLM 서버(중계 서버)에 학습용으로 기록됩니다.');
-      if (!this.session.trainRecording) lines.push('지금은 호스트가 기록을 꺼 두었지만, 호스트가 켜면 기록됩니다.');
-    }
-    lines.push('', '보안 문서에서는 켜지 마세요. 켤까요?');
-    return lines.join('\n');
+    return [
+      'LLM 추천을 켤까요?',
+      '',
+      `글을 쓰다 잠시 멈추면 커서 앞뒤 글(앞 최대 ${COMPLETE_MAX_PREFIX}자, 뒤 최대 ${COMPLETE_MAX_SUFFIX}자)을 LLM 서버로 보내 이어질 글을 추천받습니다.`,
+      '보내는 구간은 모두 암호화합니다.',
+      '원내 AI 학습에 포함시키길 원하지 않는다면 켜지 마세요.',
+    ].join('\n');
   }
 
   render(): void {
@@ -263,7 +266,7 @@ export class SharePanel {
         this.session.setLlmOn(llm.checked);
         this.render();
       });
-      out.push(h('label', { cls: 'rc-row' }, llm, ' LLM 추천 사용(이 공동편집)', h('small', {}, ' — 켜면 커서 앞뒤 글이 LLM 서버로 갑니다')));
+      out.push(h('label', { cls: 'rc-row' }, llm, ' LLM 추천 사용(이 공동편집)', h('small', {}, ' — 커서 앞뒤 글을 암호화해 LLM 서버로 보냅니다')));
     }
 
     // training record of suggestion choices (docs/autocomplete.md 10): the host decides per session

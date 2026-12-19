@@ -107,6 +107,9 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `complete.model: true` only after its user accepted the share panel's warning ([LLM 추천 사용(이 공동편집)], off at every
   start and reload); without it the hub never asks the model (dictionary answer, else `model-off`), so nothing is recorded.
   Turned on while recording was off, it goes off again when the host turns recording on.
+  The warning (user decision 2026-12-19) says what is sent (`COMPLETE_MAX_PREFIX`/`SUFFIX`, 500/200 since 0.9.4) and that
+  every hop is encrypted, ends with "원내 AI 학습에 포함시키길 원하지 않는다면 켜지 마세요.", and says nothing about
+  storage, not even on a recording relay (recording shows in the share panel and as "기록 중" in the box); keep the relay's `--vllm-url` on https (or the same PC) for "encrypted" to hold.
   Without a model, the host hub answers from the host PC's word dictionary (`local-suggest.ts`, `lexicon.ts`,
   `userData/autocomplete-local.sqlite` via `node:sqlite`: word and word-sequence counts plus paragraph hashes, no
   sentences; never learns from DRM sessions, `SessionMeta.drm`; `"localSuggest": false` turns it off).

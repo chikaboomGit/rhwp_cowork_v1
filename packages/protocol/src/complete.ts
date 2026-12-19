@@ -4,9 +4,12 @@
 //
 // Lengths are counted in Unicode code points (rhwp offsets are Rust chars, not UTF-16).
 
-/** Context sent with a request: text before and after the caret (paragraphs joined with "\n"). */
-export const COMPLETE_MAX_PREFIX = 2000;
-export const COMPLETE_MAX_SUFFIX = 600;
+/**
+ * Context sent with a request: text before and after the caret (paragraphs joined with "\n"). 2000 and
+ * 600 until 0.9.4; cut down so less of the document travels (user decision 2026-12-19).
+ */
+export const COMPLETE_MAX_PREFIX = 500;
+export const COMPLETE_MAX_SUFFIX = 200;
 /** Longest suggestion put into the document. */
 export const COMPLETE_MAX_OUTPUT = 80;
 /** No request before this many non-space characters precede the caret in its paragraph. */
