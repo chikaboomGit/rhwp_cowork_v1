@@ -28,6 +28,8 @@ export type Addressing =
   | 'bodyJson'
   /** (sec, para, char_offset, cell_path_json, ...): body paragraph or a cell paragraph */
   | 'picture'
+  /** (memo_id, ...): the memo's paragraph; the id travels as the memo's place there (memo-ref.ts) */
+  | 'memo'
   | 'none';
 
 export type Rule =
@@ -42,6 +44,8 @@ export type Rule =
   | { r: 'struct'; off?: number }
   /** Changes inside a table / object (rows, cells, properties). */
   | { r: 'region'; removesCtrl?: boolean }
+  /** Reply to / text of / removal of a memo: its paragraph gains or loses memo fields (controls). */
+  | { r: 'memo' }
   /** Anything: body paragraphs are compared before / after. */
   | { r: 'doc' }
   /** Not an edit, but replayed so that every client gets the same handle / state. */
@@ -118,6 +122,9 @@ export const CATALOG: Record<string, OpSpec> = {
   removeFieldAt: B('body', { r: 'struct', off: 2 }),
   insertMemo: B('body', { r: 'struct', off: 2 }),
   insertMemoByPath: B('body', { r: 'struct', off: 3 }),
+  insertMemoReply: B('memo', { r: 'memo' }),
+  setMemoText: B('memo', { r: 'memo' }),
+  removeMemo: B('memo', { r: 'memo' }),
   deleteFootnote: B('table', { r: 'region', removesCtrl: true }),
   insertPictureInCell: B('picture', { r: 'struct', off: 2 }),
   insertClickHereFieldInCell: B('cell', { r: 'struct', off: 5 }),

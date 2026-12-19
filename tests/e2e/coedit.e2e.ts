@@ -483,7 +483,8 @@ async function formatCopyChecks(h: Peer, peers: Peer[]): Promise<void> {
  * a participant's memo is written under its co-editing name (the author field shows it read-only, and a
  * name forced into the field does not count). Everyone's document shows the same authors.
  */
-async function memoAuthorChecks(h: Peer, kim: Peer, peers: Peer[]): Promise<void> {
+/** Returns the participant's shared name. */
+async function memoAuthorChecks(h: Peer, kim: Peer, peers: Peer[]): Promise<string> {
   const form = (p: Peer) =>
     waitFor(`${p.name}: memo editor`, () =>
       p.page.evaluate(() => {
@@ -556,6 +557,136 @@ async function memoAuthorChecks(h: Peer, kim: Peer, peers: Peer[]): Promise<void
   ]);
   await converge(peers);
   console.log(`✔ memos: the host gave its memo name once ("이영희"), ${kim.name} wrote under "${kimName}" (a forced name did not count), same authors everywhere`);
+  return kimName;
+}
+
+/**
+ * Replies, changed texts and removals of memos reach everyone (a memo travels as its place in its
+ * paragraph: ids differ between PCs), and a refused memo (over another one) is taken back on that
+ * PC alone: the editor keeps working. Starts from the memos of memoAuthorChecks.
+ */
+async function memoEditChecks(h: Peer, kim: Peer, peers: Peer[], kimName: string): Promise<void> {
+  type Memo = { author: string; text: string; reply: boolean };
+  const sorted = (l: Memo[]) => JSON.stringify([...l].sort((a, b) => a.text.localeCompare(b.text)));
+  const everywhere = (what: string, want: Memo[]) =>
+    waitFor(`memos everywhere: ${what}`, async () => {
+      for (const p of peers) if (sorted(await p.page.evaluate(() => (window as Any).__rhwpCowork.memos())) !== sorted(want)) return false;
+      return true;
+    });
+  // a button of the margin card of the memo that reads `of`
+  const card = async (p: Peer, of: string, label: string) =>
+    assert.ok(
+      await waitFor(`${p.name}: [${label}] of "${of}"`, () =>
+        p.page.evaluate(
+          (o: string, l: string) => {
+            const c = [...document.querySelectorAll('article.memo-card')].find((x) => x.querySelector('.memo-card-open')?.textContent === o);
+            const b = c && [...c.querySelectorAll<HTMLButtonElement>('.memo-card-actions button')].find((x) => x.textContent?.trim() === l);
+            b?.click();
+            return Boolean(b);
+          },
+          of,
+          label,
+        ),
+      ),
+    );
+  /** Fills the open memo editor and sends it; its author field before, and its error when it stays open. */
+  const send = async (p: Peer, text: string) => {
+    const field = await waitFor(`${p.name}: memo editor`, () =>
+      p.page.evaluate(() => {
+        const input = [...document.querySelectorAll('form.memo-inline-editor')].at(-1)?.querySelector('input');
+        return input ? { value: input.value, readOnly: input.readOnly } : null;
+      }),
+    );
+    await p.page.evaluate((t: string) => {
+      const f = [...document.querySelectorAll<HTMLFormElement>('form.memo-inline-editor')].at(-1)!;
+      f.querySelector('textarea')!.value = t;
+      f.requestSubmit();
+    }, text);
+    const error = await waitFor(`${p.name}: memo sent or refused`, () =>
+      p.page.evaluate(() => {
+        const f = document.querySelector('form.memo-inline-editor');
+        if (!f) return { text: null };
+        const alert = f.querySelector('[role=alert]')?.textContent?.trim();
+        return alert ? { text: alert } : null;
+      }),
+    );
+    return { field, error: error.text };
+  };
+  const before: Memo[] = [
+    { author: '이영희', text: '호스트 첫 메모', reply: false },
+    { author: '이영희', text: '호스트 둘째 메모', reply: false },
+    { author: kimName, text: '참여자 메모', reply: false },
+  ];
+
+  // a reply (once refused as a document-wide edit, and the editor stopped)
+  await card(kim, '호스트 첫 메모', '댓글');
+  const reply = await send(kim, '김의 댓글');
+  assert.equal(reply.error, null, `${kim.name}: reply`);
+  assert.deepEqual(reply.field, { value: kimName, readOnly: true }, 'a reply is written under the shared name');
+  const replied = [...before, { author: kimName, text: '김의 댓글', reply: true }];
+  await everywhere('reply', replied);
+
+  // a changed text. The margin shows the memos of the pages in view: the host goes to its own
+  // paragraph at the end (the last one is the participant's)
+  await focusDoc(h);
+  await ctrlKey(h, 'End');
+  await h.page.keyboard.press('ArrowUp');
+  await waitFor('host: its paragraph is free', () => h.page.evaluate(() => (window as Any).__rhwpCowork.gates.blockReason() === null));
+  await card(h, '호스트 둘째 메모', '편집');
+  const edit = await send(h, '호스트 둘째 메모 고침');
+  assert.equal(edit.error, null, 'host: memo text');
+  const edited = replied.map((m) => (m.text === '호스트 둘째 메모' ? { ...m, text: '호스트 둘째 메모 고침' } : m));
+  await everywhere('changed text', edited);
+  await converge(peers);
+
+  // a memo over another one is refused; the editor takes it back on this PC alone and goes on
+  await focusDoc(kim);
+  await ctrlKey(kim, 'End');
+  await waitFor(`${kim.name}: the last paragraph is free`, () => kim.page.evaluate(() => (window as Any).__rhwpCowork.gates.blockReason() === null));
+  assert.ok(await kim.page.evaluate(() => (window as Any).__rhwpCowork.command('insert:memo-here')), `${kim.name}: insert:memo-here`);
+  const over = await send(kim, '겹친 메모');
+  assert.equal(over.error, '선택한 범위에 이미 메모가 있습니다.', `${kim.name}: a memo over a memo is refused with rhwp's reason`);
+  await kim.page.keyboard.press('Escape');
+  await waitFor(`${kim.name}: memo editor closed`, () => kim.page.evaluate(() => !document.querySelector('form.memo-inline-editor')));
+  await focusDoc(kim);
+  await ctrlKey(kim, 'End');
+  await kim.page.keyboard.type('Z');
+  await waitFor('typing after the refused memo reaches everyone', async () => {
+    for (const p of peers) {
+      const texts = (await p.page.evaluate(() => (window as Any).__rhwpCowork.documentTexts())) as string[];
+      if (!texts.some((t) => t.includes('참여자메모Z'))) return false;
+    }
+    return true;
+  });
+  await everywhere('nothing from the refused memo', edited);
+
+  // a removal (right-click on the card, as in Hangul's memo margin)
+  await kim.page.evaluate(() => {
+    const c = [...document.querySelectorAll('article.memo-card')].find((x) => x.querySelector('.memo-card-open')?.textContent === '참여자 메모')!;
+    const r = c.getBoundingClientRect();
+    c.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 10, clientY: r.top + 10 }));
+  });
+  await waitFor(`${kim.name}: [메모 지우기]`, () =>
+    kim.page.evaluate(() => {
+      const item = [...document.querySelectorAll<HTMLElement>('.context-menu .md-item')].find((x) => x.textContent?.trim() === '메모 지우기');
+      item?.click();
+      return Boolean(item);
+    }),
+  );
+  await waitFor(`${kim.name}: confirm removal`, () =>
+    kim.page.evaluate(() => {
+      const dialog = [...document.querySelectorAll('.modal-overlay')].find((o) => o.textContent?.includes('이 메모를 지울까요?'));
+      const ok = dialog?.querySelector<HTMLButtonElement>('.dialog-btn-primary');
+      ok?.click();
+      return Boolean(ok);
+    }),
+  );
+  await everywhere(
+    'removal',
+    edited.filter((m) => m.text !== '참여자 메모'),
+  );
+  await converge(peers);
+  console.log(`✔ memo edits: ${kim.name} replied, the host changed a text, ${kim.name} removed a memo, same everywhere; a memo over a memo was refused ("${over.error}") and typing went on`);
 }
 
 /**
@@ -1282,7 +1413,7 @@ async function main(): Promise<void> {
     assert.ok(exts.includes('.hwpx') && !exts.includes('".hwp"'), `save-as asks for .hwpx only: ${exts}`);
     console.log('✔ save-as offers .hwpx');
 
-    await memoAuthorChecks(h, kim, peers);
+    await memoEditChecks(h, kim, peers, await memoAuthorChecks(h, kim, peers));
 
     // save through the admin API: an HWPX file next to the document (the original is HWP and left alone),
     // or the file chosen for a blank start

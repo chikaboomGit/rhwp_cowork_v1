@@ -83,7 +83,11 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `insertMemoReply` (so the recorded edit carries it to everyone) and shows it read-only in the memo dialog and the
   margin's inline editor. Participants use their current shared name; the host types a memo name in that field once
   (`memo-author.ts`), kept as `memoName` in `profile.json` (browser: localStorage). Memos are document content and are
-  saved in the Hangul file, unlike authorship highlights.
+  saved in the Hangul file, unlike authorship highlights. Replies, memo texts and removals (`insertMemoReply`,
+  `setMemoText`, `removeMemo`) are class B edits of the memo's paragraph; rhwp numbers memos per PC, so a memo id travels
+  as `{ $memo: k }` (memo k of `step.addrs[0]`, `memo-ref.ts`): new id-taking memo methods must use addressing `memo`.
+  A failed snapshot command's `restoreSnapshot` to the snapshot saved in the same batch runs locally only and drops the
+  steps since (`capture.ts`); recorded as class C it stopped the editor (0.9.4, user decision 2026-12-19).
 - Autocomplete (`docs/autocomplete.md`, user decisions 2026-12-15): the **relay** exe holds the model server (`--vllm-url`,
   `--vllm-key` or env `RHWP_VLLM_KEY`, never from `rhwp-cowork.json`; `--vllm-model`) and answers hosts over the tunnel
   (`TUN_LLM_*`, `llm-gateway.ts`, Electron `net.fetch`); editors ask their host hub over the encrypted WebSocket

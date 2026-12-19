@@ -31,11 +31,13 @@ import {
   HwpDocument,
   inOperation,
   mainDoc,
+  memoEntries,
   paraCount,
   paraLength,
   paraText,
   regionParagraphs,
 } from './rhwp-adapter.ts';
+import { memoPlace } from './memo-ref.ts';
 import { CATALOG, specOf, type OpSpec } from './op-catalog.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -68,6 +70,8 @@ let batch: Step[] = [];
 let batchCls: OpClass = 'A';
 let work: AttributionLayer | null = null;
 let flushScheduled = false;
+/** The snapshot last saved in this batch, with the batch as it was right after saving it. */
+let saved: { id: unknown; mark: number; cls: OpClass } | null = null;
 
 export function localBlob(id: string): Uint8Array | undefined {
   return blobs.get(id);
@@ -106,6 +110,7 @@ export function handleKind(method: string): string {
 /** End of a command: hand the recorded steps over. */
 export function flush(): void {
   flushScheduled = false;
+  saved = null;
   if (!batch.length || !host) {
     batch = [];
     work = null;
@@ -146,9 +151,11 @@ interface Target {
   bind: ArgBinding[];
   /** For region rules: the control. */
   region?: { anchor: ParaAddr; ctrl: number };
+  /** For memo rules: the memo's place among its paragraph's memos and its first character. */
+  memo?: { k: number; start: number };
 }
 
-function target(spec: OpSpec, a: unknown[]): Target {
+function target(doc: Any, spec: OpSpec, a: unknown[]): Target {
   const n = (i: number) => Number(a[i]);
   switch (spec.at) {
     case 'body':
@@ -247,14 +254,19 @@ function target(spec: OpSpec, a: unknown[]): Target {
         ],
       };
     }
+    case 'memo': {
+      const m = memoPlace(memoEntries(doc), n(0));
+      if (!m) throw new Error(`memo ${n(0)} has no paragraph`);
+      return { addrs: [m.addr], bind: [], memo: { k: m.k, start: m.start } };
+    }
     case 'none':
       return { addrs: [], bind: [] };
   }
 }
 
 /** Range rules address two paragraphs of one container. */
-function rangeTarget(spec: OpSpec, a: unknown[], sp: number, ep: number): Target {
-  const base = target(spec, a);
+function rangeTarget(doc: Any, spec: OpSpec, a: unknown[], sp: number, ep: number): Target {
+  const base = target(doc, spec, a);
   const first = base.addrs[0]!;
   const from = { ...first, para: Number(a[sp]) };
   const to = { ...first, para: Number(a[ep]) };
@@ -341,9 +353,11 @@ function begin(doc: Any, method: string, spec: OpSpec, callArgs: unknown[], auth
   const rule = spec.rule;
   // rule argument indexes address the call arguments, or the options view for 'bodyJson'
   const args = spec.at === 'bodyJson' ? jsonView(callArgs) : callArgs;
-  const t = rule.r === 'range' ? rangeTarget(spec, callArgs, rule.sp, rule.ep) : target(spec, callArgs);
+  const t = rule.r === 'range' ? rangeTarget(doc, spec, callArgs, rule.sp, rule.ep) : target(doc, spec, callArgs);
   const step: Step = { call: { m: method, a: toWire(method, spec, callArgs, author) }, addrs: t.addrs, bind: t.bind, effects: [] };
   if (spec.inHandles?.length) step.call!.inHandles = [...spec.inHandles];
+  // memo ids differ between PCs: the memo goes as its place in its paragraph (memo-ref.ts)
+  if (t.memo) step.call!.a[0] = { $memo: t.memo.k };
   const addr = t.addrs[0];
   const now = Date.now();
   const setOut = (result: unknown) => {
@@ -470,6 +484,20 @@ function begin(doc: Any, method: string, spec: OpSpec, callArgs: unknown[], auth
         },
       };
     }
+    case 'memo': {
+      // memo fields are controls of their paragraph: a reply adds one, a removal takes the memo
+      // and its replies away (all at the memo's first character); the text stays
+      const pos = ctrlPositions(doc, addr!);
+      const at = pos ? ctrlsBefore(pos, t.memo!.start) : 0;
+      return {
+        step,
+        finish: () => {
+          const post = ctrlPositions(doc, addr!);
+          const delta = pos && post ? post.length - pos.length : 0;
+          step.effects = delta ? [{ t: 'struct', d: { t: 'ctrl', para: addr!, at, delta } }] : [];
+        },
+      };
+    }
     case 'doc': {
       const pre = bodyTexts(doc);
       return {
@@ -499,6 +527,17 @@ export function installCapture(h: CaptureHost): void {
     proto[name] = function (this: Any, ...args: unknown[]) {
       const author = host?.author();
       if (replaying || !author || this !== mainDoc()) return orig.apply(this, args);
+      if (name === 'restoreSnapshot' && saved && args[0] === saved.id) {
+        // going back to the snapshot saved in this batch: a failed snapshot command undoing itself
+        // (SnapshotCommand.execute). Nothing since was sent, so those steps are dropped and the
+        // document goes back here only. Recorded, it would be a document-wide edit needing the
+        // document lock; refused, the editor stops ("rollback도 실패").
+        batch.length = saved.mark;
+        batchCls = saved.cls;
+        work = null;
+        saved = null;
+        return orig.apply(this, args);
+      }
       if (!reported) {
         reported = true;
         // not in op-catalog.ts: recorded as a document-wide edit (see docs/rhwp-internals.md)
@@ -526,6 +565,7 @@ export function installCapture(h: CaptureHost): void {
         rec.step.effects = [];
       }
       push(rec.step, used.cls, author);
+      if (name === 'saveSnapshot') saved = { id: result, mark: batch.length, cls: batchCls };
       return result;
     };
   }

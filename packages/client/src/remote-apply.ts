@@ -15,7 +15,8 @@ import {
   type StructureDelta,
 } from '../../protocol/src/index.ts';
 import { callOriginal, flush, replaying_ } from './capture.ts';
-import { clearUndoHistory, mainDoc, refreshAfterRemote, remapCaret, undoStackHasSnapshot } from './rhwp-adapter.ts';
+import { isMemoRef, memoIdAt } from './memo-ref.ts';
+import { clearUndoHistory, mainDoc, memoEntries, refreshAfterRemote, remapCaret, undoStackHasSnapshot } from './rhwp-adapter.ts';
 
 export interface RemoteHost {
   blob(id: string): Uint8Array | undefined;
@@ -143,6 +144,11 @@ export class RemoteApplier {
         const bytes = this.host.blob(v.$blob);
         if (!bytes) throw new Error(`missing blob ${v.$blob} (${author})`);
         args.push(bytes);
+      } else if (isMemoRef(v)) {
+        // memo k of the step's paragraph, under the id this instance gave it (memo-ref.ts)
+        const id = step.addrs[0] ? memoIdAt(memoEntries(doc), step.addrs[0], v.$memo) : null;
+        if (id === null) throw new Error(`no memo ${v.$memo} in ${step.addrs[0] ? addrKey(step.addrs[0]) : '?'} (${author})`);
+        args.push(id);
       } else {
         args.push(v);
       }

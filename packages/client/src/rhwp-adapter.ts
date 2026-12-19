@@ -15,7 +15,7 @@ import { AutosaveManager } from '@/recovery/autosave-manager';
 import { LocalFontsModal } from '@/ui/local-fonts-modal';
 import { ModalDialog } from '@/ui/dialog';
 import { MemoDialog } from '@/ui/memo-dialog';
-import { MemoEditError } from '@/core/memo-editor';
+import { MemoEditError, requireMemoSuccess } from '@/core/memo-editor';
 import {
   changedLocalFontNames,
   detectLocalFonts,
@@ -40,6 +40,7 @@ import {
   type ContainerAddr,
   type ParaAddr,
 } from '../../protocol/src/index.ts';
+import type { MemoEntry } from './memo-ref.ts';
 
 export type { OperationDescriptor, DocumentPosition, SelectionRect };
 export { HwpDocument };
@@ -1235,7 +1236,15 @@ export function installMemoAuthor(src: MemoAuthorSource): void {
       const author = fixed ?? src.clean(args[at]);
       if (!author) throw new MemoEditError(MEMO_NAME_MISSING);
       args[at] = author;
-      const result = orig.apply(this, args);
+      let result: unknown;
+      try {
+        result = orig.apply(this, args);
+      } catch (err) {
+        // the WASM throws its {"ok":false,"code"} answer, which rhwp-studio's requireMemoSuccess never
+        // sees: give the form rhwp's own message ("선택한 범위에 이미 메모가 있습니다." ...)
+        if (typeof err === 'string' && err.startsWith('{"ok":false')) requireMemoSuccess(err);
+        throw err;
+      }
       if (fixed === null) src.remember(author);
       return result;
     };
@@ -1286,11 +1295,20 @@ export function installMemoAuthor(src: MemoAuthorSource): void {
   };
 }
 
-/** Tests: the document's memos (author, text) in document order. */
-export function memoList(): Array<{ author: string; text: string }> {
+/** The memos of `doc` in document order (`getMemoList`), for memo references (memo-ref.ts). */
+export function memoEntries(doc: Any): MemoEntry[] {
+  return JSON.parse(doc.getMemoList()) as MemoEntry[];
+}
+
+/** Tests: the document's memos (author, text, whether it is a reply) in document order. */
+export function memoList(): Array<{ author: string; text: string; reply: boolean }> {
   const doc = mainDoc();
   if (!doc) return [];
-  return (JSON.parse(doc.getMemoList()) as Array<{ author: string; text: string }>).map(({ author, text }) => ({ author, text }));
+  return (JSON.parse(doc.getMemoList()) as Array<{ author: string; text: string; parentId: number | null }>).map(({ author, text, parentId }) => ({
+    author,
+    text,
+    reply: parentId !== null,
+  }));
 }
 
 export function toast(text: string): void {

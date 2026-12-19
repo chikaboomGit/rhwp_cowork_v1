@@ -81,6 +81,7 @@
 | 내부 클립보드 | `copy*`가 인스턴스 안에 채우고 `pasteInternal*`·`pasteControl`이 읽음 | **공동편집 모드에서는 `hasInternalClipboard()`를 false로 감쌉니다.** 복사할 때 studio가 `text/html`(`exportSelectionHtml`, input-handler-keyboard.ts 1986행)을 시스템 클립보드에 넣으므로, 붙여넣기는 자체 완결형 `pasteHtml*`로 갑니다. **확인 필요**: HTML 왕복의 서식 보존 정도와 개체(`copyControl`) 붙여넣기. |
 | `paste_cascade_count` | 반복 `pasteControl`의 위치 보정값 | 위와 같이 `pasteControl`을 쓰지 않습니다. |
 | 메모 시각 | `insertMemo*`가 `Utc::now()`를 기록 | 메모 날짜만 PC마다 몇 ms 다릅니다. digest는 텍스트·구조 기반이라 영향이 없습니다. 저장본은 스냅샷 제공자 한 곳의 값을 씁니다. |
+| 메모 번호 | 새 메모는 "모든 필드 번호 중 가장 큰 값 + 1"(`next_memo_identity`)을 받습니다. 두 사람이 동시에 메모를 넣으면 PC마다 적용 순서가 달라 번호가 엇갈립니다. | `insertMemoReply`·`setMemoText`·`removeMemo`의 메모 번호는 `{ $memo: k }`(그 문단 메모 중 문서 순서로 k번째)로 보내고, 받는 쪽이 자기 번호로 바꿉니다(`memo-ref.ts`, `remote-apply.ts`). 문단 주소는 step의 `addrs[0]`이라 변환을 따라갑니다. 같은 문단을 동시에 고친 편집은 서버가 거절하므로 k는 그대로입니다. 머리말·꼬리말·각주 안 메모는 주소가 없어 C 연산으로 둡니다. |
 | 활성 필드 | `setActiveField*` 상태가 누름틀 경계에서 입력 위치를 바꿈 | `setActiveField*`, `clearActiveField`도 `STATE` 호출로 묶음에 포함해 전파합니다. |
 | 쪽 번호 기반 호출 | `setPageHideOnPage`, `toggleHideHeaderFooter`(토글, 저장 안 됨) | 쪽 번호는 PC마다 배치가 달라 다를 수 있습니다. `setPageHideOnPage`는 C 연산으로 두고, `toggleHideHeaderFooter`는 전파하지 않습니다(보기 상태). |
 | 찾아 바꾸기 | `replaceOne`/`replaceAll`이 검색 결과에 의존 | studio는 `replaceText`/`replaceAll` 스냅샷 연산을 씁니다. `replaceAll`은 C 연산(문서 잠금)으로 처리합니다. |
@@ -96,6 +97,7 @@
   - (a) 원격 묶음에 구조 변화가 있음
   - (b) 내 되돌리기 스택에 스냅샷 명령이 있음
 - 스냅샷 명령의 되돌리기(`restoreSnapshot`)는 C 연산입니다. 문서 잠금을 얻으려고 동결하는 동안 다른 사람의 편집이 들어오면 위 규칙으로 기록이 비워지므로, 되돌리기를 취소하고 안내합니다.
+- 예외(0.9.4): 스냅샷 명령이 처음 실행에서 실패하면 studio는 그 명령이 방금 저장한 before 스냅샷으로 `restoreSnapshot`합니다(`SnapshotCommand.execute`). 같은 묶음 안에서 막 저장한 스냅샷으로 돌아가는 이 호출은 기록하지 않고 이 PC에서만 실행합니다. 저장한 뒤 기록한 편집은 아직 보내지 않았으므로 묶음에서 뺍니다(`capture.ts`). 이전에는 C 연산으로 기록하려다 문서 잠금이 없어 막혔고, "rollback도 실패"로 편집기가 멈췄습니다(예: 메모가 있는 낱말에 메모 넣기).
 
 ## 7. 원격 묶음 적용 뒤 화면 갱신 (확인 필요: 순서)
 

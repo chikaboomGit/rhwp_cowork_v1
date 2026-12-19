@@ -145,7 +145,7 @@ const autocomplete = new Autocomplete({
   caretTop: () => caretScreenRect()?.top ?? null,
   /** Tests: run an editor command as the menus and shortcuts do (true when it ran). */
   command: (id: string) => dispatchCommand(id),
-  /** Tests: the document's memos (author, text). */
+  /** Tests: the document's memos (author, text, reply). */
   memos: () => memoList(),
   /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
   documentTexts: () => [...documentTexts()],
