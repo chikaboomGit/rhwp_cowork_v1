@@ -479,6 +479,86 @@ async function formatCopyChecks(h: Peer, peers: Peer[]): Promise<void> {
 }
 
 /**
+ * Memo authors (0.9.4): the host types its memo name for its first memo only, after that it is filled in;
+ * a participant's memo is written under its co-editing name (the author field shows it read-only, and a
+ * name forced into the field does not count). Everyone's document shows the same authors.
+ */
+async function memoAuthorChecks(h: Peer, kim: Peer, peers: Peer[]): Promise<void> {
+  const form = (p: Peer) =>
+    waitFor(`${p.name}: memo editor`, () =>
+      p.page.evaluate(() => {
+        const input = [...document.querySelectorAll('form.memo-inline-editor')].at(-1)?.querySelector('input');
+        return input ? { value: input.value, readOnly: input.readOnly, placeholder: input.placeholder } : null;
+      }),
+    );
+  // a memo on the word just typed (the caret is at its end), through the margin's inline editor
+  const memo = async (p: Peer, text: string, author: string | null) => {
+    assert.ok(await p.page.evaluate(() => (window as Any).__rhwpCowork.command('insert:memo-here')), `${p.name}: insert:memo-here`);
+    const field = await form(p);
+    await p.page.evaluate(
+      (t: string, a: string | null) => {
+        const f = [...document.querySelectorAll<HTMLFormElement>('form.memo-inline-editor')].at(-1)!;
+        if (a !== null) f.querySelector('input')!.value = a;
+        f.querySelector('textarea')!.value = t;
+        f.requestSubmit();
+      },
+      text,
+      author,
+    );
+    await waitFor(`${p.name}: memo editor closed`, () => p.page.evaluate(() => !document.querySelector('form.memo-inline-editor'))).catch(async (err) => {
+      console.error(`  ${p.name} memo editor:`, await p.page.evaluate(() => document.querySelector('form.memo-inline-editor [role=alert]')?.textContent ?? null));
+      throw err;
+    });
+    return field;
+  };
+  const everywhere = (want: Array<{ author: string; text: string }>) =>
+    waitFor('memo authors everywhere', async () => {
+      for (const p of peers) {
+        const list = (await p.page.evaluate(() => (window as Any).__rhwpCowork.memos())) as Array<{ author: string; text: string }>;
+        if (!want.every((w) => list.some((m) => m.author === w.author && m.text === w.text))) return false;
+      }
+      return true;
+    });
+
+  // the host writes at the end of the document, then leaves for the participant. Two words, one memo
+  // each: text typed right after a memo goes into its range, and a memo over another one is refused
+  await focusDoc(h);
+  await ctrlKey(h, 'End');
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('호스트메모 둘째');
+  for (let i = 0; i < 3; i++) await h.page.keyboard.press('ArrowLeft');
+  await converge(peers);
+  const first = await memo(h, '호스트 첫 메모', '이영희');
+  assert.deepEqual({ value: first.value, readOnly: first.readOnly }, { value: '', readOnly: false }, 'the host gives its memo name the first time');
+  assert.ok(first.placeholder.includes('한 번 입력하면'), first.placeholder);
+  await h.page.keyboard.press('End');
+  const second = await memo(h, '호스트 둘째 메모', null);
+  assert.deepEqual({ value: second.value, readOnly: second.readOnly }, { value: '이영희', readOnly: true }, "the host's memo name is kept");
+  await focusDoc(h); // the host's lock leaves the last paragraph
+
+  const kimName = await kim.page.evaluate(() => {
+    const s = (window as Any).__rhwpCowork.session;
+    return s.userName(s.you.id) as string;
+  });
+  await focusDoc(kim);
+  await ctrlKey(kim, 'End');
+  await waitFor(`${kim.name}: the last paragraph is free`, () => kim.page.evaluate(() => (window as Any).__rhwpCowork.gates.blockReason() === null));
+  await kim.page.keyboard.press('End');
+  await kim.page.keyboard.press('Enter');
+  await kim.page.keyboard.type('참여자메모');
+  await converge(peers);
+  const kimField = await memo(kim, '참여자 메모', '가짜');
+  assert.deepEqual({ value: kimField.value, readOnly: kimField.readOnly }, { value: kimName, readOnly: true }, 'a participant writes under its name');
+  await everywhere([
+    { author: '이영희', text: '호스트 첫 메모' },
+    { author: kimName, text: '참여자 메모' },
+    { author: '이영희', text: '호스트 둘째 메모' },
+  ]);
+  await converge(peers);
+  console.log(`✔ memos: the host gave its memo name once ("이영희"), ${kim.name} wrote under "${kimName}" (a forced name did not count), same authors everywhere`);
+}
+
+/**
  * Ctrl+] / Ctrl+[ on an empty line (as in Hangul): the empty paragraph itself takes the new font
  * size, so the next line moves down / up at once, for everyone; Ctrl+Z takes back one step.
  */
@@ -1201,6 +1281,8 @@ async function main(): Promise<void> {
     const exts = JSON.stringify(pickerTypes);
     assert.ok(exts.includes('.hwpx') && !exts.includes('".hwp"'), `save-as asks for .hwpx only: ${exts}`);
     console.log('✔ save-as offers .hwpx');
+
+    await memoAuthorChecks(h, kim, peers);
 
     // save through the admin API: an HWPX file next to the document (the original is HWP and left alone),
     // or the file chosen for a blank start

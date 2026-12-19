@@ -22,7 +22,9 @@ import {
   documentTexts,
   exportDocumentBytes,
   hideCommands,
+  installMemoAuthor,
   installStudioHooks,
+  memoList,
   detectInstalledFonts,
   installDigestOnInsecurePages,
   type ShellFonts,
@@ -36,6 +38,7 @@ import {
 import { CoworkSession, type EditorPort } from './session.ts';
 import { takeSessionKey } from './secure-channel.ts';
 import { loadSavedProfile, saveProfile, type ShellProfile } from './profile-store.ts';
+import { cleanMemoName, memoAuthorName } from './memo-author.ts';
 import { runFormatCopy, runFormatPaste } from './format-copy.ts';
 import { autocompleteOn, SharePanel } from './share-panel.ts';
 
@@ -142,6 +145,8 @@ const autocomplete = new Autocomplete({
   caretTop: () => caretScreenRect()?.top ?? null,
   /** Tests: run an editor command as the menus and shortcuts do (true when it ran). */
   command: (id: string) => dispatchCommand(id),
+  /** Tests: the document's memos (author, text). */
+  memos: () => memoList(),
   /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
   documentTexts: () => [...documentTexts()],
   digestSource,
@@ -205,6 +210,18 @@ installStudioHooks({
   },
   allowInternalClipboard: () => !started,
   allowDocumentOpen: (_name, ours) => ours || !started,
+});
+
+// Memos are written under the co-editing name; the host gives its memo name once (memo-author.ts, 0.9.4)
+let hostMemoName: string | null = null;
+installMemoAuthor({
+  name: () => memoAuthorName(session.you, session.users, hostMemoName),
+  remember: (name) => {
+    if (session.you?.role !== 'host') return;
+    hostMemoName = name;
+    saveProfile({ memoName: name });
+  },
+  clean: cleanMemoName,
 });
 
 installCapture({
@@ -357,6 +374,7 @@ async function boot(): Promise<void> {
         // the first colour given to this PC is kept for next time (a chosen one is saved by the panel)
         void loadSavedProfile().then((saved) => {
           if (!saved.color) saveProfile({ color: e.you.color });
+          if (e.you.role === 'host') hostMemoName ??= saved.memoName ?? null;
         });
         const title = `${e.doc.name} — rhwp 공동편집`;
         document.title = title;

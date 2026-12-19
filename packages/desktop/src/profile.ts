@@ -1,6 +1,7 @@
 // The display name and author colour this PC used last time (any host), so joining and
-// hosting start with them. Kept in the user data folder next to recent.json; only these two
-// values, checked on every read and write (the editor pages come from the host).
+// hosting start with them, and the name the host writes memos under (0.9.4, memo-author.ts).
+// Kept in the user data folder next to recent.json; only these values, checked on every read
+// and write (the editor pages come from the host).
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { authorColor } from '../../protocol/src/index.ts';
@@ -9,16 +10,19 @@ import { Auth } from '../../server/src/auth.ts';
 export interface Profile {
   name?: string;
   color?: string;
+  memoName?: string;
 }
 
 export function cleanProfile(raw: unknown): Profile {
   if (typeof raw !== 'object' || raw === null) return {};
-  const r = raw as { name?: unknown; color?: unknown };
+  const r = raw as { name?: unknown; color?: unknown; memoName?: unknown };
   const out: Profile = {};
   const name = Auth.cleanName(r.name);
   if (name) out.name = name;
   const color = authorColor(r.color);
   if (color) out.color = color;
+  const memoName = Auth.cleanName(r.memoName);
+  if (memoName) out.memoName = memoName;
   return out;
 }
 

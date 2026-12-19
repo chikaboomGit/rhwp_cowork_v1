@@ -14,6 +14,8 @@ import { CanvasView } from '@/view/canvas-view';
 import { AutosaveManager } from '@/recovery/autosave-manager';
 import { LocalFontsModal } from '@/ui/local-fonts-modal';
 import { ModalDialog } from '@/ui/dialog';
+import { MemoDialog } from '@/ui/memo-dialog';
+import { MemoEditError } from '@/core/memo-editor';
 import {
   changedLocalFontNames,
   detectLocalFonts,
@@ -1197,6 +1199,98 @@ export function hideCommands(ids: readonly string[]): void {
   const style = document.createElement('style');
   style.textContent = ids.map((id) => `[data-cmd="${id}"]`).join(',\n') + ' { display: none !important; }';
   document.head.appendChild(style);
+}
+
+/** Where memo authors come from (main.ts, memo-author.ts). */
+export interface MemoAuthorSource {
+  /** The name memos are written under; null while the host has not given one. */
+  name(): string | null;
+  /** The host's first memo: keep the name typed in the author field. */
+  remember(name: string): void;
+  /** Same rule as co-editing names. */
+  clean(raw: unknown): string | null;
+}
+
+const MEMO_NAME_HINT = '메모에 쓸 이름 (한 번 입력하면 기억합니다)';
+const MEMO_NAME_MISSING = '메모에 쓸 이름을 입력해 주세요. 한 번 입력하면 다음부터는 그 이름으로 씁니다.';
+
+/**
+ * Memos (new ones and replies) are written under the co-editing name instead of the author rhwp-studio's
+ * memo forms ask for: WasmBridge.insertMemo / insertMemoReply take it, so the recorded edit carries it to
+ * everyone, and both forms (the memo dialog, the margin's inline editor) show it read-only. Without a
+ * name yet (the host's first memo) the author field stays open and what is typed there becomes the name.
+ * Call before the studio starts, like installStudioHooks.
+ */
+export function installMemoAuthor(src: MemoAuthorSource): void {
+  const missing = (what: string) => console.warn(`[cowork] rhwp-studio: ${what} is missing, memo authors are not fixed there`);
+  const W = WasmBridge.prototype as Any;
+  for (const [method, at] of [['insertMemo', 3], ['insertMemoReply', 1]] as const) {
+    const orig = W[method];
+    if (typeof orig !== 'function') {
+      missing(`WasmBridge.${method}`);
+      continue;
+    }
+    W[method] = function (this: Any, ...args: unknown[]) {
+      const fixed = src.name();
+      const author = fixed ?? src.clean(args[at]);
+      if (!author) throw new MemoEditError(MEMO_NAME_MISSING);
+      args[at] = author;
+      const result = orig.apply(this, args);
+      if (fixed === null) src.remember(author);
+      return result;
+    };
+  }
+
+  const showAuthor = (input: HTMLInputElement | null | undefined): void => {
+    if (!input || input.disabled || input.hidden) return; // an existing memo shows its own author
+    const name = src.name();
+    input.readOnly = name !== null;
+    input.title = name !== null ? '공동편집 이름으로 씁니다' : '';
+    if (name !== null) {
+      input.value = name;
+    } else {
+      input.placeholder = MEMO_NAME_HINT;
+      input.maxLength = 20;
+    }
+  };
+
+  // the dialog (입력 > 메모): its author field is set up again whenever a memo is chosen or a reply begins
+  const M = MemoDialog.prototype as Any;
+  for (const method of ['select', 'beginReply']) {
+    const orig = M[method];
+    if (typeof orig !== 'function') {
+      missing(`MemoDialog.${method}`);
+      continue;
+    }
+    M[method] = function (this: Any, ...args: unknown[]) {
+      const result = orig.apply(this, args);
+      showAuthor(this.author as HTMLInputElement | undefined);
+      return result;
+    };
+  }
+
+  // the margin's inline editor is built from the 'memo-compose' request, synchronously
+  const E = EventBus.prototype as Any;
+  const origEmit = E.emit;
+  E.emit = function (this: Any, event: string, ...args: Any[]) {
+    const request = event === 'memo-compose' ? args[0] : null;
+    const writes = request?.kind === 'insert' || request?.kind === 'reply';
+    const name = writes ? src.name() : null;
+    if (name !== null) request.author = name; // also what the margin compares to see unsaved changes
+    const result = origEmit.call(this, event, ...args);
+    if (writes) {
+      const forms = document.querySelectorAll<HTMLFormElement>('form.memo-inline-editor');
+      showAuthor(forms[forms.length - 1]?.querySelector('input'));
+    }
+    return result;
+  };
+}
+
+/** Tests: the document's memos (author, text) in document order. */
+export function memoList(): Array<{ author: string; text: string }> {
+  const doc = mainDoc();
+  if (!doc) return [];
+  return (JSON.parse(doc.getMemoList()) as Array<{ author: string; text: string }>).map(({ author, text }) => ({ author, text }));
 }
 
 export function toast(text: string): void {

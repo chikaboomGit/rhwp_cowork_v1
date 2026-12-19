@@ -23,6 +23,9 @@ test('the saved name and colour: merged, checked, broken files ignored', () => {
     assert.deepEqual(loadProfile(file), {});
     writeFileSync(file, JSON.stringify({ name: '<b>이영희</b>', color: 'red' }));
     assert.deepEqual(loadProfile(file), { name: 'b이영희/b' });
+    // the host's memo name (0.9.4): kept beside the co-editing name, same rule
+    assert.deepEqual(saveProfile(file, { memoName: ' 이영희 ' }), { name: 'b이영희/b', memoName: '이영희' });
+    assert.deepEqual(saveProfile(file, { memoName: '' }), { name: 'b이영희/b', memoName: '이영희' }, 'an empty one does not clear it');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

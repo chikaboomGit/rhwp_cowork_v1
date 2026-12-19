@@ -78,6 +78,12 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `main.ts` `beforeCommand`, even after the session ends; the items are hidden through the adapter (`hideCommands`) and
   `html.rc-no-print` blanks the browser's own print. [현재 버전 확인] stays (written on the host). Copy, screenshots and
   developer tools are not blocked (manual ch.3, ch.10).
+- Memo authors (0.9.4, user decision 2026-12-19): memos (new ones, replies) are written under the co-editing name, not
+  what rhwp-studio's memo forms ask for. `installMemoAuthor` (adapter) puts the name into `WasmBridge.insertMemo` /
+  `insertMemoReply` (so the recorded edit carries it to everyone) and shows it read-only in the memo dialog and the
+  margin's inline editor. Participants use their current shared name; the host types a memo name in that field once
+  (`memo-author.ts`), kept as `memoName` in `profile.json` (browser: localStorage). Memos are document content and are
+  saved in the Hangul file, unlike authorship highlights.
 - Autocomplete (`docs/autocomplete.md`, user decisions 2026-12-15): the **relay** exe holds the model server (`--vllm-url`,
   `--vllm-key` or env `RHWP_VLLM_KEY`, never from `rhwp-cowork.json`; `--vllm-model`) and answers hosts over the tunnel
   (`TUN_LLM_*`, `llm-gateway.ts`, Electron `net.fetch`); editors ask their host hub over the encrypted WebSocket

@@ -22,11 +22,15 @@ contextBridge.exposeInMainWorld('rhwpCoworkShell', {
           names: (id: number) => ipcRenderer.invoke('fonts:names', Number(id)),
           file: (id: number) => ipcRenderer.invoke('fonts:file', Number(id)),
         },
-        /** Display name and author colour used last time on this PC (checked again in the main process). */
+        /** Display name, author colour and the host's memo name used last time on this PC (checked again in the main process). */
         profile: {
           get: () => ipcRenderer.invoke('profile:get'),
-          set: (p: { name?: string; color?: string }) =>
-            ipcRenderer.invoke('profile:set', { name: typeof p?.name === 'string' ? p.name : undefined, color: typeof p?.color === 'string' ? p.color : undefined }),
+          set: (p: { name?: string; color?: string; memoName?: string }) =>
+            ipcRenderer.invoke('profile:set', {
+              name: typeof p?.name === 'string' ? p.name : undefined,
+              color: typeof p?.color === 'string' ? p.color : undefined,
+              memoName: typeof p?.memoName === 'string' ? p.memoName : undefined,
+            }),
         },
       }),
   ...(isStartPage
