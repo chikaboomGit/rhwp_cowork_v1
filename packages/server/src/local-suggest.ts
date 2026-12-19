@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { caretWords, codePoints, gramsOf, LEX_MIN_PARA, typedSince, type Grams } from '../../protocol/src/index.ts';
+import { caretWords, codePoints, gramsOf, LEX_MIN_PARA, stemForms, stemOf, typedSince, type Grams } from '../../protocol/src/index.ts';
 
 /** What the hub needs from a dictionary (tests may pass a fake). */
 export interface LocalSuggester {
@@ -39,6 +39,16 @@ const DAY = 86_400_000;
 const MAX_OUT = 80;
 /** Words added after the one being completed / after the caret. */
 const MAX_NEXT = 3;
+/**
+ * Next words are scored by "stupid backoff" (Brants et al. 2007; docs/autocomplete.md 15): the share
+ * of a word after the last two words, else BACKOFF times its share after the last word, else BACKOFF²
+ * times its share after any form of that word's stem. A first word needs FIRST_MIN, each word added
+ * after it MORE_MIN (measured with scripts/suggest-eval.ts: longer chains were taken less often, since
+ * a suggestion is taken only when all of it is right).
+ */
+const BACKOFF = 0.4;
+const FIRST_MIN = 0.16;
+const MORE_MIN = 0.8;
 const MAX_TYPED_KEYS = 200;
 /** Above this file size, rarely seen entries go first. */
 const MAX_BYTES = 50 * 1024 * 1024;
@@ -58,7 +68,7 @@ export class LocalSuggest implements LocalSuggester {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private typed = new Map<string, string>();
-  private q: Record<'word' | 'next' | 'para' | 'touch' | 'prefixWords' | 'nextOf' | 'nextTotal' | 'pair', StatementSync>;
+  private q: Record<'word' | 'next' | 'para' | 'touch' | 'prefixWords' | 'nextOf' | 'nextTotal' | 'pair' | 'stemNext' | 'stemTotal', StatementSync>;
 
   /** Open (or create) the dictionary at `path` (':memory:' for tests); null when it cannot be used. */
   static open(path: string, opts: LocalSuggestOptions = {}): LocalSuggest | null {
@@ -99,6 +109,10 @@ export class LocalSuggest implements LocalSuggester {
       nextOf: db.prepare('SELECT w3 AS w, n, last FROM next WHERE w1 = ? AND w2 = ? ORDER BY n DESC LIMIT 5'),
       nextTotal: db.prepare('SELECT COALESCE(SUM(n), 0) AS t FROM next WHERE w1 = ? AND w2 = ?'),
       pair: db.prepare('SELECT n FROM next WHERE w1 = ? AND w2 = ? AND w3 = ?'),
+      stemNext: db.prepare(
+        "SELECT w3 AS w, SUM(n) AS n, MAX(last) AS last FROM next WHERE w1 = '' AND w2 IN (SELECT value FROM json_each(?)) GROUP BY w3 ORDER BY 2 DESC LIMIT 5",
+      ),
+      stemTotal: db.prepare("SELECT COALESCE(SUM(n), 0) AS t FROM next WHERE w1 = '' AND w2 IN (SELECT value FROM json_each(?))"),
     };
     this.prune();
   }
@@ -233,9 +247,9 @@ export class LocalSuggest implements LocalSuggester {
     } else if (!ctx.length) {
       return [];
     } else {
-      const top = this.nextWord(ctx, 0.3);
-      if (!top) return [];
-      firsts = [top, ...this.nextWords(ctx, max).filter((w) => w !== top)].slice(0, max);
+      const next = this.nextScored(ctx);
+      if (!next.length || next[0]![1] < FIRST_MIN) return [];
+      firsts = next.slice(0, max).map(([w]) => w);
     }
     const out: string[] = [];
     for (const first of firsts) {
@@ -244,8 +258,8 @@ export class LocalSuggest implements LocalSuggester {
       let chain = [...ctx, first].slice(-2);
       const more: string[] = [];
       for (let i = 0; i < (partial ? MAX_NEXT : MAX_NEXT - 1); i++) {
-        const w = this.nextWord(chain, 0.4);
-        if (!w) break;
+        const [w, score] = this.nextScored(chain)[0] ?? ['', 0];
+        if (score < MORE_MIN) break;
         more.push(w);
         chain = [...chain, w].slice(-2);
       }
@@ -276,31 +290,25 @@ export class LocalSuggest implements LocalSuggester {
       .map((x) => x.w);
   }
 
-  /** Words seen at least twice after `ctx` (the last two words, then the last one), most often first. */
-  private nextWords(ctx: string[], max: number): string[] {
-    const out: string[] = [];
-    const add = (w1: string, w2: string) => {
-      for (const r of this.q.nextOf.all(w1, w2) as unknown as Row[]) if (r.n >= 2 && !out.includes(r.w)) out.push(r.w);
+  /**
+   * Words seen at least twice after `ctx`, best first, scored by stupid backoff (BACKOFF): after the
+   * last two words, else after the last word, else after any form of its stem ("보고서를" -> "보고서의").
+   */
+  private nextScored(ctx: string[]): Array<[string, number]> {
+    const score = new Map<string, number>();
+    const level = (rows: Row[], total: number, weight: number) => {
+      for (const r of rows) if (r.n >= 2 && !score.has(r.w)) score.set(r.w, (weight * r.n) / total);
     };
-    if (ctx.length === 2) add(ctx[0]!, ctx[1]!);
-    if (ctx.length) add('', ctx.at(-1)!);
-    return out.slice(0, max);
-  }
-
-  /** The word that follows `ctx` most of the time (share >= minShare, seen at least twice). */
-  private nextWord(ctx: string[], minShare: number): string | null {
-    if (ctx.length === 2) {
-      const w = this.likely(ctx[0]!, ctx[1]!, minShare);
-      if (w) return w;
+    const total = (st: StatementSync, ...args: string[]) => Number((st.get(...args) as { t: number }).t);
+    if (ctx.length === 2) level(this.q.nextOf.all(ctx[0]!, ctx[1]!) as unknown as Row[], total(this.q.nextTotal, ctx[0]!, ctx[1]!), 1);
+    const last = ctx.at(-1);
+    if (last) {
+      level(this.q.nextOf.all('', last) as unknown as Row[], total(this.q.nextTotal, '', last), BACKOFF);
+      const forms = JSON.stringify(stemForms(stemOf(last)));
+      level(this.q.stemNext.all(forms) as unknown as Row[], total(this.q.stemTotal, forms), BACKOFF ** 2);
     }
-    return ctx.length ? this.likely('', ctx.at(-1)!, minShare + 0.1) : null;
-  }
-
-  private likely(w1: string, w2: string, minShare: number): string | null {
-    const top = this.q.nextOf.get(w1, w2) as unknown as Row | undefined;
-    if (!top || top.n < 2) return null;
-    const total = Number((this.q.nextTotal.get(w1, w2) as { t: number }).t);
-    return top.n / total >= minShare ? top.w : null;
+    // stable: equal scores keep the longer context first
+    return [...score].sort((a, b) => b[1] - a[1]);
   }
 
   private pairCount(w1: string, w2: string, w3: string): number {

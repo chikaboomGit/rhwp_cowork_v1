@@ -137,6 +137,8 @@ export interface AutocompleteOptions {
   blocked: () => string | null;
   /** The user's on/off switch. */
   enabled: () => boolean;
+  /** Phrases of the open document after the caret's words (docs/autocomplete.md 15), offered with the dictionary's words. */
+  phrases?: (prefix: string, suffix: string) => string[];
   debounceMs?: number;
 }
 
@@ -362,18 +364,26 @@ export class Autocomplete {
     const req = { prefix: ctx.prefix, suffix: ctx.suffix };
     let raws: readonly string[] = [];
     let ended = false;
+    // answers without the model: the document's phrases first, then the dictionary's words
+    let docLines: string[] | null = null;
+    const withPhrases = (lines: readonly string[]) => [...(docLines ??= this.opts.phrases?.(req.prefix, req.suffix) ?? []), ...lines];
     const call = provider.request(
       req,
       (got, src) => {
         raws = got.slice(0, COMPLETE_CANDIDATES);
         p.local = src === 'local';
-        this.update(p, rankCompletions(raws, req.prefix, req.suffix, { partial: true }), false);
+        this.update(p, rankCompletions(p.local ? withPhrases(raws) : raws, req.prefix, req.suffix, { partial: true }), false);
       },
       (ok, reason, result) => {
         ended = true;
         p.cancel = null;
         if (this.pending !== p) return;
         if (!ok) {
+          const own = withPhrases([]);
+          if (own.length) {
+            p.local = true;
+            return this.update(p, rankCompletions(own, req.prefix, req.suffix), true);
+          }
           this.reset();
           // a model without a dictionary, and LLM suggestions not turned on in this session (0.9.3)
           if (reason === 'model-off') return tell('LLM 추천이 꺼져 있습니다. 공유 패널에서 켜세요.');
@@ -384,7 +394,8 @@ export class Autocomplete {
           p.local = result.final.length > 0 && result.local.length === result.final.length;
           return this.update(p, result.final, true);
         }
-        this.update(p, rankCompletions(raws, req.prefix, req.suffix), true);
+        if (!raws.length) p.local = true; // nothing came: the document's phrases, if any
+        this.update(p, rankCompletions(p.local ? withPhrases(raws) : raws, req.prefix, req.suffix), true);
       },
       explicit ? { explicit: true } : {},
     );

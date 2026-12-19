@@ -112,7 +112,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   storage, not even on a recording relay (recording shows in the share panel and as "기록 중" in the box); keep the relay's `--vllm-url` on https (or the same PC) for "encrypted" to hold.
   Without a model, the host hub answers from the host PC's word dictionary (`local-suggest.ts`, `lexicon.ts`,
   `userData/autocomplete-local.sqlite` via `node:sqlite`: word and word-sequence counts plus paragraph hashes, no
-  sentences; never learns from DRM sessions, `SessionMeta.drm`; `"localSuggest": false` turns it off).
+  sentences; never learns from DRM sessions, `SessionMeta.drm`; `"localSuggest": false` turns it off). Next words are
+  scored by stupid backoff with a level for the word's other particle forms (`stemOf`), and each editor puts its own
+  document's phrases first (`phrases.ts`; nothing stored or sent, DRM documents too). Measure changes to either with
+  `scripts/suggest-eval.ts` (keystroke saving, docs/autocomplete.md 15, user decision 2026-12-19).
   Training record (phase B, `train-store.ts`, `--train-db`, docs/autocomplete.md 10): the one place document text is
   stored on the relay, and only when the relay has `--train-db` AND the host has not turned it off for the session (share panel,
   on by default since user decision 2026-12-16, the host can turn it off; never DRM sessions). The relay writes a row only for its own answered requests whose shown text is a
@@ -192,4 +195,6 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   (read-only; `--since`/`--until`/`--model`, `--eval-share 0.1 --eval-out eval.jsonl`).
 - Suggestion settings against recorded contexts: `RHWP_VLLM_KEY=... node scripts/replay-eval.ts <train.sqlite> --vllm-url=<url>
   [--n 8] [--logprobs on] [--min-support 2] [--min-prob 0.3] [--limit 200]` (numbers only; the model server sees the contexts again).
+- Word-suggestion check: `node scripts/suggest-eval.ts <folder|files> [--no-phrases] [--no-dictionary]` (.txt one paragraph
+  per line, or .hwp/.hwpx; leave one out, numbers only).
 - A local Node 24 may live in the git-ignored `.tools/node/bin` (survives reboots, unlike temp dirs).

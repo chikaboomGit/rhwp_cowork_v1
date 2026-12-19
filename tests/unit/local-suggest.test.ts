@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { caretWords, gramsOf, tokenize, typedSince, type ClientMsg, type CompletionContext, type ServerMsg } from '../../packages/protocol/src/index.ts';
+import { caretWords, gramsOf, stemForms, stemOf, tokenize, typedSince, type ClientMsg, type CompletionContext, type ServerMsg } from '../../packages/protocol/src/index.ts';
 import { Auth } from '../../packages/server/src/auth.ts';
 import { CoworkHub, type HubConn } from '../../packages/server/src/hub.ts';
 import { LocalSuggest, type LocalSuggester } from '../../packages/server/src/local-suggest.ts';
@@ -54,11 +54,15 @@ test('words and sequences: sentence breaks, digits, what was typed since the las
   assert.equal(typedSince(undefined, prev), -1);
   assert.equal(typedSince('x'.repeat(300) + 'abc', 'x'.repeat(250) + 'abcdef'), 253, 'the context window slid');
 
-  assert.deepEqual(caretWords('이번 회의 결과를 보고드'), { ctx: ['회의', '결과를'], partial: '보고드', needSpace: false });
-  assert.deepEqual(caretWords('이번 회의 결과를 '), { ctx: ['회의', '결과를'], partial: '', needSpace: false });
-  assert.deepEqual(caretWords('이번 회의 결과를,'), { ctx: ['회의', '결과를'], partial: '', needSpace: true });
-  assert.deepEqual(caretWords('보고드립니다. '), { ctx: [], partial: '', needSpace: false }, 'a new sentence');
-  assert.deepEqual(caretWords('예산 2026'), { ctx: [], partial: '', needSpace: false }, 'digits');
+  const cw = (prefix: string) => {
+    const { sentence, ...rest } = caretWords(prefix);
+    return { ...rest, sentence: sentence.map((t) => prefix.slice(-300).slice(t.start, t.end)) };
+  };
+  assert.deepEqual(cw('이번 회의 결과를 보고드'), { ctx: ['회의', '결과를'], partial: '보고드', needSpace: false, sentence: ['이번', '회의', '결과를', '보고드'] });
+  assert.deepEqual(cw('끝. 이번 회의 결과를 '), { ctx: ['회의', '결과를'], partial: '', needSpace: false, sentence: ['이번', '회의', '결과를'] });
+  assert.deepEqual(cw('이번 회의 결과를,'), { ctx: ['회의', '결과를'], partial: '', needSpace: true, sentence: ['이번', '회의', '결과를'] });
+  assert.deepEqual(cw('보고드립니다. '), { ctx: [], partial: '', needSpace: false, sentence: [] }, 'a new sentence');
+  assert.deepEqual(cw('예산 2026'), { ctx: [], partial: '', needSpace: false, sentence: [] }, 'digits');
 });
 
 test('dictionary: completes a word, continues with likely words, learns typing once, skips known paragraphs', () => {
@@ -136,6 +140,38 @@ test('dictionary: completes a word, continues with likely words, learns typing o
     d.close();
   }
   assert.equal(LocalSuggest.open(join(tmpdir(), 'no-such-dir-\u0000', 'x.sqlite')), null, 'cannot open: no dictionary, no throw');
+});
+
+test('dictionary: stupid backoff, sure chains only, other forms of the word at the caret (docs/autocomplete.md 15)', () => {
+  assert.equal(stemOf('보고서를'), '보고서');
+  assert.equal(stemOf('기준이'), '기준');
+  assert.equal(stemOf('사업에서는'), '사업', 'the longest particle');
+  assert.equal(stemOf('서울로'), '서울', '로 also follows ㄹ');
+  assert.equal(stemOf('사람를'), '사람를', '를 does not follow a consonant');
+  assert.equal(stemOf('결과'), '결과', 'the stem keeps two syllables');
+  const forms = stemForms('보고서');
+  assert.ok(forms[0] === '보고서' && forms.includes('보고서를') && forms.includes('보고서의') && !forms.includes('보고서을'), JSON.stringify(forms));
+
+  const d = LocalSuggest.open(':memory:')!;
+  try {
+    // the last two words win over the last one, which still offers its own
+    d.learnTexts(['예산 보고서 작성', '예산 보고서 작성 완료', '연간 보고서 검토', '분기 보고서 검토', '월간 보고서 검토']);
+    assert.deepEqual(d.suggestions('올해 예산 보고서 ', '', 5), ['작성', '검토']);
+    assert.deepEqual(d.suggestions('이 보고서 ', '', 5), ['검토', '작성'], 'only the last word: most often first');
+
+    // words are added after the first only when nearly always so
+    d.learnTexts(['향후 추진 일정을 안내드립니다', '향후 추진 일정을 안내드립니다.', '추진 일정을 안내드립니다 다시']);
+    assert.equal(d.suggest('그리고 향후 ', ''), '추진 일정을 안내드립니다');
+    d.learnTexts(['향후 추진 방향을 검토함', '향후 추진 방향을 검토할 것']);
+    assert.equal(d.suggest('그리고 향후 ', ''), '추진', 'two ways on after "향후 추진": only the sure word');
+
+    // "계획서를" was never followed by anything; its other forms were
+    assert.equal(d.suggest('새 계획서를 ', ''), '');
+    d.learnTexts(['계획서의 수립 기준', '계획서는 수립 중입니다']);
+    assert.equal(d.suggest('새 계획서를 ', ''), '수립');
+  } finally {
+    d.close();
+  }
 });
 
 // ------------------------------------------------------------------ hub

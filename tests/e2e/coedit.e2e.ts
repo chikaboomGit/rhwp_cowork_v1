@@ -763,7 +763,8 @@ async function emptyLineFontSizeChecks(h: Peer, peers: Peer[]): Promise<void> {
 
 /**
  * No model: the host PC's word dictionary (docs/autocomplete.md 9) learns what is typed and
- * completes a word it has seen, marked as a dictionary suggestion; Tab puts it in for everyone.
+ * completes a word it has seen, after the document's own phrase (15), marked as a dictionary
+ * suggestion; Tab puts it in for everyone.
  */
 async function dictionaryChecks(h: Peer, peers: Peer[]): Promise<void> {
   await h.page.evaluate(() => (window as Any).__rhwpCowork.useDummyAutocomplete(false));
@@ -777,16 +778,20 @@ async function dictionaryChecks(h: Peer, peers: Peer[]): Promise<void> {
     await sleep(200);
   }
   await h.page.keyboard.type('월간 실적을 보고드');
-  const shown = await waitFor('dictionary suggestion', async () => {
-    const a = await ac(h);
-    return a.visible && a.suggestion ? a : false;
-  });
-  assert.equal(shown.suggestion, '립니다');
+  // "실적을 보고드" was followed twice by "립니다." in this paragraph: that phrase first, then the dictionary's word
+  const lines = () => h.page.evaluate(() => [...(window as Any).__rhwpCowork.autocomplete.suggestions] as string[]);
+  await waitFor('phrase and dictionary suggestion', async () => (await lines()).length === 2);
+  assert.deepEqual(await lines(), ['립니다.', '립니다']);
   const hint = await h.page.evaluate(() => document.querySelector('#rc-suggest .rc-suggest-hint')?.textContent ?? '');
   assert.ok(hint.startsWith('단어 추천'), `marked as a dictionary suggestion: ${hint}`);
+  const ms = await h.page.evaluate(() => {
+    const t0 = performance.now();
+    (window as Any).__rhwpCowork.phrases('월간 실적을 보고드');
+    return Math.round(performance.now() - t0);
+  });
   await h.page.keyboard.press('Tab');
-  await waitFor('dictionary suggestion everywhere', async () => (await converge(peers)).includes('월간 실적을 보고드립니다'));
-  console.log("✔ autocomplete without a model: the host PC's word dictionary completed a typed word for everyone");
+  await waitFor('dictionary suggestion everywhere', async () => (await converge(peers)).includes('월간 실적을 보고드립니다.'));
+  console.log(`✔ autocomplete without a model: the document's phrase and the host PC's word dictionary completed a typed word for everyone (phrase lookup ${ms} ms)`);
 }
 
 /**
@@ -1306,6 +1311,16 @@ async function main(): Promise<void> {
     );
     assert.ok(await h.page.evaluate(() => (window as Any).__pasteSeen()), 'the paste progress dialog was shown');
     console.log(`✔ large paste (${PASTE_PARAS} paragraphs, ${Math.round(sawDialog / 1000)} K characters) showed progress and converged`);
+    // the document's phrases (docs/autocomplete.md 15): its text is read again after a change, then reused
+    const phraseMs = await h.page.evaluate(() => {
+      const time = () => {
+        const t0 = performance.now();
+        (window as Any).__rhwpCowork.phrases('분기 실적을 ');
+        return Math.round(performance.now() - t0);
+      };
+      return [time(), time()];
+    });
+    console.log(`  phrase lookup after the paste: ${phraseMs[0]} ms reading the document again, ${phraseMs[1]} ms after`);
 
     // a table through the menu command (structure op, replayed in place)
     await h.page.keyboard.down('Control');

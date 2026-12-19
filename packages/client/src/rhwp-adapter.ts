@@ -210,6 +210,8 @@ const METRIC_QUIET_MS = 300;
 /** Longest stretch of skipped passes while edits go on (new glyphs get their measured widths). */
 const METRIC_MAX_SKIP_MS = 2000;
 let lastMutationAt = -Infinity;
+/** Document change events so far (documentMutations). */
+let mutations = 0;
 /**
  * Creation times of the last two key/input events (event.timeStamp, not when they were handled:
  * a held key repeats every ~33 ms even when each repeat waits behind a slow paint), and when the
@@ -312,7 +314,10 @@ export function installStudioHooks(hooks: StudioHooks): void {
   const E = EventBus.prototype as Any;
   const origEmit = E.emit;
   E.emit = function (this: Any, event: string, ...args: Any[]) {
-    if (event === 'document-page-invalidated' || event === 'document-changed') lastMutationAt = performance.now();
+    if (event === 'document-page-invalidated' || event === 'document-changed') {
+      lastMutationAt = performance.now();
+      mutations++;
+    }
     if (event === 'open-document-bytes' || event === 'create-new-document') {
       const p = args[0] ?? {};
       const ours = typeof p.requestId === 'string' && p.requestId.startsWith('cowork-');
@@ -599,10 +604,16 @@ export function paraTextAt(a: ParaAddr): string | null {
   }
 }
 
+/** Grows whenever the document changes (local or remote edits): texts read since are stale. */
+export function documentMutations(): number {
+  return mutations;
+}
+
 /**
- * Texts of the open document's paragraphs, for the host's word dictionary (docs/autocomplete.md 9):
- * body paragraphs of every section and the paragraphs of tables in them (not nested deeper, not
- * headers, footers or footnotes). Read only; stops quietly when the document changes under it.
+ * Texts of the open document's paragraphs, for the host's word dictionary and the document's phrases
+ * (docs/autocomplete.md 9, 15): body paragraphs of every section and the paragraphs of tables in them
+ * (not nested deeper, not headers, footers or footnotes). Read only; stops quietly when the document
+ * changes under it.
  */
 export function* documentTexts(): Generator<string> {
   const doc = mainDoc();

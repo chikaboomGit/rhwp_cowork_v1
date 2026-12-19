@@ -2,7 +2,7 @@
 // installs the hooks first, then boots the unmodified studio, then connects.
 
 import './cowork.css';
-import type { DocInfo, ParaAddr, SequencedBatch, Step } from '../../protocol/src/index.ts';
+import { documentPhrases, phraseCorpus, type DocInfo, type ParaAddr, type SequencedBatch, type Step } from '../../protocol/src/index.ts';
 import { BusyDialog, installPasteProgress, showRemoteBusy } from './busy.ts';
 import { flush, installCapture, localBlob, setCaptureSuspended } from './capture.ts';
 import { Gates } from './gates.ts';
@@ -19,6 +19,7 @@ import {
   charPropsAt,
   digestSource,
   dispatchCommand,
+  documentMutations,
   documentTexts,
   exportDocumentBytes,
   hideCommands,
@@ -100,10 +101,25 @@ const acMode = (() => {
   }
 })();
 let dummyProvider: DummyProvider | null = acMode === 'dummy' ? new DummyProvider() : null;
+
+// the open document's phrases (docs/autocomplete.md 15): its text is read again only after it changed
+let phraseText = '';
+let phraseAt = -1;
+function phrases(prefix: string, suffix: string): string[] {
+  if (phraseAt !== documentMutations()) {
+    phraseAt = documentMutations();
+    const texts: string[] = [];
+    for (const t of documentTexts()) if (texts.push(t) >= 20_000) break;
+    phraseText = phraseCorpus(texts);
+  }
+  return documentPhrases(phraseText, prefix, suffix);
+}
+
 const autocomplete = new Autocomplete({
   provider: (): CompletionProvider | null => dummyProvider ?? session.completions,
   blocked: () => (started ? gates.blockReason() : 'not started'),
   enabled: () => started && acMode !== 'off' && autocompleteOn(),
+  phrases,
 });
 
 // Read-only handle for diagnostics and end-to-end tests (tests/e2e).
@@ -149,6 +165,8 @@ const autocomplete = new Autocomplete({
   memos: () => memoList(),
   /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
   documentTexts: () => [...documentTexts()],
+  /** Tests: the document's phrases after `prefix` (docs/autocomplete.md 15). */
+  phrases: (prefix: string) => phrases(prefix, ''),
   digestSource,
 };
 

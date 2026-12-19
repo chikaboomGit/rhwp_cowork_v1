@@ -95,6 +95,8 @@ export interface CaretWords {
   partial: string;
   /** No space before the caret (e.g. right after a comma): a suggestion starts with one. */
   needSpace: boolean;
+  /** The words of the caret's sentence up to the caret, the partial one included (positions in the prefix's last 300 code units). */
+  sentence: Token[];
 }
 
 /** The words around the end of `prefix` (the text before the caret). */
@@ -102,14 +104,64 @@ export function caretWords(prefix: string): CaretWords {
   const tail = prefix.slice(-300);
   const toks = tokenize(tail);
   const last = toks.at(-1);
-  const none: CaretWords = { ctx: [], partial: '', needSpace: false };
+  const none: CaretWords = { ctx: [], partial: '', needSpace: false, sentence: [] };
   // the caret right after a letter: that word is being typed
   if (/[\p{L}\p{N}\p{M}]$/u.test(tail)) {
     if (!last || last.end !== tail.length) return none; // a word with digits, or overlong
-    const ctx = toks.slice(0, -1).filter((t) => t.seg === last.seg).slice(-2).map((t) => t.w);
-    return { ctx, partial: last.w, needSpace: false };
+    const sentence = toks.filter((t) => t.seg === last.seg);
+    const ctx = sentence.slice(0, -1).slice(-2).map((t) => t.w);
+    return { ctx, partial: last.w, needSpace: false, sentence };
   }
   if (!last || !JOIN.test(tail.slice(last.end))) return none; // a new sentence
-  const ctx = toks.filter((t) => t.seg === last.seg).slice(-2).map((t) => t.w);
-  return { ctx, partial: '', needSpace: !/\s$/u.test(tail) };
+  const sentence = toks.filter((t) => t.seg === last.seg);
+  const ctx = sentence.slice(-2).map((t) => t.w);
+  return { ctx, partial: '', needSpace: !/\s$/u.test(tail), sentence };
+}
+
+// ------------------------------------------------ stems (docs/autocomplete.md 15)
+//
+// Korean nouns take particles without a space ("보고서를", "보고서의"), so each form is counted as a
+// word of its own and what follows one form is rarely seen. When too little followed the word at the
+// caret, the dictionary also looks at what followed its other forms. Only particles are stripped (no
+// verb endings, no analyser): which one fits depends on whether the stem ends in a consonant.
+
+/** Particles: [text, after a final consonant (true), after a vowel (false), after either (null)], longest first. */
+const PARTICLES: ReadonlyArray<readonly [string, boolean | null]> = [
+  ['에서는', null], ['에서도', null], ['에서의', null], ['에게서', null], ['에게는', null], ['에게도', null],
+  ['으로서', true], ['으로써', true], ['으로는', true], ['으로도', true], ['으로의', true],
+  ['에게', null], ['에서', null], ['에는', null], ['에도', null], ['에의', null], ['까지', null], ['부터', null],
+  ['보다', null], ['처럼', null], ['마다', null], ['으로', true], ['과는', true], ['과의', true], ['과도', true],
+  ['로서', false], ['로써', false], ['로는', false], ['로도', false], ['로의', false], ['와는', false], ['와의', false], ['와도', false],
+  ['에', null], ['의', null], ['도', null], ['만', null], ['이', true], ['을', true], ['은', true], ['과', true],
+  ['로', false], ['가', false], ['를', false], ['는', false], ['와', false],
+];
+
+/** Final consonant of the last syllable: 0 none, 8 ㄹ, other numbers the rest; -1 not a Hangul syllable. */
+function finalOf(s: string): number {
+  const c = (s.codePointAt(s.length - 1) ?? 0) - 0xac00;
+  return c >= 0 && c < 11172 ? c % 28 : -1;
+}
+
+/** Whether particle `p` (PARTICLES entry) can follow `stem`; "로" forms also follow ㄹ. */
+function fits(stem: string, p: readonly [string, boolean | null]): boolean {
+  const f = finalOf(stem);
+  if (f < 0) return false;
+  if (p[1] === null) return true;
+  if (p[0].startsWith('로') && f === 8) return true;
+  return p[1] === (f > 0);
+}
+
+/** `w` without its particle (the stem keeps at least two syllables), else `w`. */
+export function stemOf(w: string): string {
+  for (const p of PARTICLES) {
+    if (!w.endsWith(p[0])) continue;
+    const stem = w.slice(0, -p[0].length);
+    if ([...stem].length >= 2 && fits(stem, p)) return stem;
+  }
+  return w;
+}
+
+/** `stem` and its forms with each particle that fits it. */
+export function stemForms(stem: string): string[] {
+  return [stem, ...PARTICLES.filter((p) => fits(stem, p)).map((p) => stem + p[0])];
 }

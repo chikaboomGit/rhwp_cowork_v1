@@ -14,3 +14,4 @@ export * from './secure.ts';
 export * from './relay.ts';
 export * from './complete.ts';
 export * from './lexicon.ts';
+export * from './phrases.ts';
