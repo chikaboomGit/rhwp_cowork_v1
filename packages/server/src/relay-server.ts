@@ -115,6 +115,8 @@ export interface RelayServerOptions {
   exePath?: string;
   /** Trust server lookups (the exe hash of the relay's version). */
   source?: ManifestSource;
+  /** How soon an exe that is not confirmed yet is checked again (default 5 minutes). */
+  exeRecheckMs?: number;
   allowHosts?: Cidr[];
   allowClients?: Cidr[];
   maxSessionsPerHost?: number;
@@ -852,7 +854,11 @@ export class RelayServer {
     this.log(`relay ${this.opts.app} on port ${this.controlPort}${where}, up to ${this.opts.maxSessions ?? 100} sessions (${this.policy})`);
   }
 
-  /** Compare the relay's own exe with the trust server's hash; retried while the trust server is away. */
+  /**
+   * Compare the relay's own exe with the trust server's hash. The trust server is asked first, so a list
+   * fixed there (the same version built again, a wrong upload) wins over the cache; the cache and the
+   * administrator's folder stand in only while it cannot answer. Asked again until the exe is confirmed.
+   */
   private async checkExe(): Promise<void> {
     const exe = this.opts.exePath;
     if (!exe || !existsSync(exe)) {
@@ -864,28 +870,30 @@ export class RelayServer {
       return;
     }
     this.exeState = 'checking';
-    const found = await this.opts.source.get(this.opts.app);
+    const fresh = await this.opts.source.fromTrust(this.opts.app);
+    const found = fresh.ok ? fresh : await this.opts.source.get(this.opts.app);
     if (!found.ok || !found.manifest.exe) {
       this.exeState = 'unverified';
       this.log(`relay exe not confirmed (${found.ok ? 'no exe hash in the manifest' : found.error}); updates are not offered`);
-      this.exeCheck = setTimeout(() => void this.checkExe(), 5 * 60_000);
-      this.exeCheck.unref?.();
-      return;
+    } else {
+      const want = found.manifest.exe;
+      const h = createHash('sha256');
+      let size = 0;
+      await new Promise<void>((ok, fail) =>
+        createReadStream(exe)
+          .on('data', (c) => {
+            size += (c as Buffer).length;
+            h.update(c as Buffer);
+          })
+          .on('error', fail)
+          .on('end', () => ok()),
+      ).catch(() => undefined);
+      this.exeState = size === want.size && h.digest('hex') === want.sha256 ? 'verified' : 'mismatch';
+      this.log(`relay exe ${this.exeState === 'verified' ? 'confirmed by the trust server' : 'DIFFERS from the trust server hash: not offered'}`);
     }
-    const want = found.manifest.exe;
-    const h = createHash('sha256');
-    let size = 0;
-    await new Promise<void>((ok, fail) =>
-      createReadStream(exe)
-        .on('data', (c) => {
-          size += (c as Buffer).length;
-          h.update(c as Buffer);
-        })
-        .on('error', fail)
-        .on('end', () => ok()),
-    ).catch(() => undefined);
-    this.exeState = size === want.size && h.digest('hex') === want.sha256 ? 'verified' : 'mismatch';
-    this.log(`relay exe ${this.exeState === 'verified' ? 'confirmed by the trust server' : 'DIFFERS from the trust server hash: not offered'}`);
+    if (this.exeState === 'verified') return;
+    this.exeCheck = setTimeout(() => void this.checkExe(), this.opts.exeRecheckMs ?? 5 * 60_000);
+    this.exeCheck.unref?.();
   }
 
   /** The relay offers its exe only once the trust server confirmed it. */

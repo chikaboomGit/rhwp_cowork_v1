@@ -678,6 +678,57 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
   }
 });
 
+test('relay: the trust server wins over a cached list of the same version; an unconfirmed exe is asked again (0.9.4)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-relay-recheck-'));
+  const exe = join(root, 'rhwp-cowork.exe');
+  writeFileSync(exe, 'MZ rebuilt exe');
+  const hashOf = (s: string) => ({ sha256: sha256Hex(new TextEncoder().encode(s)), size: Buffer.byteLength(s) });
+  const files = { 'edit/index.html': { sha256: '0'.repeat(64), size: 1 } };
+  const morning = { app: APP, files, exe: hashOf('MZ morning exe') };
+  const rebuilt = { app: APP, files, exe: hashOf('MZ rebuilt exe') };
+  const cacheDir = join(root, 'relay-manifests');
+  mkdirSync(cacheDir);
+  writeFileSync(join(cacheDir, `${APP}.json`), JSON.stringify(morning));
+  let served: object | null = rebuilt;
+  const source = () =>
+    new ManifestSource({
+      trust: { manifestUrl: 'https://trust.example/m/', allowHttp: false },
+      fetchText: async () => (served ? { status: 200, text: JSON.stringify(served) } : { status: 404, text: '' }),
+      cacheDir,
+      retryMs: 0,
+    });
+  const run = async (check: (relay: RelayServer) => Promise<void>) => {
+    const relay = new RelayServer({ port: await freeRange(2), bind: '127.0.0.1', app: APP, roots: { edit: root, join: join(repo, 'packages/join-page') }, exePath: exe, source: source(), exeRecheckMs: 20 });
+    await relay.start();
+    try {
+      await check(relay);
+    } finally {
+      await relay.close();
+    }
+  };
+  try {
+    // the same version built again: the trust server's new list replaces the cached morning one
+    await run(async (relay) => {
+      await waitFor('exe confirmed', () => relay.exeState === 'verified');
+      assert.equal(JSON.parse(readFileSync(join(cacheDir, `${APP}.json`), 'utf8')).exe.sha256, rebuilt.exe.sha256, 'the cache is renewed');
+    });
+    // a wrong list on the trust server: not offered, and asked again until it is fixed (no restart)
+    served = morning;
+    await run(async (relay) => {
+      await waitFor('exe differs', () => relay.exeState === 'mismatch');
+      served = rebuilt;
+      await waitFor('exe confirmed after the fix', () => relay.exeState === 'verified');
+    });
+    // the trust server away: the cached list stands in
+    served = null;
+    await run(async (relay) => {
+      await waitFor('exe confirmed from the cache', () => relay.exeState === 'verified');
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('relay port: the download page for people without the program (0.8.2)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'cowork-relay-dl-'));
   const relays: RelayServer[] = [];
