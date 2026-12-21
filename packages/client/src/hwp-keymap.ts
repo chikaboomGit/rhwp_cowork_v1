@@ -7,7 +7,7 @@
 // Keys are matched by physical key (KeyboardEvent.code), so the Korean IME state
 // does not matter.
 
-import { dialogMnemonic, dispatchCommand, relabelShortcut, textarea, toast, toggleCharShapeAttr } from './rhwp-adapter.ts';
+import { confirmDialogOnEnter, dialogMnemonic, dispatchCommand, relabelShortcut, textarea, toast, toggleCharShapeAttr } from './rhwp-adapter.ts';
 
 /** Hangul's space shortcuts: Alt+Space = 고정폭 빈칸 (U+2007), Ctrl+Alt+Space = 묶음 빈칸 (U+00A0). */
 export const SPACE_KEYS: Record<string, { ch: string; label: string }> = {
@@ -128,6 +128,8 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
         if (hit && !dispatchCommand(hit.cmd)) toast(`${hit.label}: 지금은 실행할 수 없습니다.`);
         return;
       }
+      // Enter in a dialog field = [설정] (after rhwp had its turn; nothing is taken here)
+      confirmDialogOnEnter(e);
       // Alt+L, then Alt+P / Alt+H with Alt still held: the dialog is open by then (only then is the key taken)
       if (dialogKey(e)) {
         e.preventDefault();

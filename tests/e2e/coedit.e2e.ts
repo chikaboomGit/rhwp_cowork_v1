@@ -1100,9 +1100,10 @@ async function main(): Promise<void> {
       return { label: label?.textContent ?? '', selected: a ? a.selectionStart === 0 && a.selectionEnd === a.value.length : false };
     });
     assert.equal(focused.label, '자간(P):', 'Alt+P focuses 자간');
-    await h.page.keyboard.press('Escape');
-    await waitFor('글자 모양 closed', () => h.page.evaluate(() => !document.querySelector('.cs-dialog')));
-    console.log(`✔ Alt+L, then Alt+H toggles 위 첨자 (${sup0} → ${sup1} → ${sup2}) and Alt+P focuses 자간 in 글자 모양`);
+    // Hangul: Enter in a field = [설정] (rhwp's 글자 모양 has no Enter at all)
+    await h.page.keyboard.press('Enter');
+    await waitFor('글자 모양 closed by Enter', () => h.page.evaluate(() => !document.querySelector('.cs-dialog')));
+    console.log(`✔ Alt+L, then Alt+H toggles 위 첨자 (${sup0} → ${sup1} → ${sup2}), Alt+P focuses 자간 and Enter closes 글자 모양`);
 
     // the key left the address bar; a tab with the cookie but without the key (or with another key)
     // is refused and does not take over the real participant's connection

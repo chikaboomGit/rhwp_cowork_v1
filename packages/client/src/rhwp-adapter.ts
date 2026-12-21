@@ -15,6 +15,7 @@ import { AutosaveManager } from '@/recovery/autosave-manager';
 import { LocalFontsModal } from '@/ui/local-fonts-modal';
 import { ModalDialog } from '@/ui/dialog';
 import { MemoDialog } from '@/ui/memo-dialog';
+import { CharShapeDialog } from '@/ui/char-shape-dialog';
 import { MemoEditError, requireMemoSuccess } from '@/core/memo-editor';
 import {
   changedLocalFontNames,
@@ -430,6 +431,15 @@ export function installStudioHooks(hooks: StudioHooks): void {
     if (fontsAnswer) return fontsAnswer.then((c) => (c === 'detect' ? 'web-substitute' : c));
     fontsAnswer = origFontsModal.apply(this, args);
     return fontsAnswer;
+  };
+
+  // 글자 모양 (Alt+L): a value its lists have no item for (밑줄 모양 15 in Hangul files) showed blank, counted as
+  // changed on [설정] (rhwp collectMods: NaN), and that turned 밑줄 and 취소선 on with any other change (위 첨자).
+  const CS = CharShapeDialog.prototype as Any;
+  const origPopulate = CS.populateFromProps;
+  CS.populateFromProps = function (this: Any, ...args: unknown[]) {
+    origPopulate.apply(this, args);
+    keepCharShapeValues(this);
   };
 
   const H = HwpDocument.prototype as Any;
@@ -1246,6 +1256,63 @@ export function toggleCharShapeAttr(id: string): boolean {
   if (!btn) return false;
   btn.click();
   return true;
+}
+
+/**
+ * 글자 모양 lists and the document value [설정] compares them with (rhwp char-shape-dialog.ts collectMods; fields
+ * are private there, so by name). Re-check both on rhwp upgrades.
+ */
+const CHAR_SHAPE_LISTS: Array<[field: string, value: (p: Any) => unknown]> = [
+  ['ulPosSelect', (p) => p.underlineType || 'None'],
+  ['ulShapeSelect', (p) => p.underlineShape ?? 0],
+  ['strikeShapeSelect', (p) => p.strikeShape ?? 0],
+  ['outlineTypeSelect', (p) => p.outlineType || 0],
+  ['emphasisSelect', (p) => p.emphasisDot ?? 0],
+  ['borderTypeSelect', (p) => p.borderLeft?.type ?? 0],
+  ['borderWidthSelect', (p) => p.borderLeft?.width ?? 0],
+  ['patShapeSelect', (p) => p.patternType ?? -1],
+];
+
+/** Show the document's value in each 글자 모양 list (an item "문서 값(n)" where rhwp has none), so [설정] keeps it. */
+function keepCharShapeValues(dialog: Any): void {
+  const p = dialog.initialProps;
+  if (!p) return;
+  for (const [field, value] of CHAR_SHAPE_LISTS) {
+    const list = dialog[field] as HTMLSelectElement | undefined;
+    const v = String(value(p));
+    if (!list || list.value === v) continue;
+    if (![...list.options].some((o) => o.value === v)) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = `문서 값(${v})`;
+      list.appendChild(o);
+    }
+    list.value = v;
+  }
+}
+
+/** Inputs whose Enter is not a confirmation (a colour input opens its picker). */
+const NO_ENTER_INPUTS = new Set(['button', 'submit', 'reset', 'file', 'color', 'image']);
+
+/**
+ * Hangul's Enter in a dialog field = [설정]. rhwp's dialogs confirm on Enter only outside input fields
+ * (ModalDialog) or not at all (글자 모양, 문단 모양 …). Called for every keydown before rhwp sees it: when nothing
+ * handled the Enter (no preventDefault: dialogs with their own Enter, such as 찾기 or 쪽 번호 바꾸기, keep theirs),
+ * the top dialog's primary button is pressed. Text areas and buttons keep Enter.
+ */
+export function confirmDialogOnEnter(e: KeyboardEvent): void {
+  if (e.key !== 'Enter' || e.isComposing || e.repeat || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
+  const dialog = topDialog();
+  const field = e.target;
+  const isField = field instanceof HTMLSelectElement || (field instanceof HTMLInputElement && !NO_ENTER_INPUTS.has(field.type));
+  if (!dialog || !isField || !dialog.contains(field)) return;
+  const ok = dialog.querySelector<HTMLButtonElement>('.dialog-btn-primary');
+  if (!ok) return;
+  window.setTimeout(() => {
+    if (e.defaultPrevented || ok.disabled || topDialog() !== dialog) return;
+    field.blur(); // the field's change handlers run before [설정] reads it, as with a click
+    ok.click();
+  }, 0);
 }
 
 /** The top rhwp dialog (`.modal-overlay` > `.dialog-wrap`); a nested one owns the keys. */
