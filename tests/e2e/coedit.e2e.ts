@@ -1054,6 +1054,56 @@ async function main(): Promise<void> {
     assert.ok(zr.gap >= 0 && zr.gap <= 16 && zr.dy <= 2, `zoom control left of the chip: ${JSON.stringify(zr)}`);
     console.log(`✔ zoom buttons: ${z0} → ${z1}% → 100% → smaller, left of the [공동편집] chip`);
 
+    // Ctrl+F10 opens 문자표 as in Hangul (rhwp: Alt+F10), and the menu shows Hangul's key
+    assert.equal(
+      await h.page.evaluate(() => document.querySelector('.md-item[data-cmd="insert:symbols"] .md-shortcut')?.textContent ?? ''),
+      'Ctrl+F10',
+      'menu label of 문자표',
+    );
+    await focusDoc(h);
+    await h.page.keyboard.down('Control');
+    await h.page.keyboard.press('F10');
+    await h.page.keyboard.up('Control');
+    await waitFor('문자표 opened by Ctrl+F10', () => h.page.evaluate(() => !!document.querySelector('.sym-dialog')));
+    await h.page.click('.sym-dialog .dialog-close');
+    await waitFor('문자표 closed', () => h.page.evaluate(() => !document.querySelector('.sym-dialog')));
+    console.log('✔ Ctrl+F10 opens 문자표 (menu shows Ctrl+F10)');
+
+    // Hangul: block, Alt+L (글자 모양), then Alt+H with Alt still held toggles 위 첨자 in the dialog
+    await focusDoc(h);
+    await h.page.keyboard.press('Home');
+    await h.page.keyboard.down('Shift');
+    await h.page.keyboard.press('End');
+    await h.page.keyboard.up('Shift');
+    const supOn = () =>
+      h.page.evaluate(() => {
+        const b = [...document.querySelectorAll<HTMLButtonElement>('.cs-dialog .cs-icon-btn')].find((x) => x.title === '위 첨자');
+        return b ? b.classList.contains('active') : null;
+      });
+    await h.page.keyboard.down('Alt');
+    await h.page.keyboard.press('KeyL');
+    await waitFor('글자 모양 opened by Alt+L', async () => (await supOn()) !== null);
+    const sup0 = await supOn();
+    await h.page.keyboard.press('KeyH');
+    const sup1 = await supOn();
+    await h.page.keyboard.press('KeyH');
+    const sup2 = await supOn();
+    // rhwp moves the focus into the dialog (기준 크기) 50 ms after opening it; Alt+P then goes to 자간(P)
+    await waitFor('focus in 글자 모양', () => h.page.evaluate(() => !!document.activeElement?.closest('.cs-dialog')));
+    await h.page.keyboard.press('KeyP');
+    await h.page.keyboard.up('Alt');
+    assert.ok(sup1 === !sup0 && sup2 === sup0, `Alt+H toggles 위 첨자: ${sup0} → ${sup1} → ${sup2}`);
+    const focused = await h.page.evaluate(() => {
+      const a = document.activeElement as HTMLInputElement | null;
+      let label = a?.previousElementSibling;
+      while (label && !label.classList.contains('dialog-label')) label = label.previousElementSibling;
+      return { label: label?.textContent ?? '', selected: a ? a.selectionStart === 0 && a.selectionEnd === a.value.length : false };
+    });
+    assert.equal(focused.label, '자간(P):', 'Alt+P focuses 자간');
+    await h.page.keyboard.press('Escape');
+    await waitFor('글자 모양 closed', () => h.page.evaluate(() => !document.querySelector('.cs-dialog')));
+    console.log(`✔ Alt+L, then Alt+H toggles 위 첨자 (${sup0} → ${sup1} → ${sup2}) and Alt+P focuses 자간 in 글자 모양`);
+
     // the key left the address bar; a tab with the cookie but without the key (or with another key)
     // is refused and does not take over the real participant's connection
     assert.equal(await kim.page.evaluate(() => location.hash), '', 'key removed from the address bar');

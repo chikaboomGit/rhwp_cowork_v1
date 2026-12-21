@@ -7,7 +7,7 @@
 // Keys are matched by physical key (KeyboardEvent.code), so the Korean IME state
 // does not matter.
 
-import { dispatchCommand, textarea, toast } from './rhwp-adapter.ts';
+import { dialogMnemonic, dispatchCommand, relabelShortcut, textarea, toast, toggleCharShapeAttr } from './rhwp-adapter.ts';
 
 /** Hangul's space shortcuts: Alt+Space = 고정폭 빈칸 (U+2007), Ctrl+Alt+Space = 묶음 빈칸 (U+00A0). */
 export const SPACE_KEYS: Record<string, { ch: string; label: string }> = {
@@ -50,6 +50,35 @@ function fontSizeCommand(e: KeyboardEvent): string | null {
   return FONT_SIZE_KEYS[e.code] ?? null;
 }
 
+/**
+ * Hangul's function-key shortcuts that rhwp put elsewhere: Ctrl+F10 = 문자표 (rhwp: Alt+F10, which keeps
+ * working). Menu and tooltip labels are switched in installHwpKeymap.
+ */
+export const HANCOM_CTRL_FKEYS: Record<string, { cmd: string; rhwpLabel: string; label: string }> = {
+  F10: { cmd: 'insert:symbols', rhwpLabel: 'Alt+F10', label: 'Ctrl+F10' },
+};
+
+function ctrlFKey(e: KeyboardEvent): string | null {
+  if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return null;
+  return HANCOM_CTRL_FKEYS[e.code]?.cmd ?? null;
+}
+
+/**
+ * Hangul's Alt+<letter> keys inside the 글자 모양 dialog (Alt+L) for buttons without a letter in their label
+ * (the 가 icons): Alt+H = 위 첨자 (on/off). Labelled items ("자간(P):") are found by dialogMnemonic.
+ */
+export const CHAR_SHAPE_DIALOG_KEYS: Record<string, string> = {
+  KeyH: 'superscript',
+};
+
+/** Alt+<letter> (physical key, any IME state) inside an open rhwp dialog; true = the key was used. */
+function dialogKey(e: KeyboardEvent): boolean {
+  if (!e.altKey || e.ctrlKey || e.shiftKey || e.metaKey || !/^Key[A-Z]$/.test(e.code)) return false;
+  if (dialogMnemonic(e.code.slice(3))) return true;
+  const attr = CHAR_SHAPE_DIALOG_KEYS[e.code];
+  return attr !== undefined && toggleCharShapeAttr(attr);
+}
+
 /** Ctrl+N (or Ctrl+M), <key>. A superset of rhwp-studio's Ctrl+M chord map. */
 export const HANCOM_CTRL_N: Record<string, { cmd: string; label: string }> = {
   KeyT: { cmd: 'table:create', label: '표 만들기' },
@@ -77,6 +106,7 @@ const MODIFIERS = ['Control', 'Shift', 'Alt', 'Meta', 'Process'];
 
 export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (key: string) => void) => void }): void {
   let pending = 0;
+  for (const k of Object.values(HANCOM_CTRL_FKEYS)) relabelShortcut(k.cmd, k.rhwpLabel, k.label);
   // desktop app: Alt+Space is taken in the main process (before Windows' window menu) and arrives here
   opts.onShellKey?.((key) => void typeSpecialSpace(key));
   window.addEventListener(
@@ -98,6 +128,12 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
         if (hit && !dispatchCommand(hit.cmd)) toast(`${hit.label}: 지금은 실행할 수 없습니다.`);
         return;
       }
+      // Alt+L, then Alt+P / Alt+H with Alt still held: the dialog is open by then (only then is the key taken)
+      if (dialogKey(e)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
       const space = spaceKey(e);
       if (space && typeSpecialSpace(space, e.isComposing)) {
         e.preventDefault();
@@ -113,6 +149,15 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
         e.stopImmediatePropagation();
         if (e.isComposing) ta.addEventListener('compositionend', () => window.setTimeout(() => dispatchCommand(size), 0), { once: true });
         else dispatchCommand(size);
+        return;
+      }
+      const fkey = ctrlFKey(e);
+      if (fkey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        // a syllable being composed is committed first (the dialog would take the focus mid-syllable)
+        if (e.isComposing && ta) ta.addEventListener('compositionend', () => window.setTimeout(() => dispatchCommand(fkey), 0), { once: true });
+        else dispatchCommand(fkey);
         return;
       }
       if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && (e.code === 'KeyN' || e.code === 'KeyM')) {

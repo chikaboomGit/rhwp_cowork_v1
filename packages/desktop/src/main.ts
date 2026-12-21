@@ -349,6 +349,16 @@ function baseWebPreferences() {
   };
 }
 
+/** rhwp-studio's print preview window (print-surface.ts: `print.html` next to the editor page). */
+function isPrintPreview(url: string, origin: string | null): boolean {
+  try {
+    const u = new URL(url);
+    return origin !== null && u.origin === origin && u.pathname.endsWith('/print.html') && !u.search && !u.hash;
+  } catch {
+    return false;
+  }
+}
+
 /** Keep a window on one origin; everything else is refused (links open nowhere). */
 function lockToOrigin(wc: WebContents, origin: string | null): void {
   const allowed = (url: string) => {
@@ -365,7 +375,22 @@ function lockToOrigin(wc: WebContents, origin: string | null): void {
   wc.on('will-redirect', (e, url) => {
     if (!allowed(url)) e.preventDefault();
   });
-  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  // The one window the editor may open: rhwp's print preview (file:print, Ctrl+P) is a same-origin popup
+  // of print.html that the editor fills in and prints from. Everything else stays refused.
+  wc.setWindowOpenHandler(({ url }) => {
+    if (!isPrintPreview(url, origin)) return { action: 'deny' };
+    return {
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        width: 1000,
+        height: 900,
+        icon: ICON,
+        autoHideMenuBar: true,
+        // webPreferences are inherited from the editor window (sandbox, contextIsolation, no Node)
+      },
+    };
+  });
+  wc.on('did-create-window', (child) => lockToOrigin(child.webContents, origin));
   if (!DEV && !settings.devTools) {
     wc.on('before-input-event', (e, input) => {
       // no DevTools shortcuts in release builds (all other keys go to the editor)

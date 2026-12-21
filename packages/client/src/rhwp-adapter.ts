@@ -1213,6 +1213,90 @@ export function hideCommands(ids: readonly string[]): void {
   document.head.appendChild(style);
 }
 
+/**
+ * Show another shortcut for a command (Hangul's keys where rhwp chose others). The key itself is taken in
+ * hwp-keymap.ts. Changes the registry entry (context menu, command palette read it when they open) and the
+ * menu item and toolbar tooltip rhwp already built (index.html and syncMenuShortcutLabels run once).
+ */
+export function relabelShortcut(id: string, from: string, to: string): void {
+  void studioReady.then((s) => {
+    const def = s.dispatcher?.registry?.get?.(id);
+    if (def && def.shortcutLabel === from) def.shortcutLabel = to;
+    for (const el of document.querySelectorAll<HTMLElement>(`[data-cmd="${id}"]`)) {
+      const label = el.querySelector<HTMLElement>('.md-shortcut');
+      if (label?.textContent?.includes(from)) label.textContent = label.textContent.replace(from, to);
+      if (el.title.includes(from)) el.title = el.title.replace(from, to);
+    }
+  });
+}
+
+/** 글자 모양 (Alt+L) attribute buttons by their tooltip (rhwp ui/char-shape-dialog.ts ATTR_ICONS, ko locale). */
+const CHAR_SHAPE_ATTR_TITLES: Record<string, string> = { superscript: '위 첨자', subscript: '아래 첨자' };
+
+/**
+ * Press an attribute button (위 첨자 …) of the open 글자 모양 dialog, as Hangul's Alt+<letter> does in its
+ * dialog. rhwp's own click handler toggles it (and turns the opposite 첨자 off). False if no such dialog.
+ */
+export function toggleCharShapeAttr(id: string): boolean {
+  const title = CHAR_SHAPE_ATTR_TITLES[id];
+  const top = topDialog();
+  const dialog = top?.classList.contains('cs-dialog') ? top : null;
+  if (!title || !dialog) return false;
+  const btn = [...dialog.querySelectorAll<HTMLButtonElement>('.cs-icon-btn')].find((b) => b.title === title);
+  if (!btn) return false;
+  btn.click();
+  return true;
+}
+
+/** The top rhwp dialog (`.modal-overlay` > `.dialog-wrap`); a nested one owns the keys. */
+function topDialog(): HTMLElement | null {
+  const overlays = document.querySelectorAll('.modal-overlay');
+  return overlays[overlays.length - 1]?.querySelector<HTMLElement>('.dialog-wrap') ?? null;
+}
+
+const FIELD = 'input:not([type=hidden]), select, textarea';
+
+function visible(el: Element): boolean {
+  return (el as HTMLElement).offsetParent !== null;
+}
+
+/**
+ * Hangul's dialog keys: Alt+<letter> goes to the item whose label ends in "(<letter>)" — rhwp writes these
+ * letters into its labels ("자간(P):", "커닝(K)", "설정(D)") but binds none of them. A field label moves the
+ * focus to its field (and selects the number in it), a check box or radio label toggles it, a button is
+ * pressed. Items on the visible tab win over the rest of the dialog. False if the top dialog has no such item.
+ */
+export function dialogMnemonic(letter: string): boolean {
+  const dialog = topDialog();
+  if (!dialog || !/^[A-Z]$/.test(letter)) return false;
+  const mark = `(${letter})`;
+  const marked = [...dialog.querySelectorAll<HTMLElement>('.dialog-label, label, button')].filter(
+    (el) => visible(el) && (el.textContent ?? '').trim().replace(/:$/, '').endsWith(mark),
+  );
+  const target = marked.find((el) => el.closest('.dialog-tab-panel')) ?? marked[0];
+  if (!target) return false;
+  if (target instanceof HTMLButtonElement) {
+    target.click();
+    return true;
+  }
+  const own = target.querySelector<HTMLInputElement>('input[type=checkbox], input[type=radio]');
+  if (own) {
+    own.click();
+    own.focus();
+    return true;
+  }
+  // the field next to the label (rhwp: label span, then the input or a box holding it)
+  for (let el = target.nextElementSibling; el; el = el.nextElementSibling) {
+    const field = el.matches(FIELD) ? (el as HTMLElement) : el.querySelector<HTMLElement>(FIELD);
+    if (field && visible(field)) {
+      field.focus();
+      if (field instanceof HTMLInputElement && field.type !== 'checkbox' && field.type !== 'radio') field.select();
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Where memo authors come from (main.ts, memo-author.ts). */
 export interface MemoAuthorSource {
   /** The name memos are written under; null while the host has not given one. */
