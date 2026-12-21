@@ -40,17 +40,22 @@ import {
 import {
   createLogFile,
   DocStore,
+  listForms,
   LlmGateway,
   LocalSuggest,
   makeFetchText,
   ManifestSource,
   manifestUrlOf,
+  parseForm,
   parseManifest,
   parseRelayAddress,
+  readForm,
   relayConfig,
   RelayServer,
+  saveForm,
   startHost,
   TrainStore,
+  type FormInfo,
   type HostSession,
   type LlmFetch,
   type RelayState,
@@ -170,6 +175,8 @@ const profileFile = () => join(app.getPath('userData'), 'profile.json');
 const appExe = () => process.env.PORTABLE_EXECUTABLE_FILE ?? (app.isPackaged ? process.execPath : undefined);
 /** Folder of the portable exe (updates are saved next to it). */
 const appExeDir = () => process.env.PORTABLE_EXECUTABLE_DIR ?? (app.isPackaged ? dirname(process.execPath) : undefined);
+/** Forms (양식, forms.ts): <exe folder>\forms on both the host PC and the relay (user decision 2026-12-22). */
+const formsDir = () => join(appExeDir() ?? process.cwd(), 'forms');
 /** Relay address chosen in the share panel (remembered for the next session). */
 const relayAddressFile = () => join(app.getPath('userData'), 'relay.json');
 const updateStateFile = () => join(app.getPath('userData'), 'update.json');
@@ -482,7 +489,7 @@ function showStart(): void {
 
 // ------------------------------------------------------------ host mode
 
-async function startHosting(opts: { doc?: string; resumeDir?: string; blankSavePath?: string }): Promise<void> {
+async function startHosting(opts: { doc?: string; resumeDir?: string; blankSavePath?: string; form?: { name: string; bytes: Uint8Array } }): Promise<void> {
   if (host) {
     hostWin?.show();
     hostWin?.focus();
@@ -513,7 +520,9 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
       docPath: opts.doc,
       docBytes,
       resumeDir: opts.resumeDir,
-      blank: opts.blankSavePath ? { template: BLANK_TEMPLATE, savePath: opts.blankSavePath } : undefined,
+      blank: opts.blankSavePath
+        ? { template: opts.form?.bytes ?? BLANK_TEMPLATE, savePath: opts.blankSavePath, ...(opts.form ? { form: opts.form.name } : {}) }
+        : undefined,
       sessionsRoot: sessionsRoot(),
       outputDir: settings.outputDir,
       editorDir: editorDir(),
@@ -532,6 +541,7 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
       onRelay: (state) => hostRelayChanged(state),
       onRelayAddress: (address) => rememberRelay(address),
       local: localDictionary(),
+      formsDir: formsDir(),
     });
   } catch (err) {
     host = null;
@@ -869,16 +879,17 @@ async function askHostUpdate(address: string, relayVersion: string): Promise<voi
  * Where a session started from a blank document is saved (HWPX, like every saved document).
  * Existing files are never chosen: nothing is overwritten.
  */
-async function chooseBlankSavePath(): Promise<string | null> {
+async function chooseBlankSavePath(form?: string): Promise<string | null> {
   const day = new Date();
   const ymd = `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}`;
   const dir = settings.outputDir ?? app.getPath('documents');
-  let suggestion = join(dir, `공동편집 문서_${ymd}.hwpx`);
-  for (let i = 2; existsSync(suggestion); i++) suggestion = join(dir, `공동편집 문서_${ymd} (${i}).hwpx`);
+  const stem = form ?? '공동편집 문서';
+  let suggestion = join(dir, `${stem}_${ymd}.hwpx`);
+  for (let i = 2; existsSync(suggestion); i++) suggestion = join(dir, `${stem}_${ymd} (${i}).hwpx`);
   for (;;) {
     const parent = startWin && !startWin.isDestroyed() ? startWin : undefined;
     const options: SaveDialogOptions = {
-      title: '빈 문서로 시작 — 저장할 위치와 이름',
+      title: form ? `양식으로 시작(${form}) — 저장할 위치와 이름` : '빈 문서로 시작 — 저장할 위치와 이름',
       defaultPath: suggestion,
       buttonLabel: '시작',
       filters: [{ name: '한글 문서(HWPX)', extensions: ['hwpx'] }],
@@ -904,6 +915,74 @@ async function startBlank(): Promise<boolean> {
   if (!path) return false;
   void startHosting({ blankSavePath: path });
   return true;
+}
+
+// ------------------------------------------------------------------ forms
+
+/** "양식으로 시작": a new document from this PC's form `id`, saved where the host chooses (like a blank one). */
+async function startFromForm(id: unknown): Promise<boolean> {
+  const form = readForm(formsDir(), id);
+  if (!form) {
+    await dialog.showMessageBox({ type: 'warning', title: 'rhwp 공동편집', message: '양식을 읽지 못했습니다.', detail: '양식 파일이 없거나 손상되었습니다. 양식 목록을 다시 열어 보세요.' });
+    return false;
+  }
+  const path = await chooseBlankSavePath(form.name);
+  if (!path) return false;
+  void startHosting({ blankSavePath: path, form: { name: form.name, bytes: form.bytes } });
+  return true;
+}
+
+/** The relay forms come from: the share panel's last relay, else rhwp-cowork.json "relay", else the default. */
+function formsRelay(): string | null {
+  return startRelay() ?? (settings.relayDefault || null);
+}
+
+const RELAY_FORMS_TIMEOUT_MS = 15_000;
+
+/** The relay's forms (download only, user decision 2026-12-22). */
+async function relayForms(): Promise<{ ok: true; relay: string; forms: FormInfo[] } | { ok: false; relay: string | null; error: string }> {
+  const relay = formsRelay();
+  const origin = relay ? relayOriginOf(relay) : null;
+  if (!relay || !origin) return { ok: false, relay, error: '중계 서버 주소가 없습니다. 공동편집 패널에서 중계 서버에 한 번 연결해 두세요.' };
+  try {
+    const res = await electronFetch(`${origin}/relay/forms`, { signal: AbortSignal.timeout(RELAY_FORMS_TIMEOUT_MS), redirect: 'error' });
+    if (res.status === 403) return { ok: false, relay, error: '이 PC는 중계 서버의 양식을 받을 수 없습니다(허용된 호스트 주소가 아님).' };
+    if (!res.ok) return { ok: false, relay, error: `중계 서버가 양식 목록을 주지 않았습니다(${res.status}). 중계 서버 버전을 확인하세요.` };
+    const body = (await res.json()) as { forms?: unknown };
+    const forms = (Array.isArray(body.forms) ? body.forms : []).filter(
+      (f): f is FormInfo => !!f && typeof f.id === 'string' && typeof f.name === 'string' && typeof f.size === 'number' && typeof f.createdAt === 'number',
+    );
+    return { ok: true, relay, forms };
+  } catch (err) {
+    return { ok: false, relay, error: `중계 서버(${relay})에 연결하지 못했습니다: ${(err as Error).message}` };
+  }
+}
+
+/** Take form `id` from the relay into this PC's forms folder (checked like every form file). */
+async function takeRelayForm(id: unknown): Promise<{ ok: boolean; error?: string; id?: string }> {
+  const relay = formsRelay();
+  const origin = relay ? relayOriginOf(relay) : null;
+  if (!origin || typeof id !== 'string' || id.length > 64) return { ok: false, error: '중계 서버 주소가 없습니다.' };
+  let text: string;
+  try {
+    const res = await electronFetch(`${origin}/relay/forms/${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(5 * 60_000), redirect: 'error' });
+    if (!res.ok) return { ok: false, error: `중계 서버가 양식을 주지 않았습니다(${res.status}).` };
+    text = await res.text();
+  } catch (err) {
+    return { ok: false, error: `양식을 받지 못했습니다: ${(err as Error).message}` };
+  }
+  const form = parseForm(text);
+  if (!form) return { ok: false, error: '받은 양식이 올바르지 않습니다(크기나 해시가 맞지 않음).' };
+  let r = saveForm(formsDir(), form.name, form.bytes, { createdAt: form.createdAt });
+  if (!r.ok && r.reason === 'exists') {
+    const parent = startWin && !startWin.isDestroyed() ? startWin : undefined;
+    const o: Electron.MessageBoxOptions = { type: 'question', title: 'rhwp 공동편집', message: `이 PC에 같은 이름의 양식(${form.name})이 있습니다. 중계 서버의 것으로 바꿀까요?`, buttons: ['바꾸기', '취소'], defaultId: 0, cancelId: 1 };
+    const { response } = parent ? await dialog.showMessageBox(parent, o) : await dialog.showMessageBox(o);
+    if (response !== 0) return { ok: false };
+    r = saveForm(formsDir(), form.name, form.bytes, { createdAt: form.createdAt, replace: true });
+  }
+  if (!r.ok) return { ok: false, error: r.reason === 'write' ? `양식 폴더(${formsDir()})에 쓰지 못했습니다: ${r.error ?? ''}` : '양식을 저장하지 못했습니다.' };
+  return { ok: true, id: r.id };
 }
 
 // ------------------------------------------------------ participant mode
@@ -1046,6 +1125,20 @@ function registerIpc(): void {
     if (!fromStartPage(e)) return false;
     return startBlank();
   });
+  ipcMain.handle('start:forms', (e) => (fromStartPage(e) ? { dir: formsDir(), forms: listForms(formsDir()) } : null));
+  ipcMain.handle('start:form', (e, id: unknown) => (fromStartPage(e) ? startFromForm(id) : false));
+  ipcMain.handle('start:relay-forms', (e) => (fromStartPage(e) ? relayForms() : null));
+  ipcMain.handle('start:relay-form', (e, id: unknown) => (fromStartPage(e) ? takeRelayForm(id) : { ok: false }));
+  ipcMain.handle('start:forms-folder', (e) => {
+    if (!fromStartPage(e)) return false;
+    try {
+      mkdirSync(formsDir(), { recursive: true });
+    } catch {
+      /* shown as not found below */
+    }
+    void shell.openPath(formsDir());
+    return true;
+  });
   ipcMain.handle('start:host', (e, doc: unknown) => {
     if (!fromStartPage(e) || typeof doc !== 'string' || !existsSync(doc)) return false;
     void startHosting({ doc });
@@ -1180,6 +1273,7 @@ async function runRelay(args: string[]): Promise<void> {
     maxSessionsPerHost: c.maxSessionsPerHost,
     llm,
     train,
+    formsDir: formsDir(), // forms offered to hosts (download only, user decision 2026-12-22)
     log,
   });
   try {

@@ -1064,21 +1064,27 @@ export class CoworkHub {
   async save(): Promise<{ path: string; seq: number }> {
     if (this.opts.flushTimeoutMs > 0) await this.flushEditors(); // nobody's last second of typing is left out
     if (this.lastSaved && !this.dirty) return { path: this.lastSaved.path, seq: this.lastSaved.seq };
-    const target = this.seqr.seq;
-    let bytes = this.baseBytes;
-    let seq = this.seqr.baseSeq;
-    if (seq !== target || this.doc.format !== SAVE_FORMAT) {
-      let r = await this.requestSnapshot(SAVE_FORMAT);
-      // A compaction snapshot that was already in flight may be older: ask again.
-      if (r.seq < target) r = await this.requestSnapshot(SAVE_FORMAT);
-      ({ bytes, seq } = r);
-    }
+    const { bytes, seq } = await this.exportCurrent();
     const ts = this.now();
     const path = this.store.saveWork(bytes);
     this.lastSaved = { path, seq, ts };
     this.savedSeq = seq;
     this.emit({ t: 'saved', path, seq });
     return { path, seq };
+  }
+
+  /** The current document as HWPX (SAVE_FORMAT), for "양식으로 저장" (forms.ts); written nowhere here. */
+  async exportHwpx(): Promise<Uint8Array> {
+    if (this.opts.flushTimeoutMs > 0) await this.flushEditors();
+    return (await this.exportCurrent()).bytes;
+  }
+
+  private async exportCurrent(): Promise<{ bytes: Uint8Array; seq: number }> {
+    const target = this.seqr.seq;
+    if (this.seqr.baseSeq === target && this.doc.format === SAVE_FORMAT) return { bytes: this.baseBytes, seq: target };
+    const r = await this.requestSnapshot(SAVE_FORMAT);
+    // A compaction snapshot that was already in flight may be older: ask again.
+    return r.seq < target ? this.requestSnapshot(SAVE_FORMAT) : r;
   }
 
   // ----------------------------------------------------------- checkpoint

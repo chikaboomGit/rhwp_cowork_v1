@@ -35,6 +35,7 @@ import {
   type ApiResult,
 } from '../../protocol/src/index.ts';
 import { safeEqual, type Participant } from './auth.ts';
+import { cleanFormName, saveForm } from './forms.ts';
 import type { CoworkHub, HubConn } from './hub.ts';
 import { listLanAddresses, primaryLanAddress } from './lan.ts';
 import { ServerChannel } from './secure-channel.ts';
@@ -82,6 +83,8 @@ export interface HttpOptions {
   /** Preferred LAN address for invite links. */
   lanAddress?: string;
   log?: (line: string) => void;
+  /** Folder for "양식으로 저장" (forms.ts); absent (or a DRM session): the host cannot save forms. */
+  formsDir?: string;
 }
 
 export const TYPES: Record<string, string> = {
@@ -493,6 +496,7 @@ export class CoworkHttp {
       dirty: this.hub.dirty,
       app: Boolean(this.opts.appExePath && existsSync(this.opts.appExePath)),
       relay: this.relay?.state() ?? null,
+      forms: Boolean(this.opts.formsDir),
     };
   }
 
@@ -554,6 +558,19 @@ export class CoworkHttp {
         } catch (err) {
           return json(res, 200, { ok: false, error: (err as Error).message });
         }
+      case 'form': {
+        // "양식으로 저장" (host only: this admin API; never for DRM documents, which get no formsDir)
+        if (!this.opts.formsDir) return json(res, 200, { ok: false, error: '이 세션에서는 양식으로 저장할 수 없습니다.' });
+        if (!cleanFormName(body.name)) return json(res, 200, { ok: false, error: '양식 이름을 입력하세요.' });
+        try {
+          const r = saveForm(this.opts.formsDir, body.name, await this.hub.exportHwpx(), { replace: body.replace === true });
+          if (r.ok) return json(res, 200, { ok: true, id: r.id, path: r.path });
+          if (r.reason === 'exists') return json(res, 200, { ok: false, exists: true, error: '같은 이름의 양식이 있습니다.' });
+          return json(res, 200, { ok: false, error: r.reason === 'size' ? '양식으로 저장할 수 없는 문서입니다(50MB 초과).' : `양식 파일을 쓰지 못했습니다: ${r.error ?? ''}` });
+        } catch (err) {
+          return json(res, 200, { ok: false, error: (err as Error).message });
+        }
+      }
       case 'checkpoint': {
         const host = this.hub.auth.all().find((p) => p.role === 'host');
         if (!host || !this.hub.isConnected(host.id)) return json(res, 200, { ok: false, error: '호스트 편집기가 연결되어 있지 않습니다.' });

@@ -4,11 +4,20 @@ body { margin: 0; display: flex; flex-direction: column; overflow: hidden; font:
 header { flex: none; display: flex; gap: 14px; align-items: center; padding: 18px 24px; background: #fff; border-bottom: 1px solid #e5e7eb; }
 header h1 { margin: 0; font-size: 20px; }
 header p { margin: 2px 0 0; color: #6b7280; }
-main { flex: 1; min-height: 0; padding: 16px 24px 8px; display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; }
-.left { display: grid; gap: 12px; align-content: start; }
-.card { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 14px 16px; }
+main { flex: 1; min-height: 0; padding: 16px 24px 8px; display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; }
+/* the four ways to start (left) and the chosen one's pane (right; its lists scroll inside it) */
+.modes { display: grid; gap: 8px; align-content: start; }
+.modes button { display: block; padding: 12px 14px; text-align: left; border-radius: 8px; background: #fff; border-color: #e5e7eb; }
+.modes button b { display: block; font-size: 14px; }
+.modes button span { display: block; color: #6b7280; font-size: 12px; }
+.modes button.on { border-color: #2563eb; background: #eff6ff; box-shadow: inset 3px 0 0 #2563eb; }
+.pane { min-height: 0; overflow-y: auto; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 14px 16px; }
+.pane[hidden] { display: none; }
 h2 { margin: 0 0 4px; font-size: 15px; }
-.card p { margin: 4px 0 8px; color: #374151; }
+h3 { margin: 16px 0 4px; font-size: 13px; }
+.pane p { margin: 4px 0 8px; color: #374151; }
+.pane .list { margin: 4px 0 8px; }
+#relay-box { margin-top: 12px; padding-top: 4px; border-top: 1px solid #f3f4f6; }
 .hint, .muted { color: #6b7280; font-size: 12px; }
 .error { color: #b91c1c; font-size: 12px; }
 button { font: inherit; padding: 6px 14px; border: 1px solid #d1d5db; border-radius: 5px; background: #fff; cursor: pointer; }
@@ -17,14 +26,10 @@ button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 form { display: flex; gap: 8px; }
 input { flex: 1; font: 13px monospace; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 5px; }
-/* right panel: the lists scroll inside it, the window itself never scrolls */
-.side { min-height: 0; overflow-y: auto; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 14px 12px; }
-#recover-card { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid #f3f4f6; }
-.side h2 { padding: 0 4px; }
-.side .hint { margin: 2px 4px 6px; }
 .list { list-style: none; margin: 0; padding: 0; }
 .list button { display: block; width: 100%; padding: 6px 8px; border: 0; border-radius: 5px; text-align: left; background: transparent; }
 .list button:hover { background: #eff6ff; }
+.list button:disabled { cursor: default; color: #9ca3af; background: transparent; }
 .list .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list .sub { display: block; color: #6b7280; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 footer { flex: none; padding: 0 24px 10px; color: #9ca3af; font-size: 11px; }

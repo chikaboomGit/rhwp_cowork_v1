@@ -2,7 +2,7 @@
 //
 //   npm run relay -- [--port 7800] [--session-port 7801] [--max-sessions 100] [--bind 0.0.0.0] [--allow-hosts ...]
 //        [--allow-clients ...] [--max-sessions-per-host 3] [--version-policy same]
-//        [--manifest-url=https://...] [--editor dir] [--join dir] [--app version]
+//        [--manifest-url=https://...] [--editor dir] [--join dir] [--app version] [--forms dir]
 //        [--vllm-url=http://h:8000 [--vllm-key k | env RHWP_VLLM_KEY] [--vllm-model m] [--train-db f]] [--relay-log-file f] [--relay-log-level debug]
 // Serves packages/client/dist and packages/join-page without a hash list (development run).
 
@@ -70,6 +70,7 @@ const relay = new RelayServer({
   allowClients: c.allowClients,
   llm,
   train,
+  formsDir: value('--forms') ? resolve(value('--forms')!) : undefined,
   source: c.manifestUrl ? new ManifestSource({ trust: { manifestUrl: c.manifestUrl, allowHttp: false }, fetchText: makeFetchText(fetch), log }) : undefined,
   log,
 });

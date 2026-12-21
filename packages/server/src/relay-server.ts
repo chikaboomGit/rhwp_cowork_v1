@@ -3,6 +3,7 @@
 //   port 7800             GET /tunnel (WebSocket)  a host registers and keeps its tunnel open
 //                         GET /relay/version        {app, exe}: the relay's version (update checks)
 //                         GET /relay/app            the relay's own exe (updates, "전용 프로그램 받기")
+//                         GET /relay/forms[/<id>]   forms (양식) for hosts: list, one form (forms.ts)
 //                         GET /, /join/..., /edit/... the download page and the relay's own files
 //   rooms /s/<room>/...   one per registered host (0.9.0: all sessions share the port; --session-port
 //                         moves them, and only them, to a port of their own)
@@ -89,6 +90,7 @@ import { manifestPath, verifyFiles, type Manifest, type ManifestRoots } from './
 import { EDITOR_CSP, JOIN_CSP, safeJoin, TYPES } from './http.ts';
 import type { LlmDone, LlmGateway } from './llm-gateway.ts';
 import type { CandidateScore, TrainStore } from './train-store.ts';
+import { encodeForm, listForms, readForm } from './forms.ts';
 import type { ManifestSource } from './manifest-source.ts';
 import { TunnelHandshake, type TunnelCipher } from './tunnel-cipher.ts';
 
@@ -139,6 +141,8 @@ export interface RelayServerOptions {
   llm?: LlmGateway | null;
   /** Training record of suggestion choices (--train-db; only with a model). */
   train?: TrainStore | null;
+  /** Forms offered to hosts (forms.ts; the relay exe's "forms" folder): listed and sent, never received. */
+  formsDir?: string;
   log?: (line: string) => void;
 }
 
@@ -1024,6 +1028,14 @@ export class RelayServer {
       if (route.t === 'join') return json(res, 200, { ok: false, reason: 'invalid-token' });
       if (route.t === 'edit-page') return redirect(res, `/s/${route.room}/`);
       return void this.serveOwn(res, 'join', 'index.html', JOIN_CSP, 'no-store');
+    }
+    if (route.t === 'forms' || route.t === 'form') {
+      // hosts only; each file is checked (size, hash, HWPX) and sent rebuilt, never as it lies on disk
+      if (this.banned(ip) || !ipAllowed(ip, o.allowHosts ?? [])) return send(res, 403, 'forbidden');
+      if (route.t === 'forms') return json(res, 200, { forms: o.formsDir ? listForms(o.formsDir) : [] });
+      const form = o.formsDir ? readForm(o.formsDir, route.id) : null;
+      if (!form) return send(res, 404, 'not found');
+      return send(res, 200, encodeForm(form.name, form.bytes, form.createdAt), 'application/json; charset=utf-8');
     }
     if (this.banned(ip) || !(ipAllowed(ip, o.allowClients ?? []) || ipAllowed(ip, o.allowHosts ?? []))) return send(res, 403, 'forbidden');
     switch (route.t) {

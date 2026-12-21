@@ -27,6 +27,7 @@ export { TrainStore, type TrainRow } from './train-store.ts';
 export { electronRefusesArgs, relayConfig, urlLikeArg, type RelayConfig } from './relay-config.ts';
 export { ManifestSource, makeFetchText, manifestUrlOf, type TrustConfig } from './manifest-source.ts';
 export { parseManifest, buildManifest, type Manifest } from './asset-manifest.ts';
+export { cleanFormName, encodeForm, listForms, parseForm, readForm, saveForm, MAX_FORM_BYTES, type Form, type FormInfo } from './forms.ts';
 
 export interface HostOptions {
   /** New session from this document ... */
@@ -43,7 +44,7 @@ export interface HostOptions {
    * `template` is rhwp's own blank document (kept in memory); "저장" writes `savePath` itself (HWPX),
    * which must not exist yet (nothing is ever overwritten).
    */
-  blank?: { template: Uint8Array; savePath: string };
+  blank?: { template: Uint8Array; savePath: string; /** A form (forms.ts) instead of rhwp's blank document: its name. */ form?: string };
   /** Root of the session directories (%LOCALAPPDATA%\rhwp-cowork\sessions). */
   sessionsRoot: string;
   /** Where the saved document and confirmed versions go (default: the document's folder). */
@@ -78,6 +79,8 @@ export interface HostOptions {
    * from the session unless the document was taken from Hangul (DRM).
    */
   local?: LocalSuggester | null;
+  /** Folder of the host's forms (forms.ts): "양식으로 저장" writes here (absent: no form saving). */
+  formsDir?: string;
 }
 
 export interface HostSession {
@@ -167,7 +170,7 @@ function openBlankSession(blank: NonNullable<HostOptions['blank']>, sessionsRoot
   const now = Date.now();
   const meta: SessionMeta = {
     id: newId(now),
-    doc: { name: basename(save), format: docFormatOf('blank.hwp', blank.template) },
+    doc: { name: basename(save), format: docFormatOf(blank.form ? `${blank.form}.hwpx` : 'blank.hwp', blank.template) },
     outputDir: dirname(save),
     workFile: basename(save),
     createdAt: now,
@@ -193,6 +196,7 @@ export async function startHost(opts: HostOptions): Promise<HostSession> {
     hostColor: opts.hostColor,
     lanAddress: opts.lanAddress,
     log: opts.log,
+    formsDir: session.meta.drm ? undefined : opts.formsDir, // never from DRM documents (user decision 2026-12-22)
   });
   hub.on((e) => {
     if (e.t === 'saved') opts.log?.(`saved ${e.path} (seq ${e.seq})`);

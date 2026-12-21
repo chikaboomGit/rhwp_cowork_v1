@@ -42,6 +42,12 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   host Ctrl+S, "저장하고 종료") and confirmed copies. DRM agents may encrypt them; they are opened again through the Hangul
   import. No JSON intermediate files are written any more (0.4.x ones still open, `saved-file.ts`). Autosave goes only to the
   session directory, which never holds raw HWP/HWPX (base64). "저장하지 않고 종료" (`hub.end({ save: false })`) deletes the session.
+- Forms (양식, 0.9.5, user decisions 2026-12-22, `packages/server/src/forms.ts`): the start screen has four modes (빈 문서,
+  양식, 이전 작업한 파일 = 문서 열기 + recent/recover, 협업 URL). Only the host saves a form (파일 menu [양식으로 저장…] via
+  `addMenuCommand`, share panel; admin `form`), from `Hub.exportHwpx()`, into `<exe dir>/forms/<name>.json` (format
+  `rhwp-cowork-form` v1: HWPX base64 + size + SHA-256): the one JSON file written on purpose, unencrypted, so never for DRM
+  sessions (`formsDir` not passed). Starting from a form works like "빈 문서로 시작" with the form's bytes. The relay offers
+  its exe folder's `forms` to `--allow-hosts` only (`/relay/forms[/<id>]`, checked and rebuilt by `encodeForm`), download only.
 - DRM-encrypted documents are taken from the Hangul program (`packages/desktop/src/hangul-import.ts`, rules from
   `docs/hwp_lesson_learn/README.md`): open with ShellExecute, attach through the ROT, `GetTextFile("HWP","")`; never COM Open(),
   Save/SaveAs, clipboard or temp document files, never click security dialogs; close only what it opened and left unmodified

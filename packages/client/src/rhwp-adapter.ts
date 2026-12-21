@@ -1240,6 +1240,28 @@ export function relabelShortcut(id: string, from: string, to: string): void {
   });
 }
 
+/**
+ * A command of ours in rhwp's menus, right after the item of `after` (e.g. 'file:save-as'). It is registered in
+ * rhwp's command registry, so the menu enables it (`enabled`) and dispatches it like its own items.
+ */
+export function addMenuCommand(def: { id: string; label: string; after: string; enabled: () => boolean; run: () => void }): void {
+  void studioReady.then((s) => {
+    s.dispatcher?.registry?.register?.({ id: def.id, label: def.label, canExecute: () => def.enabled(), execute: () => def.run() });
+    const anchor = document.querySelector(`.md-item[data-cmd="${def.after}"]`);
+    if (!anchor || document.querySelector(`.md-item[data-cmd="${def.id}"]`)) return;
+    const item = document.createElement('div');
+    item.className = 'md-item disabled';
+    item.dataset.cmd = def.id;
+    const icon = document.createElement('span');
+    icon.className = 'md-icon';
+    const label = document.createElement('span');
+    label.className = 'md-label';
+    label.textContent = def.label;
+    item.append(icon, label);
+    anchor.after(item);
+  });
+}
+
 /** 글자 모양 (Alt+L) attribute buttons by their tooltip (rhwp ui/char-shape-dialog.ts ATTR_ICONS, ko locale). */
 const CHAR_SHAPE_ATTR_TITLES: Record<string, string> = { superscript: '위 첨자', subscript: '아래 첨자' };
 

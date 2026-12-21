@@ -18,6 +18,8 @@ interface AdminState {
   dirty: boolean;
   /** Relay connection (docs/relay-server.md); status 'off' when not used. */
   relay: RelayInfo | null;
+  /** "양식으로 저장" is possible (the desktop host, not a DRM document). */
+  forms?: boolean;
 }
 
 interface RelayInfo {
@@ -105,6 +107,8 @@ export class SharePanel {
   private status: HTMLSpanElement;
   private open = false;
   private adminState: AdminState | null = null;
+  /** Name typed for "양식으로 저장" (kept across re-renders). */
+  private formName = '';
   private statusText = '연결 중…';
   /** "My name and colour" box: outside the panel body, which is rebuilt on every update. */
   private profileBox: HTMLElement | null = null;
@@ -137,6 +141,24 @@ export class SharePanel {
       if (this.isHost()) void this.refreshAdmin();
     }
     this.render();
+  }
+
+  /** The host's session state (also what the 파일 menu needs before the panel was ever opened). */
+  loadAdmin(): void {
+    if (this.isHost()) void this.refreshAdmin();
+  }
+
+  /** "양식으로 저장" is offered (host of a desktop session, not a DRM document): the 파일 menu item. */
+  canSaveForm(): boolean {
+    return this.isHost() && Boolean(this.adminState?.forms);
+  }
+
+  /** The 파일 menu's "양식으로 저장…": open the panel at the form name box. */
+  async showFormSave(): Promise<void> {
+    this.open = true;
+    if (this.isHost()) await this.refreshAdmin();
+    else this.render();
+    this.body.querySelector<HTMLInputElement>('.rc-form-name')?.focus();
   }
 
   setStatus(text: string): void {
@@ -474,7 +496,29 @@ export class SharePanel {
     });
     sec.append(h('div', { cls: 'rc-row' }, save, end));
     if (s.saved) sec.append(h('p', { cls: 'rc-muted' }, `마지막 저장: ${time(s.saved.ts)} — ${s.saved.path}`));
+    if (s.forms) sec.append(this.formRow());
     return sec;
+  }
+
+  /** "양식으로 저장": the current document becomes a form in this PC's forms folder (start screen "양식으로 시작"). */
+  private formRow(): HTMLElement {
+    const name = h('input', { type: 'text', cls: 'rc-form-name', placeholder: '양식 이름', maxLength: 60, value: this.formName });
+    name.addEventListener('input', () => (this.formName = name.value));
+    const btn = h('button', { type: 'button', textContent: '양식으로 저장', title: '지금 문서를 양식으로 저장합니다. 시작 화면의 [양식으로 시작]에서 새 문서를 만들 때 씁니다.' });
+    const saveForm = (replace: boolean): void =>
+      void this.act('form', { name: name.value, replace }, (r) => {
+        if (r.ok) {
+          this.formName = '';
+          toast(`양식으로 저장했습니다: ${String(r.path)}`);
+        } else if (r.exists && confirm(`같은 이름의 양식이 있습니다. 바꿀까요?\n${name.value.trim()}`)) {
+          saveForm(true);
+        }
+      });
+    btn.addEventListener('click', () => saveForm(false));
+    name.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) saveForm(false);
+    });
+    return h('div', { cls: 'rc-row' }, name, btn);
   }
 
   /** "다른 망(중계 서버)": address, connect / disconnect, status and the relay link. */

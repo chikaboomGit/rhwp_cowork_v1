@@ -22,6 +22,7 @@ import {
   documentMutations,
   documentTexts,
   exportDocumentBytes,
+  addMenuCommand,
   hideCommands,
   installMemoAuthor,
   installStudioHooks,
@@ -341,6 +342,8 @@ async function boot(): Promise<void> {
   highlights.onToggle = () => strip.invalidate();
   Object.assign((window as unknown as { __rhwpCowork: object }).__rhwpCowork, { highlights }); // tests
   const panel = new SharePanel(session, highlights);
+  // "양식으로 저장…" (host only, not for DRM documents; user decision 2026-12-22): names the form in the panel
+  addMenuCommand({ id: 'cowork:save-form', label: '양식으로 저장…', after: 'file:save-as', enabled: () => panel.canSaveForm(), run: () => void panel.showFormSave() });
   installZoomButtons(); // after the panel: it sits to the left of the [공동편집] chip
   const busy = new BusyDialog();
   installPasteProgress({
@@ -399,6 +402,7 @@ async function boot(): Promise<void> {
         window.rhwpCoworkShell?.setTitle?.(title);
         gates.onCaretMove();
         panel.render();
+        panel.loadAdmin(); // the host's 파일 menu needs it ("양식으로 저장…")
         void seedDictionary();
         break;
       }

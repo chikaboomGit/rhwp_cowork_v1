@@ -413,7 +413,9 @@ export type RelayRoute =
   | { t: 'join-file'; file: string } // GET /join/<file>
   | { t: 'edit'; file: string } // GET /edit/<file>: editor files (the page itself only inside a room)
   | { t: 'app' } // GET /download/app, /relay/app: the relay's own exe
-  | { t: 'version' }; // GET /relay/version
+  | { t: 'version' } // GET /relay/version
+  | { t: 'forms' } // GET /relay/forms: the relay's forms (양식), for hosts (download only, user decision 2026-12-22)
+  | { t: 'form'; id: string }; // GET /relay/forms/<id>: one of them
 
 /** The room of /s/<room>/... and the path after it ('/' for /s/<room>); null outside rooms. */
 export function roomPath(path: string): { room: string; rest: string } | null {
@@ -439,6 +441,16 @@ export function relayRoute(method: string, path: string): RelayRoute | null {
   if (path.startsWith('/edit/')) return { t: 'edit', file: path.slice('/edit/'.length) };
   if (path === '/download/app' || path === '/relay/app') return { t: 'app' };
   if (path === '/relay/version') return { t: 'version' };
+  if (path === '/relay/forms') return { t: 'forms' };
+  if (path.startsWith('/relay/forms/')) {
+    let id: string;
+    try {
+      id = decodeURIComponent(path.slice('/relay/forms/'.length));
+    } catch {
+      return null;
+    }
+    return id && id.length <= 64 && !/[\\/:*?"<>|\u0000-\u001f]/.test(id) && !id.startsWith('.') ? { t: 'form', id } : null;
+  }
   return null;
 }
 
