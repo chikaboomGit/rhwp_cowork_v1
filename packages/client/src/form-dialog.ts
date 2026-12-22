@@ -2,12 +2,41 @@
 // name over the editor and saves the current document as a form in this PC's forms folder (admin API `form`,
 // start screen "양식으로 시작"). It had a name box in the share panel before; it has its own menu now.
 
+import { fieldValue, kindInfo, parseFieldName, today } from './field-format.ts';
+
 /** The admin API's answer: ok + path, or exists (same name) / error. */
 export type FormSaveResult = Record<string, unknown>;
 
+/** What the form's named fields will get at "양식으로 시작" (today's values as the example). */
+function fieldsPreview(fields: Array<{ name: string }>): HTMLElement | null {
+  if (!fields.length) return null;
+  const box = document.createElement('div');
+  box.className = 'rc-form-fields';
+  const auto = fields.filter((f) => parseFieldName(f.name));
+  const typed = fields.filter((f) => !parseFieldName(f.name));
+  if (auto.length) {
+    const head = document.createElement('div');
+    head.textContent = `자동으로 채울 칸 ${auto.length}개 (오늘 기준 미리보기)`;
+    const list = document.createElement('ul');
+    for (const f of auto) {
+      const li = document.createElement('li');
+      const p = parseFieldName(f.name)!;
+      li.textContent = `${kindInfo(p.kind)!.label} → ${p.kind === '작성자' ? '(양식으로 시작한 사람 이름)' : fieldValue(f.name, today(), '')}`;
+      list.append(li);
+    }
+    box.append(head, list);
+  }
+  if (typed.length) {
+    const more = document.createElement('div');
+    more.textContent = `시작할 때 적을 칸: ${typed.map((f) => f.name).join(', ')}`;
+    box.append(more);
+  }
+  return box;
+}
+
 let open: (() => void) | null = null;
 
-export function showFormSaveDialog(save: (name: string, replace: boolean) => Promise<FormSaveResult>): void {
+export function showFormSaveDialog(save: (name: string, replace: boolean) => Promise<FormSaveResult>, fields: Array<{ name: string }> = []): void {
   open?.();
   const overlay = document.createElement('div');
   overlay.id = 'rc-form-save';
@@ -43,7 +72,8 @@ export function showFormSaveDialog(save: (name: string, replace: boolean) => Pro
   const buttons = document.createElement('div');
   buttons.className = 'rc-dialog-buttons';
   buttons.append(ok, cancel);
-  box.append(title, about, label, error, buttons);
+  const preview = fieldsPreview(fields);
+  box.append(title, about, label, ...(preview ? [preview] : []), error, buttons);
   overlay.append(box);
 
   const fail = (text: string) => {

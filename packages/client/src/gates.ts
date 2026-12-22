@@ -103,7 +103,7 @@ const REGION_SNAPSHOTS = new Set([
 
 /** Snapshot operations that change the document as a whole (page / section / styles / headers ...). */
 const DOC_SNAPSHOTS =
-  /^(applyHfTemplate|columnSettings|createHeaderFooter|createStyle|deleteHeaderFooter|deleteStyle|updateStyle|endnoteShape|pageBorder|pageHide|pageMargin|pageSetup|replaceAll|setColumnDef|document-agent:|plugin:)/;
+  /^(applyHfTemplate|columnSettings|createHeaderFooter|createStyle|deleteHeaderFooter|deleteStyle|updateStyle|endnoteShape|pageBorder|pageHide|pageMargin|pageSetup|replaceAll|setColumnDef|document-agent:|plugin:|cowork:)/;
 
 type Need =
   | { k: 'none' }

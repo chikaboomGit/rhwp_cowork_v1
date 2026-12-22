@@ -174,6 +174,7 @@ function openBlankSession(blank: NonNullable<HostOptions['blank']>, sessionsRoot
     outputDir: dirname(save),
     workFile: basename(save),
     createdAt: now,
+    ...(blank.form ? { form: blank.form } : {}),
   };
   DocStore.create(sessionsRoot, meta, blank.template);
   return DocStore.open(join(sessionsRoot, meta.id));

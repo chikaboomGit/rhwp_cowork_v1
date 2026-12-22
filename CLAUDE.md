@@ -44,8 +44,11 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   session directory, which never holds raw HWP/HWPX (base64). "저장하지 않고 종료" (`hub.end({ save: false })`) deletes the session.
 - Forms (양식, 0.9.5, user decisions 2026-12-22, `packages/server/src/forms.ts`): the start screen has four modes (빈 문서,
   양식, 이전 작업한 파일 = 문서 열기 + recent/recover, 협업 URL). The editor has a top-level 양식 menu (`addTopMenu`, built
-  before the studio boots: [필드 입력] = rhwp's `insert:field`, [양식으로 저장…] = `form-dialog.ts`). Only the host saves a
-  form (hidden for participants; admin `form`), from `Hub.exportHwpx()`, into `<exe dir>/forms/<name>.json` (format
+  before the studio boots: [필드 입력] = rhwp's `insert:field`, [양식으로 저장…] = `form-dialog.ts`). Named fields
+  `<kind>[:<format>]` (오늘, 이번주, 다음주, 지난주, 주차, 이번달, 작성자; `field-format.ts`, drop-downs `field-picker.ts`
+  in 필드 입력 / 누름틀 고치기 / 표/셀 속성) are filled once when a session starts from a form (`SessionMeta.form`,
+  "양식 채우기" `form-fill.ts`, admin `form/filled`; one snapshot edit `cowork:fill-fields`, `setFieldValueByName` class C,
+  first field of each name). Only the host saves a form (hidden for participants; admin `form`), from `Hub.exportHwpx()`, into `<exe dir>/forms/<name>.json` (format
   `rhwp-cowork-form` v1: HWPX base64 + size + SHA-256): the one JSON file written on purpose, unencrypted, so never for DRM
   sessions (`formsDir` not passed). Starting from a form works like "빈 문서로 시작" with the form's bytes. The relay offers
   its exe folder's `forms` to `--allow-hosts` only (`/relay/forms[/<id>]`, checked and rebuilt by `encodeForm`), download only.

@@ -32,6 +32,10 @@ export interface SessionMeta {
   endedAt?: number;
   /** The document was taken from Hangul (DRM): the host's word dictionary does not learn from it. */
   drm?: boolean;
+  /** Started from this form (forms.ts): the host's editor offers "양식 채우기" once (form-fill.ts). */
+  form?: string;
+  /** "양식 채우기" was answered (filled or skipped): not offered again, also after a reload or recovery. */
+  formFilled?: boolean;
 }
 
 export interface LoadedSession {
@@ -138,6 +142,11 @@ export class DocStore {
       }
     }
     return out.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  /** Writes meta.json again after a change of `meta` (formFilled). */
+  writeMeta(): void {
+    atomicWrite(join(this.dir, 'meta.json'), JSON.stringify(this.meta, null, 2));
   }
 
   /** The session ended normally: it is no longer offered for recovery. */

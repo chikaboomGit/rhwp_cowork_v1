@@ -4,6 +4,7 @@
 // 보기와 자동완성, and for the host 저장과 종료 (admin API, loopback only). "양식으로 저장" has its own menu
 // (양식, form-dialog.ts).
 
+import { admin } from './admin-api.ts';
 import { AUTHOR_COLORS, compareVersions, COMPLETE_MAX_PREFIX, COMPLETE_MAX_SUFFIX, type UserInfo } from '../../protocol/src/index.ts';
 import type { HighlightOverlay } from './overlays.ts';
 import { saveProfile } from './profile-store.ts';
@@ -81,16 +82,6 @@ function option(input: HTMLInputElement, label: string, note = ''): HTMLElement 
 function time(ts: number): string {
   const d = new Date(ts);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
-
-async function admin(path: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const res = await fetch(`/api/admin/${path}`, {
-    method: body ? 'POST' : 'GET',
-    credentials: 'same-origin',
-    headers: body ? { 'Content-Type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return (await res.json()) as Record<string, unknown>;
 }
 
 const ROLE: Record<string, string> = { host: '호스트', admin: '관리자', editor: '' };

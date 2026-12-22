@@ -17,6 +17,9 @@ import { ModalDialog } from '@/ui/dialog';
 import { MemoDialog } from '@/ui/memo-dialog';
 import { CharShapeDialog } from '@/ui/char-shape-dialog';
 import { SymbolsDialog } from '@/ui/symbols-dialog';
+import { FieldInsertDialog } from '@/ui/field-insert-dialog';
+import { FieldEditDialog } from '@/ui/field-edit-dialog';
+import { TableCellPropsDialog } from '@/ui/table-cell-props-dialog';
 import { MemoEditError, requireMemoSuccess } from '@/core/memo-editor';
 import {
   changedLocalFontNames,
@@ -1395,6 +1398,71 @@ function addSymbolBlocks(dlg: Any): Array<{ item: HTMLElement; start: number; en
     if (shown === b) item.click(); // the last block used was one of ours
   }
   return blocks;
+}
+
+/**
+ * Calls `attach` with the 필드 이름 box of 필드 입력 (insert:field), 누름틀 고치기 (field:edit) and 표/셀 속성 each
+ * time one opens, after rhwp has put the name in it (field-picker.ts: the "자동 채우기" drop-downs). Uses the
+ * dialogs' private members by name (nameInput, cellFieldNameInput): re-check them on rhwp upgrades.
+ */
+export function installFieldNamePicker(attach: (input: HTMLInputElement) => void): void {
+  const hook = (proto: Any, method: string, field: string) => {
+    const orig = proto[method];
+    if (typeof orig !== 'function') return;
+    proto[method] = function (this: Any, ...args: unknown[]) {
+      const r = orig.apply(this, args);
+      const input = this[field];
+      if (input instanceof HTMLInputElement && input.isConnected) attach(input);
+      return r;
+    };
+  };
+  hook(FieldInsertDialog.prototype, 'show', 'nameInput');
+  hook(FieldEditDialog.prototype, 'showWith', 'nameInput');
+  hook(TableCellPropsDialog.prototype, 'show', 'cellFieldNameInput');
+}
+
+/** Named fields (누름틀 and named table cells) in document order, one per name, with their current values. */
+export function documentFields(): Array<{ name: string; value: string }> {
+  const doc = mainDoc();
+  if (!doc) return [];
+  let list: Array<{ name?: unknown; value?: unknown }>;
+  try {
+    list = JSON.parse(String(doc.getFieldList()));
+  } catch {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: Array<{ name: string; value: string }> = [];
+  for (const f of Array.isArray(list) ? list : []) {
+    const name = typeof f.name === 'string' ? f.name : '';
+    if (!name.trim() || seen.has(name)) continue;
+    seen.add(name);
+    out.push({ name, value: typeof f.value === 'string' ? f.value : '' });
+  }
+  return out;
+}
+
+/**
+ * Sets fields by name (the first field of each name; rhwp has no "n-th" call) as one snapshot edit: one undo
+ * step, the document lock (gates.ts DOC_SNAPSHOTS "cowork:"), replayed by name on the other PCs (op-catalog).
+ */
+export function fillFields(values: Array<{ name: string; value: string }>): void {
+  if (!studio || !values.length) return;
+  const ih = studio.ih as Any;
+  ih.executeOperation({
+    kind: 'snapshot',
+    operationType: 'cowork:fill-fields',
+    operation: (wasm: Any) => {
+      for (const v of values) {
+        try {
+          wasm.setFieldValueByName(v.name, v.value);
+        } catch (err) {
+          console.warn(`[cowork] 양식 칸을 채우지 못했습니다: ${v.name}`, err);
+        }
+      }
+      return ih.getCursorPosition();
+    },
+  });
 }
 
 /** 글자 모양 (Alt+L) attribute buttons by their tooltip (rhwp ui/char-shape-dialog.ts ATTR_ICONS, ko locale). */

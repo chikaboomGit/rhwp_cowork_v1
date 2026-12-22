@@ -497,6 +497,8 @@ export class CoworkHttp {
       app: Boolean(this.opts.appExePath && existsSync(this.opts.appExePath)),
       relay: this.relay?.state() ?? null,
       forms: Boolean(this.opts.formsDir),
+      /** Started from a form whose "양식 채우기" is not answered yet (the host's editor asks once). */
+      formFill: this.hub.store.meta.form && !this.hub.store.meta.formFilled ? { form: this.hub.store.meta.form } : null,
     };
   }
 
@@ -571,6 +573,13 @@ export class CoworkHttp {
           return json(res, 200, { ok: false, error: (err as Error).message });
         }
       }
+      case 'form/filled':
+        // "양식 채우기" answered ([채우기] or [그대로 시작]): not asked again
+        if (this.hub.store.meta.form && !this.hub.store.meta.formFilled) {
+          this.hub.store.meta.formFilled = true;
+          this.hub.store.writeMeta();
+        }
+        return json(res, 200, { ok: true });
       case 'checkpoint': {
         const host = this.hub.auth.all().find((p) => p.role === 'host');
         if (!host || !this.hub.isConnected(host.id)) return json(res, 200, { ok: false, error: '호스트 편집기가 연결되어 있지 않습니다.' });

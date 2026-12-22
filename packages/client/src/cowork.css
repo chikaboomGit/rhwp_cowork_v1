@@ -610,8 +610,9 @@
   padding: 4px 18px;
 }
 
-/* 양식 > 양식으로 저장… (form-dialog.ts) */
-#rc-form-save {
+/* 양식 > 양식으로 저장… (form-dialog.ts), 양식 채우기 (form-fill.ts) */
+#rc-form-save,
+#rc-form-fill {
   position: fixed;
   inset: 0;
   z-index: 10001;
@@ -673,6 +674,100 @@
 
 .rc-dialog-buttons .rc-primary {
   margin: 0;
+}
+
+/* 양식으로 저장: what the named fields will get (form-dialog.ts) */
+.rc-form-fields {
+  margin: 10px 0 0;
+  padding: 6px 8px;
+  border: 1px solid #c7d2fe;
+  border-radius: 4px;
+  background: #eef2ff;
+  font-size: 12px;
+  color: #374151;
+}
+
+.rc-form-fields ul {
+  margin: 2px 0 4px;
+  padding-left: 18px;
+}
+
+/* 양식 채우기 (form-fill.ts) */
+.rc-fill-box {
+  width: min(520px, 94vw);
+}
+
+.rc-fill-base {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-weight: 600;
+}
+
+.rc-fill-base small {
+  font-weight: 400;
+  color: #6b7280;
+}
+
+.rc-fill-rows {
+  max-height: 50vh;
+  overflow: auto;
+  border-top: 1px solid #e5e7eb;
+}
+
+.rc-fill-row {
+  display: grid;
+  grid-template-columns: 170px 1fr;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid #f3f4f6;
+}
+
+.rc-fill-name small {
+  display: block;
+  font-size: 11px;
+  color: #9ca3af;
+  word-break: break-all;
+}
+
+.rc-fill-row input {
+  padding: 3px 6px;
+  font: inherit;
+}
+
+/* "자동 채우기" above the field name boxes (field-picker.ts) */
+.rc-autofill {
+  margin: 6px 0 8px;
+  padding: 6px 8px;
+  border: 1px solid #c7d2fe;
+  border-radius: 4px;
+  background: #eef2ff;
+  font-size: 12px;
+}
+
+.rc-autofill-title {
+  margin-bottom: 4px;
+  font-weight: 600;
+  color: #3730a3;
+}
+
+.rc-autofill-row {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  align-items: center;
+  gap: 6px;
+  margin: 3px 0;
+}
+
+.rc-autofill-row[hidden] {
+  display: none;
+}
+
+.rc-autofill select {
+  min-width: 0;
+  font: inherit;
 }
 
 /* zoom out / percentage / zoom in, left of the [공동편집] chip (its own control) */

@@ -28,6 +28,9 @@ import {
   installMemoAuthor,
   installStudioHooks,
   installSymbolsDialog,
+  installFieldNamePicker,
+  documentFields,
+  fillFields,
   memoList,
   detectInstalledFonts,
   installDigestOnInsecurePages,
@@ -46,6 +49,8 @@ import { cleanMemoName, memoAuthorName } from './memo-author.ts';
 import { runFormatCopy, runFormatPaste } from './format-copy.ts';
 import { autocompleteOn, SharePanel } from './share-panel.ts';
 import { showFormSaveDialog } from './form-dialog.ts';
+import { attachFieldPicker } from './field-picker.ts';
+import { offerFormFill } from './form-fill.ts';
 
 declare global {
   interface Window {
@@ -173,6 +178,8 @@ const autocomplete = new Autocomplete({
   caretTop: () => caretScreenRect()?.top ?? null,
   /** Tests: run an editor command as the menus and shortcuts do (true when it ran). */
   command: (id: string) => dispatchCommand(id),
+  /** Tests: the document's named fields and their values ("양식 채우기"). */
+  fieldList: () => documentFields(),
   /** Tests: the document's memos (author, text, reply). */
   memos: () => memoList(),
   /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
@@ -343,6 +350,7 @@ async function boot(): Promise<void> {
   });
   installDigestOnInsecurePages(); // before the studio loads installed font programs
   installSymbolsDialog(); // 문자표: the selected character's block, circled numbers, replace the selection
+  installFieldNamePicker(attachFieldPicker); // "자동 채우기" drop-downs above the field name boxes
   if (window.rhwpCoworkShell) await detectInstalledFonts(window.rhwpCoworkShell.fonts);
   // 양식 menu (user requests 2026-12-22): 필드 입력 (rhwp's command, also under 입력) and 양식으로 저장…;
   // before the studio boots, which binds the menu bar once
@@ -372,7 +380,7 @@ async function boot(): Promise<void> {
     id: FORM_SAVE_COMMAND,
     label: '양식으로 저장…',
     enabled: () => panel.canSaveForm(),
-    run: () => showFormSaveDialog((name, replace) => panel.saveForm(name, replace)),
+    run: () => showFormSaveDialog((name, replace) => panel.saveForm(name, replace), documentFields()),
   });
   // "문서 닫기" (Ctrl+F4, desktop app only; user decision 2026-12-22): end or leave the session, back to the start page
   const shell = window.rhwpCoworkShell;
@@ -438,6 +446,10 @@ async function boot(): Promise<void> {
         gates.onCaretMove();
         panel.render();
         panel.loadAdmin(); // the host's 양식 menu needs it ("양식으로 저장…")
+        // a session started from a form: the host fills its named fields once ("양식 채우기")
+        if (e.you.role === 'host') {
+          void offerFormFill({ fields: documentFields, fill: fillFields, author: () => session.you?.name ?? '' });
+        }
         void seedDictionary();
         break;
       }

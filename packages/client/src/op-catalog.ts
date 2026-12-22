@@ -120,6 +120,11 @@ export const CATALOG: Record<string, OpSpec> = {
   deleteBookmark: B('body', { r: 'struct' }),
   renameBookmark: B('body', { r: 'format' }),
   removeFieldAt: B('body', { r: 'struct', off: 2 }),
+  // field values by name ("양식 채우기", form-fill.ts): names are document content, so the call replays the same
+  // everywhere; the field may be anywhere (body, cell, text box), so it is a document-wide edit (one, at the start)
+  setFieldValueByName: C(),
+  // by id (nothing of ours calls it; whether ids match between PCs is not checked): document-wide too
+  setFieldValue: C(),
   insertMemo: B('body', { r: 'struct', off: 2 }),
   insertMemoByPath: B('body', { r: 'struct', off: 3 }),
   insertMemoReply: B('memo', { r: 'memo' }),
