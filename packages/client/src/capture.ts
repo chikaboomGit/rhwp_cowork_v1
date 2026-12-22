@@ -13,9 +13,11 @@ import {
   regionProbe,
   remapByText,
   rewriteRuns,
+  sectionEffects,
   splitEffect,
   touchedAddrs,
   type ArgBinding,
+  type BodyShape,
   type Effect,
   type Json,
   type OpClass,
@@ -302,20 +304,35 @@ function toCharOffset(doc: Any, a: ParaAddr, off: number, logical: boolean | und
   }
 }
 
-function bodyTexts(doc: Any): string[][] {
-  const out: string[][] = [];
+function bodyShape(doc: Any): BodyShape {
+  const out: BodyShape = { texts: [], ctrls: [] };
   const sections = Number(doc.getSectionCount());
   for (let s = 0; s < sections; s++) {
     const n = Number(doc.getParagraphCount(s));
-    const list: string[] = [];
-    for (let p = 0; p < n; p++) list.push(paraText(doc, { sec: s, path: [], para: p }));
-    out.push(list);
+    const texts: string[] = [];
+    const ctrls: number[] = [];
+    for (let p = 0; p < n; p++) {
+      const a = { sec: s, path: [], para: p };
+      texts.push(paraText(doc, a));
+      ctrls.push(ctrlPositions(doc, a)?.length ?? 0);
+    }
+    out.texts.push(texts);
+    out.ctrls.push(ctrls);
   }
   return out;
 }
 
 /** Structure deltas and authorship patches from a before / after comparison of body paragraphs. */
-function diffBody(pre: string[][], post: string[][]): Effect[] {
+function diffBody(preShape: BodyShape, postShape: BodyShape): Effect[] {
+  const pre = preShape.texts;
+  const post = postShape.texts;
+  if (pre.length !== post.length) {
+    // a section split in two or two merged (구역 나누기, 편집 용지 "새 구역으로", their undo)
+    const fx = sectionEffects(preShape, postShape);
+    if (fx) return fx;
+    console.warn(`[cowork] section count ${pre.length} -> ${post.length}: not a split or merge, authorship not moved`);
+    return [];
+  }
   const effects: Effect[] = [];
   for (let s = 0; s < Math.min(pre.length, post.length); s++) {
     const P = pre[s]!;
@@ -499,12 +516,12 @@ function begin(doc: Any, method: string, spec: OpSpec, callArgs: unknown[], auth
       };
     }
     case 'doc': {
-      const pre = bodyTexts(doc);
+      const pre = bodyShape(doc);
       return {
         step,
         finish: (r) => {
           setOut(r);
-          step.effects = diffBody(pre, bodyTexts(doc));
+          step.effects = diffBody(pre, bodyShape(doc));
         },
       };
     }

@@ -256,6 +256,10 @@ export const CATALOG: Record<string, OpSpec> = {
   removeBorderFillTails: H(),
 
   // ---- whole-document restores (undo of snapshot commands) and document settings
+  setPageDef: C(),
+  // sections split / merged: the 'doc' comparison works out the section delta (capture-rules sectionEffects)
+  splitSection: C({ at: 'body' }),
+  mergeSection: C(),
   restoreSnapshot: C({ inHandles: [0] }),
   restoreDeleteFragment: C({ inHandles: [0] }),
   restoreSectionRaw: C({ inHandles: [0] }),

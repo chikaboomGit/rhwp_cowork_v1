@@ -57,6 +57,14 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   as a `ViewSpot` (page index + position in the page at zoom 1; `viewSpot`/`scrollForSpot` in the adapter), at most every
   120 ms (hub drops < 40 ms), to everyone else, who glide it to their centre (300 ms ease-out, a jump first when farther
   than two screens; user request: smooth, need not be instant) and keep their own zoom; attendees scroll freely until the next move. Nothing is stored; newcomers get the presenter and the last spot after their welcome.
+- 편집 용지 per section (user decision 2026-12-23, `installPageSetupScope` in the adapter): F7 opens the caret's section (rhwp's
+  `file:page-setup` always opened section 0) and 적용 범위 is 현재 구역 / 문서 전체 / 새 구역으로 (rhwp ignored it). 새 구역으로
+  is one snapshot op (one undo step): `splitSection` at the caret, then `setPageDef` of the new section. `setPageDef`,
+  `splitSection` and `mergeSection` are class C; when the section count changes, `diffBody` asks `sectionEffects`
+  (`capture-rules.ts`) for a `SecDelta` (`{ t: 'sec' }`, `structure.ts`) plus the ctrl deltas of the moved SectionDef/ColumnDef
+  controls, so authorship, locks, carets and undo tracking follow the paragraphs into the new section (and back on undo).
+  A SecDelta against another SecDelta is a conflict (null); header/footer addresses (`HF_SEC_BASE`/`HF_SEC_STRIDE`, now in
+  `para-addr.ts`) move with their section.
 - DRM-encrypted documents are taken from the Hangul program (`packages/desktop/src/hangul-import.ts`, rules from
   `docs/hwp_lesson_learn/README.md`): open with ShellExecute, attach through the ROT, `GetTextFile("HWP","")`; never COM Open(),
   Save/SaveAs, clipboard or temp document files, never click security dialogs; close only what it opened and left unmodified

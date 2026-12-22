@@ -31,6 +31,8 @@ import {
   installSymbolsDialog,
   installFieldNamePicker,
   installPageSetupLayout,
+  installPageSetupScope,
+  pageSizes,
   documentFields,
   fillFields,
   memoList,
@@ -160,6 +162,8 @@ const autocomplete = new Autocomplete({
   canvasMetricStats,
   /** Tests: the spot at the centre of the screen (presenter mode). */
   viewSpot,
+  /** Tests: every page's section and size (편집 용지 새 구역으로). */
+  pages: () => pageSizes(),
   /** Caret paragraph and offset (and the body character format there), for tests. */
   caret() {
     const c = caretContext(0, 0);
@@ -358,6 +362,7 @@ async function boot(): Promise<void> {
   installSymbolsDialog(); // 문자표: the selected character's block, circled numbers, replace the selection
   installFieldNamePicker(attachFieldPicker); // "자동 채우기" drop-downs above the field name boxes
   installPageSetupLayout(arrangePageMargins); // 편집 용지 (F7): margins around a page preview, as in Hangul
+  installPageSetupScope(); // 편집 용지: the caret's section, 적용 범위 현재 구역 / 문서 전체 / 새 구역으로
   if (window.rhwpCoworkShell) await detectInstalledFonts(window.rhwpCoworkShell.fonts);
   // 양식 menu (user requests 2026-12-22): 필드 입력 (rhwp's command, also under 입력) and 양식으로 저장…;
   // before the studio boots, which binds the menu bar once

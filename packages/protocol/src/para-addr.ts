@@ -26,6 +26,13 @@ export interface ParaAddr extends ContainerAddr {
   para: number;
 }
 
+/**
+ * Header / footer paragraphs are filed under made-up section numbers from HF_SEC_BASE up:
+ * HF_SEC_BASE + section × HF_SEC_STRIDE + (0 header, 500 footer) + applyTo (rhwp-adapter.ts hfAddr).
+ */
+export const HF_SEC_BASE = 1_000_000;
+export const HF_SEC_STRIDE = 1000;
+
 export function bodyAddr(sec: number, para: number): ParaAddr {
   return { sec, path: [], para };
 }

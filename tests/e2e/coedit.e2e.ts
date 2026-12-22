@@ -821,6 +821,82 @@ async function emptyLineFontSizeChecks(h: Peer, peers: Peer[]): Promise<void> {
 }
 
 /**
+ * 편집 용지 (F7) 새 구역으로 (user report 2026-12-23): a landscape section from the caret's paragraph on, for
+ * everyone, authorship moved along with its paragraphs; F7 there opens that section; Ctrl+Z joins them again.
+ */
+async function sectionChecks(h: Peer, peers: Peer[]): Promise<void> {
+  type Entry = { addr: { sec: number; path: Array<{ para: number; ctrl: number; cell: number }>; para: number }; runs: unknown[] };
+  const pages = (p: Peer) => p.page.evaluate(() => (window as Any).__rhwpCowork.pages()) as Promise<Array<{ sec: number; w: number; h: number }>>;
+  const key = (list: Entry[]) => list.map((e) => JSON.stringify(e)).sort().join('\n');
+  const runsOf = async (p: Peer) => (await state(p)).runs as Entry[];
+  const dialogOpen = () => h.page.evaluate(() => Boolean(document.querySelector('.modal-overlay input[name="orient"]')));
+  // the start of the first paragraph after the first one that nobody else's caret holds (a held one is read-only here)
+  await focusDoc(h);
+  let c: Awaited<ReturnType<typeof caret>> = null;
+  for (let i = 0; i < 12 && !(c && c.addr.path.length === 0 && c.offset === 0); i++) {
+    await h.page.keyboard.press('ArrowDown');
+    await h.page.keyboard.press('Home');
+    c = await waitFor('caret paragraph free', () => caret(h), 1500).catch(() => null);
+  }
+  assert.ok(c, 'a free paragraph');
+  const first = (c.addr as unknown as { para: number }).para;
+  assert.ok(c.addr.path.length === 0 && c.offset === 0 && first > 0, `caret at the start of a body paragraph: ${JSON.stringify(c)}`);
+  await converge(peers);
+  const before = await pages(h);
+  assert.ok(before.every((pg) => pg.sec === 0 && pg.w < pg.h), `one portrait section: ${JSON.stringify(before)}`);
+  const runs0 = await runsOf(h);
+  const topOf = (e: Entry) => (e.addr.path.length ? e.addr.path[0]!.para : e.addr.para);
+  assert.ok(runs0.some((e) => e.addr.sec === 0 && topOf(e) >= first), 'authorship after the cut to follow');
+  // the paragraphs from the caret's on (and what is nested in them) become section 1
+  const moved = runs0.map((e) => {
+    if (e.addr.sec !== 0 || topOf(e) < first) return e;
+    const path = e.addr.path.map((s, i) => (i === 0 ? { ...s, para: s.para - first } : s));
+    return { addr: { sec: 1, path, para: e.addr.path.length ? e.addr.para : e.addr.para - first }, runs: e.runs };
+  });
+  await h.page.keyboard.press('F7');
+  await waitFor('편집 용지', dialogOpen);
+  await h.page.evaluate(() => {
+    const card = document.querySelector('.modal-overlay input[name="orient"][value="true"]')!.closest('label') as HTMLElement;
+    card.click();
+    const scope = [...document.querySelectorAll<HTMLSelectElement>('.modal-overlay select')].find((x) => [...x.options].some((o) => o.value === 'new-section'))!;
+    scope.value = 'new-section';
+    (document.querySelector('.modal-overlay .dialog-btn-primary') as HTMLElement).click();
+  });
+  await waitFor('a landscape section everywhere', async () => {
+    for (const p of peers) {
+      const pg = await pages(p);
+      if (!pg.some((x) => x.sec === 1) || !pg.every((x) => (x.sec === 0 ? x.w < x.h : x.sec === 1 && x.w > x.h))) return false;
+    }
+    return true;
+  });
+  await converge(peers);
+  const after = await pages(h);
+  for (const p of peers) assert.deepEqual(await pages(p), after, `${p.name}: same pages`);
+  for (const p of peers) assert.equal(key(await runsOf(p)), key(moved), `${p.name}: authorship moved with its paragraphs`);
+  // F7 in the new section opens it (rhwp's F7 always opened the first section)
+  assert.equal(((await caret(h))!.addr as unknown as { sec: number }).sec, 1, 'the caret is in the new section');
+  await h.page.keyboard.press('F7');
+  await waitFor('편집 용지 again', dialogOpen);
+  const shown = await h.page.evaluate(() => ({
+    landscape: (document.querySelector('.modal-overlay input[name="orient"][value="true"]') as HTMLInputElement).checked,
+    scope: [...document.querySelectorAll<HTMLSelectElement>('.modal-overlay select')].find((x) => [...x.options].some((o) => o.value === 'new-section'))?.value,
+  }));
+  assert.deepEqual(shown, { landscape: true, scope: 'section' }, 'F7 opens the caret\'s section');
+  await h.page.keyboard.press('Escape');
+  await waitFor('dialog closed', async () => !(await dialogOpen()));
+  // one undo step joins the sections again, authorship back where it was
+  await ctrlKey(h, 'KeyZ');
+  await waitFor('one portrait section again everywhere', async () => {
+    for (const p of peers) if (JSON.stringify(await pages(p)) !== JSON.stringify(before)) return false;
+    return true;
+  });
+  await converge(peers);
+  for (const p of peers) assert.equal(key(await runsOf(p)), key(runs0), `${p.name}: authorship back after undo`);
+  await ctrlKey(h, 'End'); // the next steps type at the end of the document
+  console.log(`✔ 편집 용지 새 구역으로: ${after.filter((x) => x.sec === 1).length} landscape page(s) after paragraph ${first} on ${peers.length} clients, authorship moved along; F7 there opened that section; Ctrl+Z joined them again`);
+}
+
+/**
  * No model: the host PC's word dictionary (docs/autocomplete.md 9) learns what is typed and
  * completes a word it has seen, after the document's own phrase (15), marked as a dictionary
  * suggestion; Tab puts it in for everyone.
@@ -1381,6 +1457,7 @@ async function main(): Promise<void> {
 
     await formatCopyChecks(h, peers);
     await emptyLineFontSizeChecks(h, peers);
+    await sectionChecks(h, peers);
 
     // autocomplete with the local test provider (docs/autocomplete.md, phase 1): a suggestion after a
     // pause, Tab puts it in through the typing path (shared, one undo step), Esc closes it, and nothing

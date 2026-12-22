@@ -51,6 +51,7 @@ function isDelta(x: unknown): boolean {
     return isObj(m) && isIdx(m.fromRel) && isIdx(m.ctrlFrom) && isIdx(m.toRel) && isIdx(m.ctrlTo);
   }
   if (x.t === 'ctrl') return isParaAddr(x.para) && isIdx(x.at) && isInt(x.delta) && x.delta !== 0;
+  if (x.t === 'sec') return isIdx(x.sec) && isIdx(x.first) && (x.delta === 1 || x.delta === -1);
   return false;
 }
 

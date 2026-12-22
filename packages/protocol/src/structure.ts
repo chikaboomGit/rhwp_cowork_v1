@@ -8,6 +8,8 @@
 import {
   cloneAddr,
   cloneContainer,
+  HF_SEC_BASE,
+  HF_SEC_STRIDE,
   indexInContainer,
   sameContainer,
   type ContainerAddr,
@@ -48,7 +50,22 @@ export interface CtrlDelta {
   delta: number;
 }
 
-export type StructureDelta = ParaDelta | CtrlDelta;
+/**
+ * Section split / merge (구역 나누기, 편집 용지 "새 구역으로", their undo).
+ * delta +1: body paragraphs `first`.. of section `sec` become the new section sec+1 (from paragraph 0);
+ *           later sections move up by one.
+ * delta -1: section sec+1 is appended to section `sec`, which had `first` body paragraphs (its paragraph
+ *           i becomes paragraph first+i); later sections move down by one.
+ * Header / footer addresses follow their section; those of a section merged away are gone.
+ */
+export interface SecDelta {
+  t: 'sec';
+  sec: number;
+  first: number;
+  delta: 1 | -1;
+}
+
+export type StructureDelta = ParaDelta | CtrlDelta | SecDelta;
 
 export interface ShiftResult {
   addr: ParaAddr;
@@ -133,7 +150,42 @@ function shiftThroughCtrl(a: ParaAddr, d: CtrlDelta): ShiftResult {
   return { addr: out, merged: false, gone: false };
 }
 
+function shiftThroughSec(a: ParaAddr, d: SecDelta): ShiftResult {
+  const out = cloneAddr(a);
+  if (a.sec >= HF_SEC_BASE) {
+    const sec = Math.floor((a.sec - HF_SEC_BASE) / HF_SEC_STRIDE);
+    if (d.delta > 0) {
+      if (sec > d.sec) out.sec += HF_SEC_STRIDE;
+    } else if (sec === d.sec + 1) {
+      return { addr: out, merged: false, gone: true };
+    } else if (sec > d.sec + 1) {
+      out.sec -= HF_SEC_STRIDE;
+    }
+    return { addr: out, merged: false, gone: false };
+  }
+  // body paragraphs, and everything nested in them, move with their body paragraph
+  const top = a.path.length ? a.path[0]!.para : a.para;
+  const setTop = (v: number) => {
+    if (a.path.length) out.path[0]!.para = v;
+    else out.para = v;
+  };
+  if (d.delta > 0) {
+    if (a.sec > d.sec) out.sec++;
+    else if (a.sec === d.sec && top >= d.first) {
+      out.sec++;
+      setTop(top - d.first);
+    }
+  } else if (a.sec === d.sec + 1) {
+    out.sec = d.sec;
+    setTop(top + d.first);
+  } else if (a.sec > d.sec + 1) {
+    out.sec--;
+  }
+  return { addr: out, merged: false, gone: false };
+}
+
 export function shiftAddr(a: ParaAddr, d: StructureDelta): ShiftResult {
+  if (d.t === 'sec') return shiftThroughSec(a, d);
   return d.t === 'para' ? shiftThroughPara(a, d) : shiftThroughCtrl(a, d);
 }
 
@@ -150,9 +202,10 @@ export function shiftAddrAll(a: ParaAddr, ds: readonly StructureDelta[]): ShiftR
 
 /** Shift only the path of a container (its own index list is not touched). */
 export function shiftContainer(c: ContainerAddr, d: StructureDelta): { container: ContainerAddr; gone: boolean } {
-  if (c.path.length === 0) return { container: c, gone: false };
+  if (c.path.length === 0 && d.t !== 'sec') return { container: c, gone: false };
   // Shift a probe paragraph inside the container and keep only its path.
-  // (Paragraph 0 is never removed or moved by a delta of the container itself.)
+  // (Paragraph 0 is never removed or moved by a delta of the container itself, and stays in its
+  // section when that section is split.)
   const probe: ParaAddr = { sec: c.sec, path: c.path.map((s) => ({ ...s })), para: 0 };
   const r = shiftAddr(probe, d);
   if (r.gone) return { container: c, gone: true };
@@ -175,8 +228,46 @@ function shiftAt(at: number, b: ParaDelta, aLater: boolean): number {
   return at - n;
 }
 
+function paraDelta(container: ContainerAddr, at: number, delta: number, move: ParaDelta['move']): ParaDelta {
+  const out: ParaDelta = { t: 'para', container: cloneContainer(container), at, delta };
+  if (move) out.move = { ...move };
+  return out;
+}
+
+/**
+ * Transforms with a section split / merge on either side. Those take the document lock, so this only
+ * runs on races; changes that cannot be placed give null (the caller rejects / resyncs).
+ */
+function transformWithSec(a: StructureDelta, b: StructureDelta): StructureDelta | null {
+  if (a.t === 'sec') {
+    if (b.t === 'sec') return null;
+    // paragraphs added to / removed from the body of section a.sec before its boundary move the boundary
+    if (b.t !== 'para' || b.container.path.length || b.container.sec !== a.sec) return { ...a };
+    if (a.delta < 0) return { ...a, first: a.first + b.delta };
+    if (b.delta > 0) return b.at < a.first ? { ...a, first: a.first + b.delta } : { ...a };
+    const n = -b.delta;
+    if (b.at + n < a.first) return { ...a, first: a.first - n };
+    return b.at >= a.first ? { ...a } : null;
+  }
+  if (b.t !== 'sec') throw new Error('transformWithSec without a section delta');
+  if (a.t === 'ctrl') {
+    const p = shiftAddr(a.para, b);
+    return p.gone ? null : { t: 'ctrl', para: p.addr, at: a.at, delta: a.delta };
+  }
+  if (a.container.path.length || a.container.sec >= HF_SEC_BASE) {
+    const c = shiftContainer(a.container, b);
+    return c.gone ? null : paraDelta(c.container, a.at, a.delta, a.move);
+  }
+  // body paragraphs: the whole change has to land in one section
+  const lo = shiftAddr({ sec: a.container.sec, path: [], para: a.at }, b);
+  const hi = shiftAddr({ sec: a.container.sec, path: [], para: a.at + Math.max(0, -a.delta) }, b);
+  if (lo.addr.sec !== hi.addr.sec) return null;
+  return paraDelta({ sec: lo.addr.sec, path: [] }, lo.addr.para, a.delta, a.move);
+}
+
 /** Transform delta `a` so it applies after delta `b` (both from the same state). */
 export function transformDelta(a: StructureDelta, b: StructureDelta, aLater: boolean): StructureDelta | null {
+  if (a.t === 'sec' || b.t === 'sec') return transformWithSec(a, b);
   if (a.t === 'para') {
     const c = shiftContainer(a.container, b);
     if (c.gone) return null;

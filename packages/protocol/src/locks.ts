@@ -100,6 +100,11 @@ function shiftTarget(t: LockTarget, d: StructureDelta): LockTarget | null {
       const lo = shiftAddr({ sec: t.container.sec, path: t.container.path, para: t.from }, d);
       const hi = shiftAddr({ sec: t.container.sec, path: t.container.path, para: t.to }, d);
       if (lo.gone || hi.gone) return null;
+      if (d.t === 'sec') {
+        // a section split / merge moves body ranges between sections; one cut in two is dropped
+        if (lo.addr.sec !== hi.addr.sec) return null;
+        return { t: 'range', container: { sec: lo.addr.sec, path: lo.addr.path }, from: lo.addr.para, to: hi.addr.para };
+      }
       return { t: 'range', container: c.container, from: lo.addr.para, to: Math.max(lo.addr.para, hi.addr.para) };
     }
   }

@@ -152,3 +152,84 @@ export function charLength(s: string): number {
   for (const _ of s) n++;
   return n;
 }
+
+/** Body paragraphs of every section: texts and control counts (section / column definitions included). */
+export interface BodyShape {
+  texts: string[][];
+  ctrls: number[][];
+}
+
+function sameTexts(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+/**
+ * Where `long` (one section more than `short`) has section s of `short` cut in two: `first` paragraphs stay,
+ * the rest is section s+1 of `long`; `joined` when the cut ran through paragraph first-1 (its two halves are
+ * paragraph first-1 of section s and paragraph 0 of section s+1 in `long`). Null when nothing else fits.
+ */
+function sectionCut(short: readonly string[][], long: readonly string[][]): { s: number; first: number; joined: boolean } | null {
+  const n = short.length;
+  if (long.length !== n + 1 || n === 0) return null;
+  let s = 0;
+  while (s < n - 1 && sameTexts(short[s]!, long[s]!)) s++;
+  for (let i = s + 1; i < n; i++) if (!sameTexts(short[i]!, long[i + 1]!)) return null;
+  const X = short[s]!;
+  const A = long[s]!;
+  const B = long[s + 1]!;
+  if (!A.length || !B.length) return null;
+  if (sameTexts(X, [...A, ...B])) return { s, first: A.length, joined: false };
+  const p = A.length - 1;
+  if (
+    X.length + 1 === A.length + B.length &&
+    sameTexts(X.slice(0, p), A.slice(0, p)) &&
+    X[p] === A[p]! + B[0]! &&
+    sameTexts(X.slice(p + 1), B.slice(1))
+  ) {
+    return { s, first: A.length, joined: true };
+  }
+  return null;
+}
+
+/**
+ * Effects of splitting a section in two or merging two neighbours (구역 나누기, 편집 용지 "새 구역으로" and
+ * their undo / redo), worked out from the body before and after: the paragraph split / merge where the caret
+ * was inside a paragraph, the section delta, and the section / column definitions rhwp puts into (or takes
+ * out of) the first paragraph of the later section. Null when the change is not of that form.
+ */
+export function sectionEffects(pre: BodyShape, post: BodyShape): Effect[] | null {
+  const ctrls = (b: BodyShape, s: number, p: number) => b.ctrls[s]?.[p] ?? 0;
+  const split = sectionCut(pre.texts, post.texts);
+  if (split) {
+    const { s, first, joined } = split;
+    const out: Effect[] = [];
+    let moved: number; // controls the new section's first paragraph had before
+    if (joined) {
+      const p = first - 1;
+      const k = ctrls(post, s, p);
+      out.push(splitEffect({ sec: s, path: [], para: p }, charLength(post.texts[s]![p]!), k));
+      moved = ctrls(pre, s, p) - k;
+    } else {
+      moved = ctrls(pre, s, first);
+    }
+    out.push({ t: 'struct', d: { t: 'sec', sec: s, first, delta: 1 } });
+    const added = ctrls(post, s + 1, 0) - moved;
+    if (added) out.push({ t: 'struct', d: { t: 'ctrl', para: { sec: s + 1, path: [], para: 0 }, at: 0, delta: added } });
+    return out;
+  }
+  const merge = sectionCut(post.texts, pre.texts);
+  if (merge) {
+    const { s, first, joined } = merge;
+    const out: Effect[] = [];
+    // definitions rhwp takes off the first paragraph of the later section
+    const kept = joined ? ctrls(post, s, first - 1) - ctrls(pre, s, first - 1) : ctrls(post, s, first);
+    const dropped = ctrls(pre, s + 1, 0) - kept;
+    if (dropped) out.push({ t: 'struct', d: { t: 'ctrl', para: { sec: s + 1, path: [], para: 0 }, at: 0, delta: -dropped } });
+    out.push({ t: 'struct', d: { t: 'sec', sec: s, first, delta: -1 } });
+    if (joined) {
+      out.push(mergeEffect({ sec: s, path: [], para: first }, charLength(pre.texts[s]![first - 1]!), ctrls(pre, s, first - 1)));
+    }
+    return out;
+  }
+  return null;
+}

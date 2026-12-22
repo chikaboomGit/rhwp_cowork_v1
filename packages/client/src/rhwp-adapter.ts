@@ -41,6 +41,8 @@ import {
   encodeRhwpPath,
   fromRhwpPath,
   headChars,
+  HF_SEC_BASE,
+  HF_SEC_STRIDE,
   tailChars,
   toRhwpPath,
   type ContainerAddr,
@@ -473,10 +475,10 @@ export function mainDoc(): Any | null {
 // ------------------------------------------------------------ addresses
 
 /** Pseudo sections for header / footer paragraph lists (rhwp addresses them by section + kind + applyTo). */
-export const HF_SEC_BASE = 1_000_000;
+export { HF_SEC_BASE };
 
 export function hfAddr(sec: number, isHeader: boolean, applyTo: number, para: number): ParaAddr {
-  return { sec: HF_SEC_BASE + sec * 1000 + (isHeader ? 0 : 500) + applyTo, path: [], para };
+  return { sec: HF_SEC_BASE + sec * HF_SEC_STRIDE + (isHeader ? 0 : 500) + applyTo, path: [], para };
 }
 
 export function isHfAddr(a: ParaAddr): boolean {
@@ -985,7 +987,12 @@ export function remapCaret(map: (a: ParaAddr) => ParaAddr | null): void {
     const a = map(positionToAddr(p));
     return a ? addrToPosition(a, p) : null;
   };
-  if (cur?.headerFooterMode && cur.headerFooterMode !== 'none') return; // hf paragraphs only move with hf edits
+  if (cur?.headerFooterMode && cur.headerFooterMode !== 'none') {
+    // hf paragraphs only move with hf edits, and with their section when sections are split or merged
+    const a = map(hfAddr(cur.hfSectionIdx, cur.headerFooterMode === 'header', cur.hfApplyTo, cur.hfParaIdx));
+    if (a && isHfAddr(a)) cur.hfSectionIdx = Math.floor((a.sec - HF_SEC_BASE) / HF_SEC_STRIDE);
+    return;
+  }
   const pos = move(ih.getCursorPosition());
   if (pos) {
     cur.position = pos;
@@ -1100,6 +1107,17 @@ export function pageCount(): number {
   } catch {
     return 0;
   }
+}
+
+/** Every page's section and size (px at zoom 1), for tests. */
+export function pageSizes(): Array<{ sec: number; w: number; h: number }> {
+  const doc = mainDoc();
+  const out: Array<{ sec: number; w: number; h: number }> = [];
+  for (let p = 0; p < pageCount(); p++) {
+    const i = parseMaybe(doc?.getPageInfo(p));
+    out.push({ sec: Number(i?.sectionIndex ?? -1), w: Number(i?.width), h: Number(i?.height) });
+  }
+  return out;
 }
 
 /** Body position as a comparable number (section-major). */
@@ -1544,6 +1562,107 @@ export function installPageSetupLayout(arrange: (parts: PageSetupParts) => (() =
     const r = origShow.apply(this, args);
     refreshers.get(this)?.();
     return r;
+  };
+}
+
+/** Section of the caret (body, cell, note, header / footer). */
+function caretSection(): number {
+  const a = caretAddr();
+  if (!a) return 0;
+  return isHfAddr(a) ? Math.floor((a.sec - HF_SEC_BASE) / HF_SEC_STRIDE) : a.sec;
+}
+
+/**
+ * Where "새 구역으로" cuts the section: at the caret in the body, else before the body paragraph holding
+ * the table / text box / note the caret is in; null in a header / footer.
+ */
+function sectionBreakPoint(): { sec: number; para: number; off: number } | null {
+  const a = caretAddr();
+  if (!studio || !a || isHfAddr(a)) return null;
+  if (a.path.length) return { sec: a.sec, para: a.path[0]!.para, off: 0 };
+  return { sec: a.sec, para: a.para, off: Number(studio.ih.getCursorPosition().charOffset) || 0 };
+}
+
+const PAGE_SCOPES: Array<[string, string]> = [['section', '현재 구역'], ['all', '문서 전체'], ['new-section', '새 구역으로']];
+
+/**
+ * 편집 용지 (F7) as in Hangul (user report 2026-12-23): it opens the caret's section (rhwp's F7 always opened
+ * the first one), and its 적용 범위 works: 현재 구역, 문서 전체, or 새 구역으로 (the section is cut at the caret
+ * and the new one gets the paper; how a landscape page goes into a portrait document). rhwp builds and checks
+ * the page definition ([설정] with its own warning on margins that leave no body); it is then applied here as
+ * one snapshot edit (one undo step, document lock: gates.ts DOC_SNAPSHOTS "pageSetup"). Uses the dialog's
+ * private members by name (sectionIdx, scopeSelect, wasm, services): re-check them on rhwp upgrades.
+ */
+export function installPageSetupScope(): void {
+  const P = PageSetupDialog.prototype as Any;
+  const origBody = P.createBody;
+  P.createBody = function (this: Any, ...args: unknown[]) {
+    const body = origBody.apply(this, args);
+    const sel = this.scopeSelect as HTMLSelectElement | undefined;
+    if (sel instanceof HTMLSelectElement) {
+      sel.replaceChildren(...PAGE_SCOPES.map(([value, text]) => new Option(text, value)));
+    }
+    return body;
+  };
+  const origShow = P.show;
+  P.show = function (this: Any, ...args: unknown[]) {
+    this.sectionIdx = caretSection();
+    const r = origShow.apply(this, args);
+    const sel = this.scopeSelect as HTMLSelectElement | undefined;
+    if (sel instanceof HTMLSelectElement) sel.value = Number(mainDoc()?.getSectionCount() ?? 1) > 1 ? 'section' : 'all';
+    return r;
+  };
+  const origConfirm = P.onConfirm;
+  P.onConfirm = function (this: Any, ...args: unknown[]): boolean {
+    const scope = String(this.scopeSelect?.value ?? 'section');
+    const { wasm, services } = this;
+    // rhwp's own [설정] with stand-ins: no router, so its fallback hands us the checked definition
+    let def: unknown = null;
+    this.wasm = {
+      setPageDef: (_sec: number, d: unknown) => {
+        def = d;
+        return { ok: false, pageCount: 0 };
+      },
+    };
+    this.services = undefined;
+    let ok: boolean;
+    try {
+      ok = origConfirm.apply(this, args);
+    } finally {
+      this.wasm = wasm;
+      this.services = services;
+    }
+    if (!ok) return false; // rhwp refused the values and said why
+    if (!def || !studio) {
+      console.warn('[cowork] 편집 용지: rhwp did not hand over the page definition, applied its own way');
+      return origConfirm.apply(this, args);
+    }
+    if (scope === 'new-section' && !sectionBreakPoint()) {
+      alert('머리말·꼬리말에서는 새 구역으로 나눌 수 없습니다. 본문에 커서를 두고 다시 하세요.');
+      return false;
+    }
+    const ih = studio.ih as Any;
+    ih.executeOperation({
+      kind: 'snapshot',
+      operationType: 'pageSetup',
+      operation: (bridge: Any) => {
+        if (scope === 'all') {
+          const n = Number(bridge.getSectionCount());
+          for (let s = 0; s < n; s++) bridge.setPageDef(s, def);
+          return ih.getCursorPosition();
+        }
+        if (scope === 'new-section') {
+          const at = sectionBreakPoint();
+          if (!at) throw new Error('새 구역으로 나눌 자리가 없습니다');
+          const r = JSON.parse(String(mainDoc().splitSection(at.sec, at.para, at.off))) as { section: number };
+          bridge.setPageDef(r.section, def);
+          return { sectionIndex: r.section, paragraphIndex: 0, charOffset: 0 };
+        }
+        bridge.setPageDef(caretSection(), def);
+        return ih.getCursorPosition();
+      },
+    });
+    return true;
   };
 }
 
