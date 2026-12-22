@@ -182,9 +182,12 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - Node 24+ is required. Unit tests: `npm test` (runs `node --test "tests/unit/**/*.test.ts"`).
 - Fetch upstream: `scripts/fetch-rhwp.sh` (build set) or `scripts/fetch-rhwp.sh --studio` (editor sources only).
   Windows: `powershell -ExecutionPolicy Bypass -File scripts\fetch-rhwp.ps1 [-Studio]`.
-- Exes built with the quick (no LTO) WASM are test builds and carry the version `<next>-dev` (user decision 2026-12-15):
-  `scripts/build-exe.sh --dev`, `build-exe.ps1 -Dev` (implied by `-DevWasm`); `scripts/dev-version.mjs` computes it and
-  electron-builder gets it via `-c.extraMetadata.version`, so the `package.json` files keep the release version.
+- Exes built with the quick (no LTO) WASM are test builds and carry the version `<next>-dev-build<YYYYMMDDHHMMSS>` (the build
+  PC's local time; user decisions 2026-12-15, 2026-12-23, from 0.9.6): `scripts/build-exe.sh --dev`, `build-exe.ps1 -Dev`
+  (implied by `-DevWasm`); `scripts/dev-version.mjs` computes it and electron-builder gets it via `-c.extraMetadata.version`,
+  so the `package.json` files keep the release version. Every test build is its own version (its own `release/<version>.json`,
+  and the relay's `same` policy needs hosts of that very build); `APP_VERSION_RE`/`compareVersions` (`relay.ts`) order test
+  builds of a version by build time, before the release (plain `-dev` of older builds still parses).
 - Windows exe without Docker: `powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 [-Wasm [-DevWasm]] [-Dev]`
   (needs Node 24, and for `-Wasm` rustup + `wasm-pack@0.15.0`; uses upstream's `scripts\wasm-pack-locked.ps1`).
   Keep the `.ps1` files ASCII only (Windows PowerShell 5.1 reads BOM-less scripts in the system code page) and pass

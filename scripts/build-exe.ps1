@@ -30,7 +30,7 @@ param(
     # With -Wasm: skip upstream's link-time optimisation (minutes instead of hours). Not for releases.
     # Implies -Dev.
     [switch]$DevWasm,
-    # Test build: the exe reports version "<next>-dev" (scripts\dev-version.mjs). Use it whenever
+    # Test build: the exe reports version "<next>-dev-build<YYYYMMDDHHMMSS>" (scripts\dev-version.mjs). Use it whenever
     # vendor\rhwp\pkg comes from a -DevWasm build.
     [switch]$Dev,
     # Trust server for manifests (docs/relay-server.md); '' builds without one.

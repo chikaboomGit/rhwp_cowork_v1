@@ -10,6 +10,7 @@ import WebSocket from 'ws';
 import {
   checkInviteBody,
   checkJoinBody,
+  APP_VERSION_RE,
   compareVersions,
   decodeTunnel,
   encodeTunnel,
@@ -99,6 +100,21 @@ test('relay wire rules: versions, ports, address ranges, routes, schemas', () =>
   assert.equal(compareVersions('0.7.2', '0.7.10'), -1);
   assert.equal(compareVersions('0.8.0', '0.7.9'), 1);
   assert.equal(compareVersions('0.7.1', '0.7.1'), 0);
+  // test builds since 0.9.6: "-dev-build<YYYYMMDDHHMMSS>", ordered by build time, before the release
+  const older = '0.9.6-dev-build20261223053305';
+  const newer = '0.9.6-dev-build20261223101500';
+  assert.equal(compareVersions(older, newer), -1);
+  assert.equal(compareVersions(newer, older), 1);
+  assert.equal(compareVersions(newer, newer), 0);
+  assert.equal(compareVersions(newer, '0.9.6'), -1);
+  assert.equal(compareVersions('0.9.6-dev', older), -1);
+  assert.equal(compareVersions(newer, '0.9.5'), 1);
+  assert.equal(compareVersions('0.9.7-dev-build20200101000000', newer), 1);
+  for (const v of ['0.9.6', '0.9.6-dev', older]) assert.ok(APP_VERSION_RE.test(v), v);
+  for (const v of ['0.9.6-dev-build2026122305330', '0.9.6-dev-build', '0.9.6-build20261223053305', '0.9.6-dev-build20261223053305x']) {
+    assert.ok(!APP_VERSION_RE.test(v), v);
+    assert.throws(() => compareVersions(v, '0.9.6'));
+  }
 
   assert.deepEqual(parsePortRange('7801-7899'), { from: 7801, to: 7899 });
   assert.deepEqual(parsePortRange('7801'), { from: 7801, to: 7801 });

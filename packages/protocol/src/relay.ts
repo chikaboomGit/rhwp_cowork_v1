@@ -153,19 +153,29 @@ export function parseTunnelHello(bytes: Uint8Array): Uint8Array | null {
 
 // ----------------------------------------------------------------- versions
 
-/** App versions the tunnel and the trust server accept: x.y.z or x.y.z-dev. */
-export const APP_VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,6}(-dev)?$/;
+/**
+ * App versions the tunnel and the trust server accept: x.y.z, x.y.z-dev (test builds before 0.9.6) or
+ * x.y.z-dev-buildYYYYMMDDHHMMSS (test builds since 0.9.6, user decision 2026-12-23).
+ */
+export const APP_VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,6}(-dev(-build\d{14})?)?$/;
 
-/** Compare app versions (semver with the single pre-release tag "-dev": 0.7.1-dev < 0.7.1 < 0.7.2). */
+/**
+ * Compare app versions: 0.7.1-dev < 0.7.1-dev-build<older> < 0.7.1-dev-build<newer> < 0.7.1 < 0.7.2
+ * (test builds of one version by their build time).
+ */
 export function compareVersions(a: string, b: string): number {
-  const pa = /^(\d+)\.(\d+)\.(\d+)(-dev)?$/.exec(a);
-  const pb = /^(\d+)\.(\d+)\.(\d+)(-dev)?$/.exec(b);
+  const re = /^(\d+)\.(\d+)\.(\d+)(-dev(?:-build(\d{14}))?)?$/;
+  const pa = re.exec(a);
+  const pb = re.exec(b);
   if (!pa || !pb) throw new Error(`not a version: ${pa ? b : a}`);
   for (let i = 1; i <= 3; i++) {
     const d = Number(pa[i]) - Number(pb[i]);
     if (d) return Math.sign(d);
   }
-  return (pa[4] ? 0 : 1) - (pb[4] ? 0 : 1);
+  const rank = (p: RegExpExecArray) => (p[4] ? (p[5] ?? '0') : '9'.repeat(15));
+  const ra = rank(pa);
+  const rb = rank(pb);
+  return ra === rb ? 0 : ra < rb ? -1 : 1;
 }
 
 // ------------------------------------------------------------------ cookies

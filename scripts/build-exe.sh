@@ -2,7 +2,7 @@
 # Build the single portable Windows exe (packages/desktop/release/rhwp-cowork.exe) on Linux.
 #   scripts/build-exe.sh            release: takes the release WASM of this rhwp and patch set from .cache/wasm
 #                                   (scripts/build-wasm.sh builds and keeps it) and stops when there is none
-#   scripts/build-exe.sh --dev      test build: version "<next>-dev" (scripts/dev-version.mjs), with whatever
+#   scripts/build-exe.sh --dev      test build: version "<next>-dev-build<YYYYMMDDHHMMSS>" (scripts/dev-version.mjs), with whatever
 #                                   vendor/rhwp/pkg holds (also the quick WASM, scripts/build-wasm.sh --quick)
 #   scripts/build-exe.sh [--dev] [--relay-default <host[:port]>] [--manifest-url <https://...>]
 #                                   override this build's organisation defaults ('' = none); the defaults
