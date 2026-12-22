@@ -1213,6 +1213,69 @@ export function onZoomChange(cb: (zoom: number) => void): void {
   getStudio().bus.on('zoom-changed', () => cb(viewZoom()));
 }
 
+/**
+ * Presenter mode: the spot at the centre of the editor's screen as page index + position in the page
+ * at zoom 1 (rhwp's document coordinates are the scroll container's: page offset + y × zoom).
+ */
+export function viewSpot(): { page: number; x: number; y: number } | null {
+  const box = document.getElementById('scroll-container');
+  if (!studio || !box || !pageCount()) return null;
+  try {
+    const vs = studio.canvas.getVirtualScroll();
+    const zoom = Number(studio.canvas.getViewportManager().getZoom()) || 1;
+    const cx = box.scrollLeft + box.clientWidth / 2;
+    const cy = box.scrollTop + box.clientHeight / 2;
+    const page = Number(vs.getPageAtPoint(cx, cy)) || 0;
+    const left = vs.getPageLeftResolved(page, box.scrollWidth);
+    return { page, x: Math.round(((cx - left) / zoom) * 10) / 10, y: Math.round(((cy - vs.getPageOffset(page)) / zoom) * 10) / 10 };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Presenter mode: the scroll position (scrollTop / scrollLeft of the editor) that brings `spot` to the
+ * centre of this PC's screen at its own zoom, clamped; null before a layout.
+ */
+export function scrollForSpot(spot: { page: number; x: number; y: number }): { top: number; left: number } | null {
+  const box = document.getElementById('scroll-container');
+  const pages = pageCount();
+  if (!studio || !box || !pages) return null;
+  try {
+    const vs = studio.canvas.getVirtualScroll();
+    const zoom = Number(studio.canvas.getViewportManager().getZoom()) || 1;
+    const page = Math.min(Math.max(0, spot.page), pages - 1);
+    const top = vs.getPageOffset(page) + spot.y * zoom - box.clientHeight / 2;
+    const left = vs.getPageLeftResolved(page, box.scrollWidth) + spot.x * zoom - box.clientWidth / 2;
+    const clamp = (v: number, max: number) => Math.round(Math.min(Math.max(0, v), Math.max(0, max)));
+    return { top: clamp(top, box.scrollHeight - box.clientHeight), left: clamp(left, box.scrollWidth - box.clientWidth) };
+  } catch {
+    return null;
+  }
+}
+
+/** The editor's scroll position and screen height (presenter mode glides from here). */
+export function viewScroll(): { top: number; left: number; height: number } | null {
+  const box = document.getElementById('scroll-container');
+  return box ? { top: box.scrollTop, left: box.scrollLeft, height: box.clientHeight } : null;
+}
+
+/** Scroll the editor through rhwp's viewport (it keeps its own copy of the position). */
+export function setViewScroll(top: number, left: number): void {
+  if (!studio) return;
+  const vm = studio.canvas.getViewportManager();
+  vm.setScrollTop(top);
+  vm.setScrollLeft(left);
+}
+
+/** `cb` runs when the editor's screen may show another part of the document (scroll, zoom, window size). */
+export function onViewMove(cb: () => void): void {
+  const s = getStudio();
+  for (const ev of ['zoom-changed', 'document-view-changed']) s.bus.on(ev, cb);
+  document.getElementById('scroll-container')?.addEventListener('scroll', cb, { passive: true });
+  window.addEventListener('resize', cb);
+}
+
 export function onCaretMove(cb: () => void): void {
   const s = getStudio();
   for (const ev of ['cursor-rect-updated', 'cursor-para-changed', 'table-object-selection-changed', 'picture-object-selection-changed', 'headerFooterModeChanged', 'footnoteModeChanged']) {

@@ -32,6 +32,7 @@ import {
   type SequencedBatch,
   type ServerMsg,
   type UserInfo,
+  type ViewSpot,
 } from '../../protocol/src/index.ts';
 import { Auth, newSecret, type Participant, type ProfileResult } from './auth.ts';
 import type { LocalSuggester } from './local-suggest.ts';
@@ -153,6 +154,8 @@ export class CoworkHub {
   /** Users appear in the record only as hash(salt, id): no names, not linkable across sessions. */
   private readonly trainSalt = newSecret(16);
   private completions = new Map<string, { id: string; cancel: () => void }>();
+  /** Presenter mode (0.9.5): who presents and where their screen is; ends when they leave. */
+  private presenter: { id: string; view?: ViewSpot; at: number } | null = null;
   private completionAt = new Map<string, number>();
   private freeze: FreezeState | null = null;
   /** Saves waiting for editors to send their held-back typing (flushEditors). */
@@ -394,6 +397,7 @@ export class CoworkHub {
       else if (this.freeze.waiting.delete(userId)) this.maybeFrozen();
     }
     if (this.snap && this.snap.provider === userId) this.nextProvider();
+    if (this.presenter?.id === userId) this.setPresenter(null);
     this.flushedBy(userId);
     if (hadLocks) this.broadcastLocks();
   }
@@ -436,6 +440,10 @@ export class CoworkHub {
     conn.sendBinary(encodeFrame({ kind: 'doc', id: 'base', seq: this.seqr.baseSeq }, this.baseBytes));
     if (this.llmShown !== 'off') this.sendTo(conn, this.llmMsg());
     if (this.trainShown.offered) this.sendTo(conn, { t: 'train', ...this.trainShown });
+    if (this.presenter) {
+      this.sendTo(conn, { t: 'presenter', id: this.presenter.id });
+      if (this.presenter.view && this.presenter.id !== p.id) this.sendTo(conn, { t: 'view', ...this.presenter.view });
+    }
   }
 
   private sendTo(conn: HubConn, msg: ServerMsg): void {
@@ -561,10 +569,40 @@ export class CoworkHub {
         if (this.auth.get(userId)?.role !== 'host') return;
         this.setTrainConsent(msg.on === true);
         return;
+      case 'present':
+        if (msg.on === true) this.setPresenter(userId);
+        else if (this.presenter?.id === userId) this.setPresenter(null);
+        return;
+      case 'view':
+        this.onView(userId, msg);
+        return;
       case 'ping':
         this.send(userId, { t: 'pong' });
         return;
     }
+  }
+
+  // -------------------------------------------------------- presenter mode
+
+  /** Anyone may take the presenter role; everyone hears who has it. */
+  private setPresenter(id: string | null): void {
+    if ((this.presenter?.id ?? null) === id) return;
+    this.presenter = id ? { id, at: 0 } : null;
+    this.broadcast({ t: 'presenter', id });
+  }
+
+  /** The presenter's screen moved: pass it on to everyone else (at most one every 40 ms). */
+  private onView(userId: string, msg: ViewSpot): void {
+    const p = this.presenter;
+    if (!p || p.id !== userId) return;
+    const { page, x, y } = msg;
+    if (!Number.isInteger(page) || page < 0 || page > 1e6) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 1e6 || Math.abs(y) > 1e6) return;
+    const now = Date.now();
+    if (now - p.at < 40) return;
+    p.at = now;
+    p.view = { page, x, y };
+    this.broadcast({ t: 'view', page, x, y }, userId);
   }
 
   // ---------------------------------------------------------- autocomplete

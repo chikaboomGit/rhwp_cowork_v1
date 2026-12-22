@@ -33,6 +33,7 @@ import {
   type ServerMsg,
   type Step,
   type UserInfo,
+  type ViewSpot,
   roomBase,
 } from '../../protocol/src/index.ts';
 import type { CompletionProvider, CompletionResult } from './autocomplete.ts';
@@ -71,7 +72,11 @@ export type SessionEvent =
   /** This person waits for the host's approval (before the document arrives). */
   | { t: 'waiting' }
   /** Host: the entry requests changed; `added`: names that newly asked. */
-  | { t: 'entries'; added: string[] };
+  | { t: 'entries'; added: string[] }
+  /** Presenter mode: the presenter changed (`session.presenter`). */
+  | { t: 'presenter' }
+  /** Presenter mode: the presenter's screen moved. */
+  | { t: 'view'; spot: ViewSpot };
 
 const utf8 = new TextEncoder();
 const utf8d = new TextDecoder();
@@ -118,6 +123,8 @@ export class CoworkSession {
   sync: ClientSync | null = null;
   frozenBy: string | null = null;
   settings = { idleLockMs: 60_000 };
+  /** Presenter mode: user id of the presenter, null when nobody presents (or offline). */
+  presenter: string | null = null;
 
   private ws: WebSocket | null = null;
   /** Encryption of the current connection, set once the server's hello arrived. */
@@ -188,6 +195,16 @@ export class CoworkSession {
   /** Host: allow or stop recording suggestion choices in this session. */
   setTrainConsent(on: boolean): void {
     this.send({ t: 'trainConsent', on });
+  }
+
+  /** Presenter mode: take the presenter role (`true`) or end my own (`false`). */
+  setPresenting(on: boolean): void {
+    if (this.online) this.send({ t: 'present', on });
+  }
+
+  /** Presenter mode: tell the others where my screen is (presenter only; the hub drops it otherwise). */
+  sendView(spot: ViewSpot): void {
+    if (this.online && this.presenter === this.you?.id) this.send({ t: 'view', ...spot });
   }
 
   /** LLM suggestions are on in this session (the user accepted the warning, docs/autocomplete.md 14). */
@@ -308,6 +325,10 @@ export class CoworkSession {
       this.channel = null;
       this.sync = null;
       this.dropCompletion(false);
+      if (this.presenter) {
+        this.presenter = null;
+        this.emit({ t: 'presenter' });
+      }
       if (this.train.offered) {
         this.train = { offered: false, on: false };
         this.emit({ t: 'train' });
@@ -587,6 +608,15 @@ export class CoworkSession {
         c.onEnd(msg.ok === true, msg.reason, final ? { final, local } : undefined);
         return;
       }
+      case 'presenter':
+        this.presenter = typeof msg.id === 'string' ? msg.id : null;
+        this.emit({ t: 'presenter' });
+        return;
+      case 'view':
+        if (Number.isInteger(msg.page) && Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
+          this.emit({ t: 'view', spot: { page: msg.page, x: msg.x, y: msg.y } });
+        }
+        return;
       case 'pong':
       case 'welcome':
         return;

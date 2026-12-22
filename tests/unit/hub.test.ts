@@ -608,3 +608,52 @@ test('profile changes reach everyone; people who left stay in the list until kic
     s.cleanup();
   }
 });
+
+test('presenter mode: anyone takes it, the view goes to the others, it ends by pressing again or leaving', async () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const lee = s.join('이영희');
+    // a view from someone who does not present is dropped
+    s.send(kim, { t: 'view', page: 1, x: 10, y: 20 });
+    assert.equal(lee.c.last('view'), undefined);
+
+    s.send(kim, { t: 'present', on: true });
+    for (const p of [s.host, kim, lee]) assert.equal(p.c.last('presenter')!.id, kim.p.id);
+    s.send(kim, { t: 'view', page: 2, x: 300, y: 450.5 });
+    assert.deepEqual(lee.c.last('view'), { t: 'view', page: 2, x: 300, y: 450.5 });
+    assert.deepEqual(s.host.c.last('view'), { t: 'view', page: 2, x: 300, y: 450.5 });
+    assert.equal(kim.c.last('view'), undefined, 'not back to the presenter');
+    // bad values are dropped; too soon after the last one too
+    await new Promise((r) => setTimeout(r, 50));
+    for (const bad of [{ page: -1, x: 0, y: 0 }, { page: 1.5, x: 0, y: 0 }, { page: 0, x: 1e9, y: 0 }, { page: 0, x: 0, y: 'a' }]) {
+      s.send(kim, { t: 'view', ...bad } as unknown as ClientMsg);
+    }
+    assert.equal(lee.c.all('view').length, 1);
+    s.send(kim, { t: 'view', page: 3, x: 1, y: 2 });
+    s.send(kim, { t: 'view', page: 4, x: 1, y: 2 });
+    assert.equal(lee.c.all('view').length, 2, 'the second within 40 ms is dropped');
+
+    // a newcomer hears who presents and where
+    const park = s.join('박지훈');
+    assert.equal(park.c.last('presenter')!.id, kim.p.id);
+    assert.deepEqual(park.c.last('view'), { t: 'view', page: 3, x: 1, y: 2 });
+
+    // someone else takes it; ending one's own only
+    s.send(lee, { t: 'present', on: true });
+    assert.equal(kim.c.last('presenter')!.id, lee.p.id);
+    s.send(kim, { t: 'present', on: false });
+    assert.equal(park.c.last('presenter')!.id, lee.p.id, 'only the presenter ends it');
+    s.send(lee, { t: 'present', on: false });
+    assert.equal(park.c.last('presenter')!.id, null);
+
+    // the presenter leaving ends it
+    s.send(park, { t: 'present', on: true });
+    s.hub.detach(park.p.id, park.c);
+    assert.equal(kim.c.last('presenter')!.id, null);
+    const again = s.join('정수진');
+    assert.equal(again.c.last('presenter'), undefined, 'nobody presents: nothing said');
+  } finally {
+    s.cleanup();
+  }
+});

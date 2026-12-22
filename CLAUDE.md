@@ -52,6 +52,11 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `rhwp-cowork-form` v1: HWPX base64 + size + SHA-256): the one JSON file written on purpose, unencrypted, so never for DRM
   sessions (`formsDir` not passed). Starting from a form works like "빈 문서로 시작" with the form's bytes. The relay offers
   its exe folder's `forms` to `--allow-hosts` only (`/relay/forms[/<id>]`, checked and rebuilt by `encodeForm`), download only.
+- Presenter mode (0.9.5, user decisions 2026-12-22, `presenter.ts`): a button above the [공동편집] chip. Anyone takes the
+  presenter role (`present`), pressing again or leaving ends it (`hub.setPresenter`); the presenter's screen centre goes out
+  as a `ViewSpot` (page index + position in the page at zoom 1; `viewSpot`/`scrollForSpot` in the adapter), at most every
+  120 ms (hub drops < 40 ms), to everyone else, who glide it to their centre (300 ms ease-out, a jump first when farther
+  than two screens; user request: smooth, need not be instant) and keep their own zoom; attendees scroll freely until the next move. Nothing is stored; newcomers get the presenter and the last spot after their welcome.
 - DRM-encrypted documents are taken from the Hangul program (`packages/desktop/src/hangul-import.ts`, rules from
   `docs/hwp_lesson_learn/README.md`): open with ShellExecute, attach through the ROT, `GetTextFile("HWP","")`; never COM Open(),
   Save/SaveAs, clipboard or temp document files, never click security dialogs; close only what it opened and left unmodified

@@ -74,7 +74,21 @@ export type ClientMsg =
   | ({ t: 'completeFeedback'; id: string } & CompletionFeedback)
   /** The host allows / stops recording suggestion choices for training in this session. */
   | { t: 'trainConsent'; on: boolean }
+  /** Presenter mode (0.9.5): `on` takes the presenter role (from whoever has it), `on: false` ends my own. */
+  | { t: 'present'; on: boolean }
+  /** The presenter's view moved: what is at the centre of the presenter's screen. */
+  | ({ t: 'view' } & ViewSpot)
   | { t: 'ping' };
+
+/**
+ * A spot of the document, the same on every PC whatever its zoom and window: page index and the
+ * position in that page in document pixels (zoom 1). Presenter mode keeps it at the screen centre.
+ */
+export interface ViewSpot {
+  page: number;
+  x: number;
+  y: number;
+}
 
 /** Where autocomplete answers come from (docs/autocomplete.md). */
 export type CompletionSource = 'model' | 'local' | 'off';
@@ -143,7 +157,11 @@ export type ServerMsg =
   /** To the host only: people waiting for approval, and whether approval is on. */
   | { t: 'entryRequests'; approval: boolean; list: EntryRequest[] }
   /** `denied`: the host refused the entry request; `expired`: nobody answered it in time. */
-  | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' | 'denied' | 'expired' };
+  | { t: 'bye'; reason: 'kicked' | 'session-ended' | 'replaced' | 'denied' | 'expired' }
+  /** Presenter mode: who presents now (null: nobody). Sent to everyone on change and after each welcome. */
+  | { t: 'presenter'; id: string | null }
+  /** The presenter's view (to everyone else; after the welcome too, when there is one). */
+  | ({ t: 'view' } & ViewSpot);
 
 /** Someone who opened the invite link and waits for the host (auth.ts, hub.admit). */
 export interface EntryRequest {

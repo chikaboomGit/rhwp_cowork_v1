@@ -984,3 +984,51 @@
   background: var(--color-accent-bg);
   color: var(--color-text);
 }
+
+/* presenter mode (presenter.ts): above the [공동편집] chip, the person's role in the meeting */
+#rc-present {
+  position: fixed;
+  right: 12px;
+  bottom: 72px;
+  z-index: 9998;
+  padding: 4px 12px;
+  border: 1px solid rgba(156, 163, 175, 0.6);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.55);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  color: #374151;
+  font: 13px/1.5 system-ui, 'Malgun Gothic', sans-serif;
+  cursor: pointer;
+  opacity: 0.7;
+  transition: opacity 0.15s, background-color 0.15s;
+  user-select: none;
+}
+
+#rc-present:hover:not(:disabled) {
+  opacity: 1;
+  background: #fff;
+}
+
+#rc-present:disabled {
+  cursor: default;
+}
+
+#rc-present small {
+  font: inherit;
+  color: #6b7280;
+}
+
+#rc-present[data-role='presenter'] {
+  opacity: 1;
+  border-color: #ea580c;
+  background: #ea580c;
+  color: #fff;
+  font-weight: 600;
+}
+
+#rc-present[data-role='attendee'] {
+  opacity: 1;
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+}

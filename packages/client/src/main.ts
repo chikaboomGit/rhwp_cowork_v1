@@ -10,6 +10,7 @@ import { Autocomplete, DummyProvider, type CompletionProvider } from './autocomp
 import { CLOSE_DOC_COMMAND, installHwpKeymap, setSuggestionKeys } from './hwp-keymap.ts';
 import { ChangeStrip, HighlightOverlay, LockOverlay } from './overlays.ts';
 import { installZoomButtons } from './zoom-buttons.ts';
+import { installPresenter } from './presenter.ts';
 import { RemoteApplier } from './remote-apply.ts';
 import {
   bodyCharProps,
@@ -42,6 +43,7 @@ import {
   studioReady,
   textarea,
   toast,
+  viewSpot,
 } from './rhwp-adapter.ts';
 import { CoworkSession, type EditorPort } from './session.ts';
 import { takeSessionKey } from './secure-channel.ts';
@@ -156,6 +158,8 @@ const autocomplete = new Autocomplete({
   },
   /** Canvas metric passes run and skipped (edits in a row share one pass). */
   canvasMetricStats,
+  /** Tests: the spot at the centre of the screen (presenter mode). */
+  viewSpot,
   /** Caret paragraph and offset (and the body character format there), for tests. */
   caret() {
     const c = caretContext(0, 0);
@@ -391,6 +395,7 @@ async function boot(): Promise<void> {
     addMenuCommand({ id: CLOSE_DOC_COMMAND, label: '문서 닫기', after: 'file:print', shortcut: 'Ctrl+F4', enabled: () => true, run: () => void shell.closeDocument?.() });
   }
   installZoomButtons(); // after the panel: it sits to the left of the [공동편집] chip
+  installPresenter(session); // presenter mode button, above the [공동편집] chip
   const busy = new BusyDialog();
   installPasteProgress({
     busy,

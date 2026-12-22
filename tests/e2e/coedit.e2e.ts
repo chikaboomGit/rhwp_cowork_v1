@@ -338,6 +338,65 @@ async function autocompleteChecks(h: Peer, peers: Peer[]): Promise<void> {
   console.log('✔ autocomplete: Ctrl+Space asks at once (also with automatic suggestions off)');
 }
 
+/** Presenter mode: Kim presents, the others follow Kim's screen; pressing again ends it. */
+async function presenterChecks(kim: Peer, peers: Peer[]): Promise<void> {
+  const others = peers.filter((p) => p !== kim);
+  const role = (p: Peer) => p.page.evaluate(() => document.getElementById('rc-present')?.dataset.role ?? '');
+  const spot = (p: Peer) => p.page.evaluate(() => (window as Any).__rhwpCowork.viewSpot()) as Promise<{ page: number; x: number; y: number } | null>;
+  const scrollTo = (p: Peer, frac: number) =>
+    p.page.evaluate((f: number) => {
+      const box = document.getElementById('scroll-container')!;
+      box.scrollTop = Math.round((box.scrollHeight - box.clientHeight) * f);
+    }, frac);
+  const same = (a: { page: number; y: number } | null, b: { page: number; y: number } | null) => Boolean(a && b && a.page === b.page && Math.abs(a.y - b.y) < 2);
+  // nothing (a progress dialog, a toast) may lie over the button when it is pressed
+  const press = async (p: Peer) => {
+    await waitFor(`${p.name}: presenter button uncovered`, () =>
+      p.page.evaluate(() => {
+        const b = document.getElementById('rc-present')!;
+        const r = b.getBoundingClientRect();
+        return !(b as HTMLButtonElement).disabled && b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      }),
+    ).catch(async (err) => {
+      console.error('  on the button:', await p.page.evaluate(() => {
+        const r = document.getElementById('rc-present')!.getBoundingClientRect();
+        return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.outerHTML.slice(0, 200);
+      }));
+      throw err;
+    });
+    await p.page.click('#rc-present');
+  };
+  await press(kim);
+  await waitFor('presenter and attendees', async () => (await role(kim)) === 'presenter' && (await Promise.all(others.map(role))).every((r) => r === 'attendee'));
+  const kimName = await kim.page.evaluate(() => {
+    const s = (window as Any).__rhwpCowork.session;
+    return s.users.find((u: Any) => u.id === s.you.id).name as string;
+  });
+  assert.equal(await others[0]!.page.evaluate(() => document.getElementById('rc-present')!.textContent ?? ''), `참석자 · ${kimName} 발표`);
+  for (const frac of [0.6, 0.25]) {
+    await scrollTo(kim, frac);
+    const want = await waitFor('presenter spot', async () => {
+      await sleep(150);
+      return spot(kim);
+    });
+    await waitFor(`attendees follow to ${JSON.stringify(want)}`, async () => (await Promise.all(others.map(spot))).every((s) => same(s, want)), 5000).catch(async (err) => {
+      console.error('  spots:', JSON.stringify(await Promise.all(peers.map(spot))));
+      throw err;
+    });
+  }
+  // an attendee may look elsewhere until the presenter moves again
+  await scrollTo(others[0]!, 0.9);
+  await sleep(400);
+  assert.ok(!same(await spot(others[0]!), await spot(kim)), 'attendee scrolled away freely');
+  await scrollTo(kim, 0.3);
+  await sleep(150);
+  const back = await spot(kim);
+  await waitFor('attendee brought back', async () => same(await spot(others[0]!), back), 5000);
+  await press(kim);
+  await waitFor('presenter mode ended', async () => (await Promise.all(peers.map(role))).every((r) => r === 'none'));
+  console.log(`✔ presenter mode: ${others.length} attendees followed the presenter's screen, scrolled away freely and came back; pressing again ended it`);
+}
+
 const caret = (p: Peer) =>
   p.page.evaluate(() => (window as Any).__rhwpCowork.caret()) as Promise<{ addr: { path: Array<{ cell: number }> }; offset: number; para: string; bold: boolean | null } | null>;
 
@@ -1372,6 +1431,7 @@ async function main(): Promise<void> {
       return [time(), time()];
     });
     console.log(`  phrase lookup after the paste: ${phraseMs[0]} ms reading the document again, ${phraseMs[1]} ms after`);
+    await presenterChecks(kim, peers);
 
     // a table through the menu command (structure op, replayed in place)
     await h.page.keyboard.down('Control');
