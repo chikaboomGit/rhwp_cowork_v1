@@ -7,7 +7,7 @@ import { BusyDialog, installPasteProgress, showRemoteBusy } from './busy.ts';
 import { flush, installCapture, localBlob, setCaptureSuspended } from './capture.ts';
 import { Gates } from './gates.ts';
 import { Autocomplete, DummyProvider, type CompletionProvider } from './autocomplete.ts';
-import { installHwpKeymap, setSuggestionKeys } from './hwp-keymap.ts';
+import { CLOSE_DOC_COMMAND, installHwpKeymap, setSuggestionKeys } from './hwp-keymap.ts';
 import { ChangeStrip, HighlightOverlay, LockOverlay } from './overlays.ts';
 import { installZoomButtons } from './zoom-buttons.ts';
 import { RemoteApplier } from './remote-apply.ts';
@@ -47,7 +47,15 @@ import { autocompleteOn, SharePanel } from './share-panel.ts';
 declare global {
   interface Window {
     /** Exposed by the desktop app's preload script. */
-    rhwpCoworkShell?: { version: string; setTitle?(title: string): void; onShellKey?(cb: (key: string) => void): void; fonts?: ShellFonts; profile?: ShellProfile };
+    rhwpCoworkShell?: {
+      version: string;
+      setTitle?(title: string): void;
+      onShellKey?(cb: (key: string) => void): void;
+      /** 파일 > 문서 닫기: back to the start page (the host is asked whether to save first). */
+      closeDocument?(): Promise<boolean>;
+      fonts?: ShellFonts;
+      profile?: ShellProfile;
+    };
   }
 }
 
@@ -344,6 +352,11 @@ async function boot(): Promise<void> {
   const panel = new SharePanel(session, highlights);
   // "양식으로 저장…" (host only, not for DRM documents; user decision 2026-12-22): names the form in the panel
   addMenuCommand({ id: 'cowork:save-form', label: '양식으로 저장…', after: 'file:save-as', enabled: () => panel.canSaveForm(), run: () => void panel.showFormSave() });
+  // "문서 닫기" (Ctrl+F4, desktop app only; user decision 2026-12-22): end or leave the session, back to the start page
+  const shell = window.rhwpCoworkShell;
+  if (shell?.closeDocument) {
+    addMenuCommand({ id: CLOSE_DOC_COMMAND, label: '문서 닫기', after: 'file:print', shortcut: 'Ctrl+F4', enabled: () => true, run: () => void shell.closeDocument?.() });
+  }
   installZoomButtons(); // after the panel: it sits to the left of the [공동편집] chip
   const busy = new BusyDialog();
   installPasteProgress({

@@ -1244,9 +1244,9 @@ export function relabelShortcut(id: string, from: string, to: string): void {
  * A command of ours in rhwp's menus, right after the item of `after` (e.g. 'file:save-as'). It is registered in
  * rhwp's command registry, so the menu enables it (`enabled`) and dispatches it like its own items.
  */
-export function addMenuCommand(def: { id: string; label: string; after: string; enabled: () => boolean; run: () => void }): void {
+export function addMenuCommand(def: { id: string; label: string; after: string; shortcut?: string; enabled: () => boolean; run: () => void }): void {
   void studioReady.then((s) => {
-    s.dispatcher?.registry?.register?.({ id: def.id, label: def.label, canExecute: () => def.enabled(), execute: () => def.run() });
+    s.dispatcher?.registry?.register?.({ id: def.id, label: def.label, shortcutLabel: def.shortcut, canExecute: () => def.enabled(), execute: () => def.run() });
     const anchor = document.querySelector(`.md-item[data-cmd="${def.after}"]`);
     if (!anchor || document.querySelector(`.md-item[data-cmd="${def.id}"]`)) return;
     const item = document.createElement('div');
@@ -1258,6 +1258,12 @@ export function addMenuCommand(def: { id: string; label: string; after: string; 
     label.className = 'md-label';
     label.textContent = def.label;
     item.append(icon, label);
+    if (def.shortcut) {
+      const keys = document.createElement('span');
+      keys.className = 'md-shortcut';
+      keys.textContent = def.shortcut;
+      item.append(keys);
+    }
     anchor.after(item);
   });
 }

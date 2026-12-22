@@ -58,8 +58,12 @@ export const HANCOM_CTRL_FKEYS: Record<string, { cmd: string; rhwpLabel: string;
   F10: { cmd: 'insert:symbols', rhwpLabel: 'Alt+F10', label: 'Ctrl+F10' },
 };
 
-function ctrlFKey(e: KeyboardEvent): string | null {
+/** 파일 > 문서 닫기 (Ctrl+F4 as in Hangul), registered by main.ts in the desktop app only. */
+export const CLOSE_DOC_COMMAND = 'cowork:close-doc';
+
+function ctrlFKey(e: KeyboardEvent, desktop: boolean): string | null {
   if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return null;
+  if (e.code === 'F4' && desktop) return CLOSE_DOC_COMMAND;
   return HANCOM_CTRL_FKEYS[e.code]?.cmd ?? null;
 }
 
@@ -153,7 +157,7 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
         else dispatchCommand(size);
         return;
       }
-      const fkey = ctrlFKey(e);
+      const fkey = ctrlFKey(e, opts.desktop);
       if (fkey) {
         e.preventDefault();
         e.stopImmediatePropagation();

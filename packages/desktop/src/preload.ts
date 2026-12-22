@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('rhwpCoworkShell', {
   ...(isStartPage
     ? {}
     : {
+        /** 파일 > 문서 닫기: end (host, after asking) or leave (participant) and go back to the start page. */
+        closeDocument: () => ipcRenderer.invoke('shell:close-doc'),
         /** Installed fonts, listed by the app (the page cannot use queryLocalFonts over http://<LAN address>). */
         fonts: {
           list: () => ipcRenderer.invoke('fonts:list'),

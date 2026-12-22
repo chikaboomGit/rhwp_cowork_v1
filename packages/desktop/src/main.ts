@@ -565,31 +565,42 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
   hostWin.on('close', (e) => {
     if (quitting || !host) return;
     e.preventDefault();
-    if (closeAsked) return;
-    closeAsked = true;
-    const dirty = host.hub.dirty;
-    void dialog
-      .showMessageBox(hostWin!, {
-        type: 'question',
-        title: 'rhwp 공동편집',
-        message: dirty ? '저장하지 않은 편집이 있습니다. 공동편집 창을 닫습니다.' : '공동편집 창을 닫습니다.',
-        detail: [
-          '세션을 끝내면 모든 참여자의 연결이 끊어집니다.',
-          `· 저장하고 종료: ${host.hub.store.meta.workFile ?? '원본 옆의 _공동편집.hwpx 파일'}에 저장합니다(원본은 바꾸지 않음).`,
-          '· 저장하지 않고 종료: 저장하지 않은 편집을 버립니다. 복구할 수 없습니다.',
-          '· 트레이로 계속 실행: 창만 닫고 다른 사람들은 계속 편집할 수 있습니다.',
-        ].join('\n'),
-        buttons: ['저장하고 종료', '저장하지 않고 종료', '트레이로 계속 실행', '취소'],
-        defaultId: 0,
-        cancelId: 3,
-      })
-      .then(({ response }) => {
-        closeAsked = false;
-        if (response === 0) void endHosting(true);
-        else if (response === 1) void endHosting(false);
-        else if (response === 2) toTray();
-      });
+    void askCloseHost(true);
   });
+}
+
+/**
+ * The host closes the document (window X, 파일 > 문서 닫기, Ctrl+F4): save or not, end the session and go back
+ * to the start page (user decision 2026-12-22); the program ends when the start page is closed. The window's X
+ * also offers the tray (the session goes on without the window).
+ */
+async function askCloseHost(offerTray: boolean): Promise<void> {
+  if (!host || !hostWin || closeAsked) return;
+  closeAsked = true;
+  const dirty = host.hub.dirty;
+  const buttons = ['저장하고 종료', '저장하지 않고 종료', ...(offerTray ? ['트레이로 계속 실행'] : []), '취소'];
+  let response: number;
+  try {
+    ({ response } = await dialog.showMessageBox(hostWin, {
+      type: 'question',
+      title: 'rhwp 공동편집',
+      message: dirty ? '저장하지 않은 편집이 있습니다. 공동편집을 끝내고 처음 화면으로 돌아갑니다.' : '공동편집을 끝내고 처음 화면으로 돌아갑니다.',
+      detail: [
+        '세션을 끝내면 모든 참여자의 연결이 끊어집니다.',
+        `· 저장하고 종료: ${host.hub.store.meta.workFile ?? '원본 옆의 _공동편집.hwpx 파일'}에 저장합니다(원본은 바꾸지 않음).`,
+        '· 저장하지 않고 종료: 저장하지 않은 편집을 버립니다. 복구할 수 없습니다.',
+        ...(offerTray ? ['· 트레이로 계속 실행: 창만 닫고 다른 사람들은 계속 편집할 수 있습니다.'] : []),
+      ].join('\n'),
+      buttons,
+      defaultId: 0,
+      cancelId: buttons.length - 1,
+    }));
+  } finally {
+    closeAsked = false;
+  }
+  if (response === 0) await endHosting(true);
+  else if (response === 1) await endHosting(false);
+  else if (offerTray && response === 2) toTray();
 }
 
 // --------------------------------------------- DRM documents via Hangul
@@ -764,7 +775,9 @@ async function endHosting(save: boolean): Promise<void> {
       .filter(Boolean)
       .join('\n'),
   });
-  win?.destroy();
+  // The editor window goes last: until the start page (or the new version) is up, it keeps the program from
+  // quitting (window-all-closed). A pending update is offered while it is still there.
+  win?.hide();
   if (result.path) shell.showItemInFolder(result.path);
   if (pendingUpdate) {
     const u = pendingUpdate;
@@ -772,6 +785,7 @@ async function endHosting(save: boolean): Promise<void> {
     if (await updateNow(u.origin, u.version, [])) return;
   }
   showStart();
+  win?.destroy();
 }
 
 // ------------------------------------------------- word dictionary (host)
@@ -1056,11 +1070,16 @@ function joinSession(url: string): void {
   });
 }
 
+/** Participant editor windows (파일 > 문서 닫기 closes them). */
+const joinWins = new Set<BrowserWindow>();
+
 function openJoin(url: string): void {
   remember({ kind: 'link', target: url, label: new URL(url).host });
   startWin?.close();
   const win = editorWindow(url, 'rhwp 공동편집');
+  joinWins.add(win);
   win.on('closed', () => {
+    joinWins.delete(win);
     if (!BrowserWindow.getAllWindows().length) showStart();
   });
 }
@@ -1156,6 +1175,14 @@ function registerIpc(): void {
     const url = joinUrlOf(link);
     if (!url) return false;
     joinSession(url);
+    return true;
+  });
+  // 파일 > 문서 닫기 (Ctrl+F4): the host is asked as for the window's X; a participant's window just closes
+  ipcMain.handle('shell:close-doc', (e) => {
+    const win = fromEditor(e);
+    if (win && win === hostWin) void askCloseHost(false);
+    else if (win && joinWins.has(win)) win.close();
+    else return false;
     return true;
   });
   ipcMain.handle('shell:title', (e, title: unknown) => {
@@ -1450,7 +1477,12 @@ async function boot(): Promise<void> {
     quitting = true;
   });
   app.on('window-all-closed', () => {
-    if (!host) app.quit();
+    // An editor window that closes on its way back to the start page opens it right after (endHosting, a
+    // participant's window): quit only when no window came back. Quitting at once left a program on its way
+    // out whose next editor window never showed (white when shown by a second start; user report 2026-12-22).
+    setImmediate(() => {
+      if (!host && !BrowserWindow.getAllWindows().length) app.quit();
+    });
   });
   app.on('will-quit', (e) => {
     if (host) {

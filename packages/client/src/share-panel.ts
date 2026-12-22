@@ -486,6 +486,12 @@ export class SharePanel {
     );
     const end = h('button', { type: 'button', textContent: '세션 종료' });
     end.addEventListener('click', () => {
+      // desktop app: the same question as 파일 > 문서 닫기, then back to the start page
+      const shell = window.rhwpCoworkShell;
+      if (shell?.closeDocument) {
+        void shell.closeDocument();
+        return;
+      }
       if (!confirm('공동편집을 끝낼까요? 모든 참여자의 연결이 끊어집니다.')) return;
       let save = true;
       if (s.dirty && !confirm(`저장하지 않은 편집이 있습니다. 한글 파일(.hwpx)로 저장할까요?\n[확인] 저장하고 종료  [취소] 저장하지 않고 종료`)) {
