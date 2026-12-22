@@ -49,6 +49,22 @@ const RELAY_REASONS: Record<string, string> = {
 
 const QR_NOTE = '이 코드에는 링크의 보안 키가 들어 있습니다. 참여할 사람에게만 보여 주세요.';
 
+/** The host PC's Windows Firewall (desktop app; FirewallInfo of packages/desktop/src/firewall.ts). */
+export interface FirewallInfo {
+  state: 'ok' | 'blocked' | 'missing' | 'public' | 'unknown';
+  title: string;
+  note: string;
+  canFix: boolean;
+}
+
+/** Exposed by the desktop app's preload script (answered for the host window only). */
+export interface ShellFirewall {
+  state(): Promise<FirewallInfo | null>;
+  fix(): Promise<{ ok: boolean; text: string; info: FirewallInfo | null } | null>;
+  copyGuide(): Promise<boolean>;
+  onState(cb: (info: FirewallInfo) => void): void;
+}
+
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> & { cls?: string } = {}, ...kids: Array<Node | string>): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
   const { cls, ...rest } = props;
@@ -117,6 +133,9 @@ export class SharePanel {
   private statusText = '연결 중…';
   /** "My name and colour" box: outside the panel body, which is rebuilt on every update. */
   private profileBox: HTMLElement | null = null;
+  /** Windows Firewall of the host PC (desktop host only); [허용 설정] running. */
+  private firewall: FirewallInfo | null = null;
+  private firewallBusy = false;
 
   constructor(session: CoworkSession, highlights: HighlightOverlay) {
     this.session = session;
@@ -136,6 +155,21 @@ export class SharePanel {
     window.setInterval(() => {
       if (this.open && this.isHost()) void this.refreshAdmin();
     }, 15_000);
+    // the host PC's Windows Firewall (desktop app): a warning in 같은 망 until LAN participants can get in
+    const fw = window.rhwpCoworkShell?.firewall;
+    if (fw) {
+      fw.onState((info) => {
+        this.firewall = info;
+        this.render();
+      });
+      void fw
+        .state()
+        .then((info) => {
+          if (info) this.firewall = info;
+          this.render();
+        })
+        .catch(() => undefined);
+    }
     this.render();
   }
 
@@ -455,6 +489,7 @@ export class SharePanel {
       sel.addEventListener('change', () => void this.act('lan', { address: sel.value }));
       direct.append(h('label', { cls: 'rc-row' }, '주소 ', sel));
     }
+    if (this.firewall && this.firewall.state !== 'ok') direct.append(this.firewallBox(this.firewall));
     sec.append(direct);
 
     const relay = this.relaySection(s);
@@ -487,6 +522,44 @@ export class SharePanel {
       ),
     );
     return sec;
+  }
+
+  /** Windows Firewall in the way of the direct link (desktop host): what it means, [허용 설정], [안내 복사]. */
+  private firewallBox(fw: FirewallInfo): HTMLElement {
+    const box = h('div', { cls: `rc-fw${fw.state === 'unknown' ? ' rc-fw-soft' : ''}` }, h('strong', {}, fw.title), h('p', {}, fw.note));
+    const row = h('div', { cls: 'rc-row' });
+    if (fw.canFix) {
+      const fix = h('button', { type: 'button', textContent: this.firewallBusy ? '허용 설정 중…' : '허용 설정', disabled: this.firewallBusy });
+      fix.title = 'Windows 방화벽에 이 프로그램을 허용합니다(관리자 승인 필요)';
+      fix.addEventListener('click', () => void this.fixFirewall());
+      row.append(fix);
+    }
+    const copy = h('button', { type: 'button', textContent: '안내 복사', title: '전산 담당자에게 보낼 안내(프로그램 경로와 명령)를 복사합니다' });
+    copy.addEventListener('click', () => {
+      void window.rhwpCoworkShell?.firewall?.copyGuide().then((ok) => {
+        if (ok) toast('전산 담당자에게 보낼 안내를 복사했습니다.');
+      });
+    });
+    row.append(copy);
+    box.append(row);
+    return box;
+  }
+
+  private async fixFirewall(): Promise<void> {
+    const fw = window.rhwpCoworkShell?.firewall;
+    if (!fw || this.firewallBusy) return;
+    this.firewallBusy = true;
+    this.render();
+    try {
+      const r = await fw.fix();
+      if (r?.info) this.firewall = r.info;
+      if (r) toast(r.text);
+    } catch {
+      toast('방화벽 허용을 하지 못했습니다.');
+    } finally {
+      this.firewallBusy = false;
+      this.render();
+    }
   }
 
   /** 저장과 종료 (host): save to the Hangul file, end the session. */

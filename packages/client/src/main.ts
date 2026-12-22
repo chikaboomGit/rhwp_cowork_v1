@@ -52,7 +52,7 @@ import { takeSessionKey } from './secure-channel.ts';
 import { loadSavedProfile, saveProfile, type ShellProfile } from './profile-store.ts';
 import { cleanMemoName, memoAuthorName } from './memo-author.ts';
 import { runFormatCopy, runFormatPaste } from './format-copy.ts';
-import { autocompleteOn, SharePanel } from './share-panel.ts';
+import { autocompleteOn, SharePanel, type ShellFirewall } from './share-panel.ts';
 import { showFormSaveDialog } from './form-dialog.ts';
 import { attachFieldPicker } from './field-picker.ts';
 import { arrangePageMargins } from './page-margins.ts';
@@ -69,6 +69,8 @@ declare global {
       closeDocument?(): Promise<boolean>;
       fonts?: ShellFonts;
       profile?: ShellProfile;
+      /** Windows Firewall warning (host window of the desktop app). */
+      firewall?: ShellFirewall;
     };
   }
 }

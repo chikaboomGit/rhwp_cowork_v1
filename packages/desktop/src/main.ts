@@ -8,7 +8,7 @@
 //   rhwp-cowork.exe --new                start from a blank document (asks where to save it, .hwpx)
 //   rhwp-cowork.exe rhwp-cowork://join?u=http%3A%2F%2F192.168.0.10%3A7700%2Fj%2F...
 //   rhwp-cowork.exe http://192.168.0.10:7700/j/<token>
-//   rhwp-cowork.exe --firewall           add an inbound firewall rule (run as administrator)
+//   rhwp-cowork.exe --firewall           allow this user's unpacked exe in Windows Firewall (asks for administrator approval)
 //   rhwp-cowork.exe --hangul-check 문서.hwp
 //                                        check the Hangul import of a DRM document step by step (report only)
 //   rhwp-cowork.exe --relay [--port 7800] [--session-port 7801] [--max-sessions 100] ...
@@ -17,7 +17,7 @@
 //   rhwp-cowork.exe --check-trust        fetch this version's manifest from the trust server and report
 //   ... --after-update <pid>             started by an update: wait for the old program to end first
 
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import {
@@ -80,6 +80,17 @@ import { joinUrlOf, PROTOCOL } from './links.ts';
 import { fontFile, fontNames, listFonts } from './fonts.ts';
 import { loadProfile, saveProfile } from './profile.ts';
 import { headKind, hexHead, importViaHangul, KNOWN_DRM_POPUP, leftOpenReason, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
+import {
+  checkFirewall,
+  firewallDialog,
+  firewallGuide,
+  firewallInfo,
+  firewallVerdict,
+  fixFirewall,
+  fixMessage,
+  type FirewallInfo,
+  type FirewallState,
+} from './firewall.ts';
 // rhwp's own blank document (what rhwp-studio's "new document" uses), bundled into main.cjs:
 // no .hwp file is unpacked to disk, where a DRM agent could encrypt it.
 import BLANK_TEMPLATE from '../../../vendor/rhwp/saved/blank2010.hwp';
@@ -567,6 +578,7 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
     e.preventDefault();
     void askCloseHost(true);
   });
+  watchFirewall(); // LAN participants need an inbound allow rule (firewall.ts)
 }
 
 /**
@@ -759,6 +771,7 @@ async function endHosting(save: boolean): Promise<void> {
   }
   await h.close();
   host = null;
+  stopFirewall();
   tray?.destroy();
   tray = null;
   const win = hostWin;
@@ -1086,21 +1099,115 @@ function openJoin(url: string): void {
 
 // ---------------------------------------------------------- firewall
 
-function addFirewallRule(): number {
+// Windows Firewall and the direct link (user request 2026-12-23, firewall.ts): checked when hosting starts and
+// every minute while it is in the way; the host gets a dialog once per hosting session and the share panel keeps
+// a warning with [허용 설정] until the check passes. The rule is for process.execPath, the unpacked exe that
+// listens (not the portable launcher), so it has to be given again for every new version.
+
+const FIREWALL_TITLE = 'rhwp 공동편집 — 방화벽';
+let firewall: FirewallInfo | null = null;
+let firewallTimer: ReturnType<typeof setInterval> | null = null;
+/** Hosting sessions: a check that ends after its session is dropped. */
+let firewallRun = 0;
+let firewallFixing: Promise<{ ok: boolean; text: string; info: FirewallInfo | null }> | null = null;
+
+function linkAddress(h: HostSession): string | null {
   try {
-    execFileSync('netsh', ['advfirewall', 'firewall', 'delete', 'rule', 'name=rhwp-cowork'], { stdio: 'ignore' });
+    return new URL(h.inviteUrl()).hostname.replace(/^\[|\]$/g, '') || null;
   } catch {
-    /* no previous rule */
+    return null;
   }
-  try {
-    const program = process.env.PORTABLE_EXECUTABLE_FILE ?? process.execPath;
-    execFileSync('netsh', ['advfirewall', 'firewall', 'add', 'rule', 'name=rhwp-cowork', 'dir=in', 'action=allow', `program=${program}`, 'enable=yes', 'profile=domain,private'], { stdio: 'inherit' });
-    dialog.showMessageBoxSync({ type: 'info', message: '방화벽 규칙(rhwp-cowork)을 추가했습니다.' });
-    return 0;
-  } catch (err) {
-    dialog.showMessageBoxSync({ type: 'error', message: '방화벽 규칙을 추가하지 못했습니다. 관리자 권한으로 실행해 주세요.', detail: String(err) });
-    return 1;
+}
+
+/** Checks now and tells the host window; null when hosting ended meanwhile. */
+async function checkFirewallNow(): Promise<FirewallState | null> {
+  const h = host;
+  if (!h || process.platform !== 'win32') return null;
+  const run = firewallRun;
+  const report = await checkFirewall({ exe: process.execPath, address: linkAddress(h) });
+  if (run !== firewallRun || host !== h) return null;
+  const state = firewallVerdict(report, h.port);
+  firewall = firewallInfo(state);
+  if (hostWin && !hostWin.isDestroyed()) hostWin.webContents.send('firewall:state', firewall);
+  if (state === 'ok' && firewallTimer) {
+    clearInterval(firewallTimer);
+    firewallTimer = null;
   }
+  return state;
+}
+
+function watchFirewall(): void {
+  stopFirewall();
+  if (process.platform !== 'win32') return;
+  const run = firewallRun;
+  void (async () => {
+    let state = await checkFirewallNow();
+    // no rule yet: Windows may be asking about this program right now (its first listen); give that time
+    if (state === 'missing' || state === 'public') {
+      await new Promise((r) => setTimeout(r, 30_000));
+      if (run !== firewallRun) return;
+      state = await checkFirewallNow();
+    }
+    // rules that cannot be read: the share panel's note only
+    if (run !== firewallRun || !state || state === 'ok' || state === 'unknown') return;
+    firewallTimer = setInterval(() => void checkFirewallNow(), 60_000);
+    await askFirewall(state);
+  })();
+}
+
+function stopFirewall(): void {
+  firewallRun++;
+  if (firewallTimer) clearInterval(firewallTimer);
+  firewallTimer = null;
+  firewall = null;
+}
+
+async function askFirewall(state: FirewallState): Promise<void> {
+  const win = hostWin;
+  if (!win || win.isDestroyed()) return;
+  const { message, detail } = firewallDialog(state);
+  const buttons = firewallInfo(state).canFix ? ['허용 설정', '안내 복사', '나중에'] : ['안내 복사', '닫기'];
+  const { response } = await dialog.showMessageBox(win, { type: 'warning', title: FIREWALL_TITLE, message, detail, buttons, defaultId: 0, cancelId: buttons.length - 1, noLink: true });
+  if (buttons[response] === '안내 복사') {
+    copyFirewallGuide();
+  } else if (buttons[response] === '허용 설정') {
+    const r = await fixFirewallNow();
+    if (hostWin && !hostWin.isDestroyed()) await dialog.showMessageBox(hostWin, { type: r.ok ? 'info' : 'warning', title: FIREWALL_TITLE, message: r.text });
+  }
+}
+
+/** [허용 설정] (the dialog or the share panel): the fix with UAC, then a check. */
+function fixFirewallNow(): Promise<{ ok: boolean; text: string; info: FirewallInfo | null }> {
+  firewallFixing ??= (async () => {
+    try {
+      const result = await fixFirewall(process.execPath);
+      const state = result === 'ok' ? await checkFirewallNow() : null;
+      return { ...fixMessage(result, state), info: firewall };
+    } finally {
+      firewallFixing = null;
+    }
+  })();
+  return firewallFixing;
+}
+
+/** [안내 복사]: the exe path, the port and the commands for IT staff. */
+function copyFirewallGuide(): boolean {
+  if (!host) return false;
+  clipboard.writeText(firewallGuide(process.execPath, host.port, firewall?.state ?? 'unknown'));
+  return true;
+}
+
+/** `--firewall`: the rule of [허용 설정] for the exe this user runs (asks for administrator approval). */
+async function addFirewallRule(): Promise<number> {
+  if (process.platform !== 'win32') return 2;
+  const r = await fixFirewall(process.execPath);
+  await dialog.showMessageBox({
+    type: r === 'ok' ? 'info' : 'warning',
+    title: FIREWALL_TITLE,
+    message: r === 'ok' ? '방화벽 허용 규칙(rhwp-cowork)을 넣었습니다.' : r === 'cancelled' ? '방화벽 허용을 취소했습니다.' : '방화벽 허용 규칙을 넣지 못했습니다.',
+    detail: `프로그램: ${process.execPath}\n이 사용자 계정으로 실행할 때 쓰는 파일입니다. 새 버전을 쓰면 다시 허용해야 합니다.`,
+  });
+  return r === 'ok' ? 0 : 1;
 }
 
 // ----------------------------------------------------------------- IPC
@@ -1197,6 +1304,11 @@ function registerIpc(): void {
   ipcMain.handle('fonts:list', (e) => (fromEditor(e) && !fromStartPage(e) ? listFonts() : []));
   ipcMain.handle('fonts:names', (e, id: unknown) => (fromEditor(e) && !fromStartPage(e) ? fontNames(fontId(id)) : null));
   ipcMain.handle('fonts:file', (e, id: unknown) => (fromEditor(e) && !fromStartPage(e) ? fontFile(fontId(id)) : null));
+  // the Windows Firewall warning in the host's share panel (firewall.ts): the host window only
+  const fromHostWin = (e: IpcMainInvokeEvent) => hostWin !== null && fromEditor(e) === hostWin;
+  ipcMain.handle('firewall:state', (e) => (fromHostWin(e) ? firewall : null));
+  ipcMain.handle('firewall:fix', (e) => (fromHostWin(e) ? fixFirewallNow() : null));
+  ipcMain.handle('firewall:copy-guide', (e) => (fromHostWin(e) ? copyFirewallGuide() : false));
 }
 
 // ------------------------------------------------------------------ boot
@@ -1419,7 +1531,9 @@ async function checkTrust(): Promise<number> {
 const launch = parseLaunch(process.argv);
 
 if (launch.t === 'firewall') {
-  app.whenReady().then(() => app.exit(addFirewallRule()));
+  app.whenReady()
+    .then(() => addFirewallRule())
+    .then((code) => app.exit(code), () => app.exit(1));
 } else if (launch.t === 'hangul-check') {
   const doc = launch.doc;
   app.whenReady()

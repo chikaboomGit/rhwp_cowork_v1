@@ -330,6 +330,36 @@
   font-size: 12px;
 }
 
+/* Windows Firewall in the way of the direct link (desktop host, share-panel.ts firewallBox) */
+.rc-fw {
+  margin: 6px 0 2px;
+  padding: 6px 8px;
+  border: 1px solid #f1aeb5;
+  border-radius: 4px;
+  background: #fdecee;
+  color: #b42318;
+  font-size: 12px;
+}
+
+.rc-fw strong {
+  display: block;
+}
+
+.rc-fw p {
+  margin: 2px 0 2px;
+  color: #7a271a;
+}
+
+.rc-fw.rc-fw-soft {
+  border-color: #e5e7eb;
+  background: #f9fafb;
+  color: #374151;
+}
+
+.rc-fw.rc-fw-soft p {
+  color: #6b7280;
+}
+
 /* the panel's ordinary buttons (복사, QR, 30분 연장, 내보내기 …) */
 .rc-panel-body button:not(.rc-primary) {
   padding: 2px 8px;

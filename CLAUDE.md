@@ -65,6 +65,17 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   controls, so authorship, locks, carets and undo tracking follow the paragraphs into the new section (and back on undo).
   A SecDelta against another SecDelta is a conflict (null); header/footer addresses (`HF_SEC_BASE`/`HF_SEC_STRIDE`, now in
   `para-addr.ts`) move with their section.
+- Windows Firewall (user request 2026-12-23, `packages/desktop/src/firewall.ts`): LAN participants connect to the host, so
+  `process.execPath` (the unpacked exe that listens, never the portable launcher; a new folder per build) needs an inbound
+  allow rule. Every hosting start checks it (PowerShell NetSecurity on the ActiveStore, ASCII script, exe path in an
+  environment variable; verdict in TS: ok / blocked / missing / public / unknown for the link address's network and the
+  host's TCP port). Not ok: a dialog once per hosting session (missing/public only after a 30 s re-check, Windows' own
+  question may be open), the share panel's 같은 망 card keeps a warning (`firewallBox`) and the check runs every minute
+  until ok; unknown (rules not readable) shows a grey note only. [허용 설정] runs the fix elevated (UAC through
+  ShellExecute runas; the exe path travels inside the encoded command, environment variables do not cross UAC): removes this
+  exe's inbound Block rules and `rhwp-cowork` rules of this exe or of vanished paths, adds `rhwp-cowork` Allow for
+  Domain,Private (never Public: IT's decision). [안내 복사] copies the path, port and commands for IT. `--firewall` runs the
+  same fix for the user who runs it. `tests/unit/firewall.test.ts` runs the scripts against fake cmdlets (pwsh or Docker).
 - DRM-encrypted documents are taken from the Hangul program (`packages/desktop/src/hangul-import.ts`, rules from
   `docs/hwp_lesson_learn/README.md`): open with ShellExecute, attach through the ROT, `GetTextFile("HWP","")`; never COM Open(),
   Save/SaveAs, clipboard or temp document files, never click security dialogs; close only what it opened and left unmodified
@@ -177,7 +188,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,
-  Hangul import `hangul-import.ts`, relay mode `--relay`, updates `updater.ts`, `relay/rhwp-cowork-relay.bat`), bundled with esbuild
+  Hangul import `hangul-import.ts`, Windows Firewall `firewall.ts`, relay mode `--relay`, updates `updater.ts`, `relay/rhwp-cowork-relay.bat`), bundled with esbuild
   (`scripts/build-desktop.mjs`) and packaged as a portable exe: on Linux `scripts/build-exe.sh` (Docker `electronuserland/builder:wine`),
   on Windows `scripts/build-exe.ps1` (native, no Docker; Korean guide `docs/윈도우-빌드.md`).
 - `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.

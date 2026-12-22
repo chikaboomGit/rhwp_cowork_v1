@@ -34,6 +34,15 @@ contextBridge.exposeInMainWorld('rhwpCoworkShell', {
               memoName: typeof p?.memoName === 'string' ? p.memoName : undefined,
             }),
         },
+        /** Windows Firewall warning for the host (firewall.ts; the main process answers the host window only). */
+        firewall: {
+          state: () => ipcRenderer.invoke('firewall:state'),
+          fix: () => ipcRenderer.invoke('firewall:fix'),
+          copyGuide: () => ipcRenderer.invoke('firewall:copy-guide'),
+          onState: (cb: (info: unknown) => void) => {
+            if (typeof cb === 'function') ipcRenderer.on('firewall:state', (_e, info: unknown) => cb(info));
+          },
+        },
       }),
   ...(isStartPage
     ? {
