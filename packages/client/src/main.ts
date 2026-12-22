@@ -29,6 +29,7 @@ import {
   installStudioHooks,
   installSymbolsDialog,
   installFieldNamePicker,
+  installPageSetupLayout,
   documentFields,
   fillFields,
   memoList,
@@ -50,6 +51,7 @@ import { runFormatCopy, runFormatPaste } from './format-copy.ts';
 import { autocompleteOn, SharePanel } from './share-panel.ts';
 import { showFormSaveDialog } from './form-dialog.ts';
 import { attachFieldPicker } from './field-picker.ts';
+import { arrangePageMargins } from './page-margins.ts';
 import { offerFormFill } from './form-fill.ts';
 
 declare global {
@@ -351,6 +353,7 @@ async function boot(): Promise<void> {
   installDigestOnInsecurePages(); // before the studio loads installed font programs
   installSymbolsDialog(); // 문자표: the selected character's block, circled numbers, replace the selection
   installFieldNamePicker(attachFieldPicker); // "자동 채우기" drop-downs above the field name boxes
+  installPageSetupLayout(arrangePageMargins); // 편집 용지 (F7): margins around a page preview, as in Hangul
   if (window.rhwpCoworkShell) await detectInstalledFonts(window.rhwpCoworkShell.fonts);
   // 양식 menu (user requests 2026-12-22): 필드 입력 (rhwp's command, also under 입력) and 양식으로 저장…;
   // before the studio boots, which binds the menu bar once

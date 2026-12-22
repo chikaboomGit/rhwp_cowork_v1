@@ -20,6 +20,7 @@ import { SymbolsDialog } from '@/ui/symbols-dialog';
 import { FieldInsertDialog } from '@/ui/field-insert-dialog';
 import { FieldEditDialog } from '@/ui/field-edit-dialog';
 import { TableCellPropsDialog } from '@/ui/table-cell-props-dialog';
+import { PageSetupDialog } from '@/ui/page-setup-dialog';
 import { MemoEditError, requireMemoSuccess } from '@/core/memo-editor';
 import {
   changedLocalFontNames,
@@ -1419,6 +1420,66 @@ export function installFieldNamePicker(attach: (input: HTMLInputElement) => void
   hook(FieldInsertDialog.prototype, 'show', 'nameInput');
   hook(FieldEditDialog.prototype, 'showWith', 'nameInput');
   hook(TableCellPropsDialog.prototype, 'show', 'cellFieldNameInput');
+}
+
+export type MarginKey = 'top' | 'header' | 'left' | 'right' | 'gutter' | 'footer' | 'bottom';
+
+/** What 편집 용지 (F7) hands to its margin layout (page-margins.ts). */
+export interface PageSetupParts {
+  /** The dialog body: every box of the dialog sends its input/change events through it. */
+  body: HTMLElement;
+  /** rhwp's margin grid: each margin box sits between its label and its unit. */
+  grid: HTMLElement;
+  margins: Record<MarginKey, HTMLInputElement>;
+  /** Paper width and length as shown (orientation applied), mm. */
+  width: HTMLInputElement;
+  height: HTMLInputElement;
+  /** 0 한쪽, 1 맞쪽, 2 위로. */
+  binding(): number;
+  /** The picture spots of the 제본 choices (한쪽, 맞쪽, 위로): rhwp's own pictures there come out empty. */
+  bindingIcons: HTMLElement[];
+}
+
+/**
+ * Lets `arrange` lay out the margins of 편집 용지 (page:setup, file:page-setup; F7) when the dialog builds
+ * its body; the `refresh` it returns runs once rhwp has filled the boxes. The boxes stay rhwp's own (it reads
+ * them on [설정]), only moved. Uses the dialog's private members by name (marginInputs, widthInput,
+ * heightInput, bindingRadios) and its markup (.icon-radio-card, .icon-radio-icon): re-check them on rhwp upgrades.
+ */
+export function installPageSetupLayout(arrange: (parts: PageSetupParts) => (() => void) | void): void {
+  const P = PageSetupDialog.prototype as Any;
+  const refreshers = new WeakMap<object, () => void>();
+  const origBody = P.createBody;
+  P.createBody = function (this: Any, ...args: unknown[]) {
+    const body: HTMLElement = origBody.apply(this, args);
+    try {
+      const m = this.marginInputs ?? {};
+      const margins: Record<MarginKey, HTMLInputElement> = {
+        top: m.marginTop, header: m.marginHeader, left: m.marginLeft, right: m.marginRight,
+        gutter: m.marginGutter, footer: m.marginFooter, bottom: m.marginBottom,
+      };
+      const grid = margins.top?.parentElement;
+      const boxes = [...Object.values(margins), this.widthInput, this.heightInput];
+      if (!grid || !boxes.every((b) => b instanceof HTMLInputElement)) return body; // rhwp changed: keep its grid
+      const radios = (this.bindingRadios ?? []) as HTMLInputElement[];
+      const refresh = arrange({
+        body, grid, margins, width: this.widthInput, height: this.heightInput,
+        binding: () => Number(radios.find((r) => r.checked)?.value ?? 0) || 0,
+        bindingIcons: radios.map((r) => r.closest('.icon-radio-card')?.querySelector<HTMLElement>('.icon-radio-icon'))
+          .filter((x): x is HTMLElement => x instanceof HTMLElement),
+      });
+      if (refresh) refreshers.set(this, refresh);
+    } catch (e) {
+      console.warn('[cowork] page setup layout', e);
+    }
+    return body;
+  };
+  const origShow = P.show;
+  P.show = function (this: Any, ...args: unknown[]) {
+    const r = origShow.apply(this, args);
+    refreshers.get(this)?.();
+    return r;
+  };
 }
 
 /** Named fields (누름틀 and named table cells) in document order, one per name, with their current values. */
