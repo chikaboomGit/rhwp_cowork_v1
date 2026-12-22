@@ -1121,8 +1121,10 @@ export function visibleBodyWindow(): { from: number; to: number } | null {
     const first = Math.max(0, Math.min(...pages) - 1);
     const last = Math.max(...pages) + 2; // first paragraph of the page after the margin page
     const a = w.getPositionOfPage(first);
-    const b = w.getPositionOfPage(last);
     if (!a?.ok) return null;
+    // past the last page rhwp throws instead of answering ok:false: near the end of a document the
+    // window was lost and every paragraph measured (tens of seconds per key in a 2000-paragraph document)
+    const b = last < pageCount() ? w.getPositionOfPage(last) : null;
     return { from: bodyKey(a.sec ?? 0, a.para ?? 0), to: b?.ok ? bodyKey(b.sec ?? 0, b.para ?? 0) : Infinity };
   } catch {
     return null;
