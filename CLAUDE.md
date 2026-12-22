@@ -43,8 +43,9 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   import. No JSON intermediate files are written any more (0.4.x ones still open, `saved-file.ts`). Autosave goes only to the
   session directory, which never holds raw HWP/HWPX (base64). "저장하지 않고 종료" (`hub.end({ save: false })`) deletes the session.
 - Forms (양식, 0.9.5, user decisions 2026-12-22, `packages/server/src/forms.ts`): the start screen has four modes (빈 문서,
-  양식, 이전 작업한 파일 = 문서 열기 + recent/recover, 협업 URL). Only the host saves a form (파일 menu [양식으로 저장…] via
-  `addMenuCommand`, share panel; admin `form`), from `Hub.exportHwpx()`, into `<exe dir>/forms/<name>.json` (format
+  양식, 이전 작업한 파일 = 문서 열기 + recent/recover, 협업 URL). The editor has a top-level 양식 menu (`addTopMenu`, built
+  before the studio boots: [필드 입력] = rhwp's `insert:field`, [양식으로 저장…] = `form-dialog.ts`). Only the host saves a
+  form (hidden for participants; admin `form`), from `Hub.exportHwpx()`, into `<exe dir>/forms/<name>.json` (format
   `rhwp-cowork-form` v1: HWPX base64 + size + SHA-256): the one JSON file written on purpose, unencrypted, so never for DRM
   sessions (`formsDir` not passed). Starting from a form works like "빈 문서로 시작" with the form's bytes. The relay offers
   its exe folder's `forms` to `--allow-hosts` only (`/relay/forms[/<id>]`, checked and rebuilt by `encodeForm`), download only.
@@ -156,7 +157,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   model server `llm-gateway.ts`, relay log `log-file.ts`, tunnel encryption `tunnel-cipher.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
-  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (+ `qr-dialog.ts`, invite link QR codes), `zoom-buttons.ts` (zoom − % + left of the chip), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
+  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (one card per section; + `qr-dialog.ts`, invite link QR codes), `form-dialog.ts` (양식 > 양식으로 저장…), `zoom-buttons.ts` (zoom − % + left of the chip), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
   `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,

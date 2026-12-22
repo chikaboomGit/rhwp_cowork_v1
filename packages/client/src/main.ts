@@ -23,9 +23,11 @@ import {
   documentTexts,
   exportDocumentBytes,
   addMenuCommand,
+  addTopMenu,
   hideCommands,
   installMemoAuthor,
   installStudioHooks,
+  installSymbolsDialog,
   memoList,
   detectInstalledFonts,
   installDigestOnInsecurePages,
@@ -43,6 +45,7 @@ import { loadSavedProfile, saveProfile, type ShellProfile } from './profile-stor
 import { cleanMemoName, memoAuthorName } from './memo-author.ts';
 import { runFormatCopy, runFormatPaste } from './format-copy.ts';
 import { autocompleteOn, SharePanel } from './share-panel.ts';
+import { showFormSaveDialog } from './form-dialog.ts';
 
 declare global {
   interface Window {
@@ -186,13 +189,15 @@ const BLOCKED_COMMANDS = new Set(['file:new-doc', 'file:open', 'file:open-recent
 // or tablets. These are all of rhwp-studio's commands that write a file (print: "PDF로 저장").
 const HOST_ONLY_COMMANDS = ['file:save-as', 'file:save-as-hwp', 'file:save-as-hwpx', 'file:print-to-pdf', 'file:export-html', 'file:export-doc', 'file:print'];
 const HOST_ONLY_TEXT = '공동편집 중에는 호스트만 저장·인쇄할 수 있습니다. 문서는 호스트 PC에 저장됩니다.';
+/** 양식 > 양식으로 저장… (the host's, not for DRM documents; user decisions 2026-12-22). */
+const FORM_SAVE_COMMAND = 'cowork:save-form';
 /** This editor joined as a participant: saving and printing stay closed, also after the session ends. */
 let participant = false;
 
 function becameParticipant(): void {
   if (participant) return;
   participant = true;
-  hideCommands(HOST_ONLY_COMMANDS);
+  hideCommands([...HOST_ONLY_COMMANDS, FORM_SAVE_COMMAND]);
   document.documentElement.classList.add('rc-no-print'); // the browser's own print shows nothing (cowork.css)
 }
 
@@ -337,7 +342,19 @@ async function boot(): Promise<void> {
     onShellKey: window.rhwpCoworkShell?.onShellKey?.bind(window.rhwpCoworkShell),
   });
   installDigestOnInsecurePages(); // before the studio loads installed font programs
+  installSymbolsDialog(); // 문자표: the selected character's block, circled numbers, replace the selection
   if (window.rhwpCoworkShell) await detectInstalledFonts(window.rhwpCoworkShell.fonts);
+  // 양식 menu (user requests 2026-12-22): 필드 입력 (rhwp's command, also under 입력) and 양식으로 저장…;
+  // before the studio boots, which binds the menu bar once
+  addTopMenu({
+    id: 'cowork-form',
+    label: '양식',
+    before: 'tool',
+    items: [
+      { cmd: 'insert:field', label: '필드 입력' },
+      { cmd: FORM_SAVE_COMMAND, label: '양식으로 저장…' },
+    ],
+  });
   await import('@/main'); // rhwp-studio boots here (unmodified)
   await studioReady;
 
@@ -350,8 +367,13 @@ async function boot(): Promise<void> {
   highlights.onToggle = () => strip.invalidate();
   Object.assign((window as unknown as { __rhwpCowork: object }).__rhwpCowork, { highlights }); // tests
   const panel = new SharePanel(session, highlights);
-  // "양식으로 저장…" (host only, not for DRM documents; user decision 2026-12-22): names the form in the panel
-  addMenuCommand({ id: 'cowork:save-form', label: '양식으로 저장…', after: 'file:save-as', enabled: () => panel.canSaveForm(), run: () => void panel.showFormSave() });
+  // 양식 > 양식으로 저장… (host only, not for DRM documents): asks for the form's name (form-dialog.ts)
+  addMenuCommand({
+    id: FORM_SAVE_COMMAND,
+    label: '양식으로 저장…',
+    enabled: () => panel.canSaveForm(),
+    run: () => showFormSaveDialog((name, replace) => panel.saveForm(name, replace)),
+  });
   // "문서 닫기" (Ctrl+F4, desktop app only; user decision 2026-12-22): end or leave the session, back to the start page
   const shell = window.rhwpCoworkShell;
   if (shell?.closeDocument) {
@@ -415,7 +437,7 @@ async function boot(): Promise<void> {
         window.rhwpCoworkShell?.setTitle?.(title);
         gates.onCaretMove();
         panel.render();
-        panel.loadAdmin(); // the host's 파일 menu needs it ("양식으로 저장…")
+        panel.loadAdmin(); // the host's 양식 menu needs it ("양식으로 저장…")
         void seedDictionary();
         break;
       }

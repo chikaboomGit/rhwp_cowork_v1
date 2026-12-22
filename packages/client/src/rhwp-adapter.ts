@@ -16,6 +16,7 @@ import { LocalFontsModal } from '@/ui/local-fonts-modal';
 import { ModalDialog } from '@/ui/dialog';
 import { MemoDialog } from '@/ui/memo-dialog';
 import { CharShapeDialog } from '@/ui/char-shape-dialog';
+import { SymbolsDialog } from '@/ui/symbols-dialog';
 import { MemoEditError, requireMemoSuccess } from '@/core/memo-editor';
 import {
   changedLocalFontNames,
@@ -1240,32 +1241,160 @@ export function relabelShortcut(id: string, from: string, to: string): void {
   });
 }
 
+/** A drop-down item of rhwp's menu bar (index.html markup) running command `cmd`. */
+function menuItem(cmd: string, text: string, shortcut?: string): HTMLElement {
+  const item = document.createElement('div');
+  item.className = 'md-item disabled';
+  item.dataset.cmd = cmd;
+  const icon = document.createElement('span');
+  icon.className = 'md-icon';
+  const label = document.createElement('span');
+  label.className = 'md-label';
+  label.textContent = text;
+  item.append(icon, label);
+  if (shortcut) {
+    const keys = document.createElement('span');
+    keys.className = 'md-shortcut';
+    keys.textContent = shortcut;
+    item.append(keys);
+  }
+  return item;
+}
+
 /**
- * A command of ours in rhwp's menus, right after the item of `after` (e.g. 'file:save-as'). It is registered in
- * rhwp's command registry, so the menu enables it (`enabled`) and dispatches it like its own items.
+ * A top-level menu of ours in rhwp's menu bar (e.g. 양식), before the menu `before` ('tool' = 도구). Call it
+ * before the studio boots: rhwp's MenuBar binds the menu titles once, when it is built (ui/menu-bar.ts), and
+ * then opens, enables and dispatches these items like its own. Items name rhwp's commands (their shortcut label
+ * comes from rhwp's registry) or ours, registered later with addMenuCommand.
  */
-export function addMenuCommand(def: { id: string; label: string; after: string; shortcut?: string; enabled: () => boolean; run: () => void }): void {
+export function addTopMenu(def: { id: string; label: string; before: string; items: Array<{ cmd: string; label: string }> }): void {
+  const bar = document.getElementById('menu-bar');
+  if (!bar || bar.querySelector(`.menu-item[data-menu="${def.id}"]`)) return;
+  const menu = document.createElement('div');
+  menu.className = 'menu-item';
+  menu.dataset.menu = def.id;
+  const title = document.createElement('span');
+  title.className = 'menu-title';
+  title.textContent = def.label;
+  const dropdown = document.createElement('div');
+  dropdown.className = 'menu-dropdown';
+  dropdown.append(...def.items.map((i) => menuItem(i.cmd, i.label)));
+  menu.append(title, dropdown);
+  const next = bar.querySelector(`.menu-item[data-menu="${def.before}"]`);
+  if (next) next.before(menu);
+  else bar.querySelector('.menu-item:last-of-type')?.after(menu);
+}
+
+/**
+ * A command of ours in rhwp's menus, right after the item of `after` (e.g. 'file:save-as'); without `after`,
+ * for an item addTopMenu already placed. It is registered in rhwp's command registry, so the menu enables it
+ * (`enabled`) and dispatches it like its own items.
+ */
+export function addMenuCommand(def: { id: string; label: string; after?: string; shortcut?: string; enabled: () => boolean; run: () => void }): void {
   void studioReady.then((s) => {
     s.dispatcher?.registry?.register?.({ id: def.id, label: def.label, shortcutLabel: def.shortcut, canExecute: () => def.enabled(), execute: () => def.run() });
-    const anchor = document.querySelector(`.md-item[data-cmd="${def.after}"]`);
+    const anchor = def.after ? document.querySelector(`.md-item[data-cmd="${def.after}"]`) : null;
     if (!anchor || document.querySelector(`.md-item[data-cmd="${def.id}"]`)) return;
-    const item = document.createElement('div');
-    item.className = 'md-item disabled';
-    item.dataset.cmd = def.id;
-    const icon = document.createElement('span');
-    icon.className = 'md-icon';
-    const label = document.createElement('span');
-    label.className = 'md-label';
-    label.textContent = def.label;
-    item.append(icon, label);
-    if (def.shortcut) {
-      const keys = document.createElement('span');
-      keys.className = 'md-shortcut';
-      keys.textContent = def.shortcut;
-      item.append(keys);
-    }
-    anchor.after(item);
+    anchor.after(menuItem(def.id, def.label, def.shortcut));
   });
+}
+
+/**
+ * Unicode blocks Hangul's 문자표 offers and rhwp's list (ui/symbols-dialog.ts UNICODE_BLOCKS) lacks: ① ⑴ ⒜ Ⓐ
+ * and ㉠ ㈀ ㈜ ㊀. Placed among rhwp's blocks by code point.
+ */
+const EXTRA_SYMBOL_BLOCKS: Array<{ name: string; start: number; end: number }> = [
+  { name: '괄호·원문자 (숫자·영문)', start: 0x2460, end: 0x24ff },
+  { name: '괄호·원문자 (한글·한자)', start: 0x3200, end: 0x32ff },
+];
+
+/** The one character selected in a paragraph (Hangul: a block of one character, then 문자표), or null. */
+function selectedCharacter(): { ch: string; cp: number } | null {
+  const r = selectionRange();
+  const doc = mainDoc();
+  if (!r || !doc || isHfAddr(r.from) || JSON.stringify(r.from) !== JSON.stringify(r.to)) return null;
+  const n = r.toOff - r.fromOff;
+  if (n < 1 || n > 2) return null;
+  try {
+    const a = r.from;
+    let text: string;
+    if (a.path.length === 0) text = textOf(doc.getTextRange(a.sec, a.para, r.fromOff, n));
+    else {
+      const [sec, ppi, path] = pathArgs(a);
+      text = textOf(doc.getTextInCellByPath(sec, ppi, path, r.fromOff, n));
+    }
+    const cp = text.codePointAt(0);
+    return cp !== undefined && String.fromCodePoint(cp) === text ? { ch: text, cp } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 문자표 (Ctrl+F10 / Alt+F10) as in Hangul (user request 2026-12-22): it also lists the blocks above, opens at
+ * the block of a selected character with that character chosen, and [넣기] replaces the selection (rhwp inserts
+ * next to it). Uses the dialog's private members by name (blockList, currentBlock, selectBlock, renderGrid,
+ * selectChar, selectedChar, addToRecent, updateRecent): re-check them on rhwp upgrades.
+ */
+export function installSymbolsDialog(): void {
+  const P = SymbolsDialog.prototype as Any;
+  const origShow = P.show;
+  P.show = function (this: Any, ...args: unknown[]) {
+    const wasOpen = this._open;
+    const picked = wasOpen ? null : selectedCharacter(); // before the dialog takes the focus
+    origShow.apply(this, args);
+    if (wasOpen || !this._open || !this.blockList) return;
+    const blocks = addSymbolBlocks(this);
+    const hit = picked && blocks.find((b) => picked.cp >= b.start && picked.cp <= b.end);
+    if (!picked || !hit) return;
+    hit.item.click();
+    this.selectChar(picked.ch, picked.cp);
+    this.charGrid?.querySelector('.sym-cell.selected')?.scrollIntoView({ block: 'center' });
+  };
+  const origInsert = P.doInsert;
+  P.doInsert = function (this: Any, ...args: unknown[]) {
+    const ch: string | null = this.selectedChar;
+    if (!ch || !studio || !studio.ih.cursor?.hasSelection?.()) return origInsert.apply(this, args);
+    // typed over the selection: the editor's own input path replaces it (locks, recorded, one undo step)
+    studio.ih.focus();
+    if (!insertAtCaret(ch)) return;
+    this.addToRecent(ch);
+    this.updateRecent();
+  };
+}
+
+/** Adds EXTRA_SYMBOL_BLOCKS to an open 문자표 and returns every block's list item with its code point range. */
+function addSymbolBlocks(dlg: Any): Array<{ item: HTMLElement; start: number; end: number }> {
+  const list = dlg.blockList as HTMLElement;
+  const items = [...list.querySelectorAll<HTMLElement>('.sym-block-item')];
+  // rhwp's blocks are reachable only through their items' click handlers: read each range without drawing
+  const shown = dlg.currentBlock;
+  dlg.renderGrid = () => {};
+  const blocks = items.map((item) => {
+    item.click();
+    return { item, start: Number(dlg.currentBlock?.start), end: Number(dlg.currentBlock?.end) };
+  });
+  delete dlg.renderGrid;
+  dlg.selectBlock(shown);
+  // ours: highlighted by hand (rhwp highlights its own items by index); any click clears that first
+  list.addEventListener('click', () => list.querySelectorAll('.rc-sym-extra').forEach((el) => el.classList.remove('selected')), true);
+  for (const b of EXTRA_SYMBOL_BLOCKS) {
+    const item = document.createElement('div');
+    item.className = 'sym-block-item rc-sym-extra';
+    item.textContent = b.name;
+    item.addEventListener('click', () => {
+      dlg.selectBlock(b);
+      items.forEach((el) => el.classList.remove('selected'));
+      item.classList.add('selected');
+      item.scrollIntoView({ block: 'nearest' });
+    });
+    const next = blocks.find((x) => x.start > b.start);
+    if (next) next.item.before(item);
+    else list.appendChild(item);
+    blocks.push({ item, start: b.start, end: b.end });
+    if (shown === b) item.click(); // the last block used was one of ours
+  }
+  return blocks;
 }
 
 /** 글자 모양 (Alt+L) attribute buttons by their tooltip (rhwp ui/char-shape-dialog.ts ATTR_ICONS, ko locale). */

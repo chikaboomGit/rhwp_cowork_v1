@@ -1,7 +1,8 @@
-// Co-editing panel: connection status, participants (author colors = highlight
-// legend, my own name and colour can be changed), highlight toggle, confirmed versions;
-// for the host also the invite link, participant management, save and end (admin API,
-// loopback only).
+// Co-editing panel (the [공동편집] chip), one card per section (user request 2026-12-22: the panel was hard
+// to read): for the host 입장 요청 and 참여 링크 (direct link, relay, link management, entry approval), then for
+// everyone 참여자 (author colours = highlight legend; my own name and colour can be changed), 확인한 버전 and
+// 보기와 자동완성, and for the host 저장과 종료 (admin API, loopback only). "양식으로 저장" has its own menu
+// (양식, form-dialog.ts).
 
 import { AUTHOR_COLORS, compareVersions, COMPLETE_MAX_PREFIX, COMPLETE_MAX_SUFFIX, type UserInfo } from '../../protocol/src/index.ts';
 import type { HighlightOverlay } from './overlays.ts';
@@ -62,6 +63,21 @@ function dot(color: string): HTMLElement {
   return el;
 }
 
+/** One card of the panel: a heading (with a short note on the right) and its content. */
+function section(title: string, opts: { aside?: string; cls?: string } = {}, ...kids: Node[]): HTMLElement {
+  return h('section', { cls: `rc-sec${opts.cls ? ` ${opts.cls}` : ''}` }, h('h4', {}, h('span', {}, title), opts.aside ? h('small', {}, opts.aside) : ''), ...kids);
+}
+
+/** A labelled part of a card (같은 망 / 다른 망 / 링크 관리). */
+function group(label: string, ...kids: Array<Node | string>): HTMLElement {
+  return h('div', { cls: 'rc-group' }, h('div', { cls: 'rc-group-label' }, label), ...kids);
+}
+
+/** A switch with its explanation on the line below. */
+function option(input: HTMLInputElement, label: string, note = ''): HTMLElement {
+  return h('label', { cls: 'rc-opt' }, input, h('span', {}, label, note ? h('small', {}, note) : ''));
+}
+
 function time(ts: number): string {
   const d = new Date(ts);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -107,8 +123,6 @@ export class SharePanel {
   private status: HTMLSpanElement;
   private open = false;
   private adminState: AdminState | null = null;
-  /** Name typed for "양식으로 저장" (kept across re-renders). */
-  private formName = '';
   private statusText = '연결 중…';
   /** "My name and colour" box: outside the panel body, which is rebuilt on every update. */
   private profileBox: HTMLElement | null = null;
@@ -143,22 +157,19 @@ export class SharePanel {
     this.render();
   }
 
-  /** The host's session state (also what the 파일 menu needs before the panel was ever opened). */
+  /** The host's session state (also what the 양식 menu needs before the panel was ever opened). */
   loadAdmin(): void {
     if (this.isHost()) void this.refreshAdmin();
   }
 
-  /** "양식으로 저장" is offered (host of a desktop session, not a DRM document): the 파일 menu item. */
+  /** "양식으로 저장" is offered (host of a desktop session, not a DRM document): the 양식 menu item. */
   canSaveForm(): boolean {
     return this.isHost() && Boolean(this.adminState?.forms);
   }
 
-  /** The 파일 menu's "양식으로 저장…": open the panel at the form name box. */
-  async showFormSave(): Promise<void> {
-    this.open = true;
-    if (this.isHost()) await this.refreshAdmin();
-    else this.render();
-    this.body.querySelector<HTMLInputElement>('.rc-form-name')?.focus();
+  /** 양식 > 양식으로 저장… (form-dialog.ts): the current document becomes a form in this PC's forms folder. */
+  saveForm(name: string, replace: boolean): Promise<Record<string, unknown>> {
+    return admin('form', { name, replace });
   }
 
   setStatus(text: string): void {
@@ -224,10 +235,18 @@ export class SharePanel {
   private sections(): HTMLElement[] {
     const out: HTMLElement[] = [];
     const doc = this.session.doc;
-    if (doc) out.push(h('div', { cls: 'rc-doc' }, doc.name));
-    if (this.isHost() && this.session.entries.length) out.push(this.entrySection());
+    if (doc) out.push(h('div', { cls: 'rc-doc' }, doc.name, h('small', {}, this.isHost() ? '호스트' : ROLE[this.session.you?.role ?? ''] || '참여자')));
+    if (this.isHost()) {
+      if (this.session.entries.length) out.push(this.entrySection());
+      out.push(this.linkSection());
+    }
+    out.push(this.userSection(), this.checkpointSection(), this.viewSection());
+    if (this.isHost()) out.push(this.saveSection());
+    return out;
+  }
 
-    // participants = author legend
+  /** Participants = author legend; my own row changes my name and colour, the host manages the others. */
+  private userSection(): HTMLElement {
     const list = h('ul', { cls: 'rc-users' });
     for (const u of this.session.users) {
       const li = h('li', {}, dot(u.color), `${u.name}${u.id === this.session.you?.id ? ' (나)' : ''}`);
@@ -253,14 +272,39 @@ export class SharePanel {
       }
       list.appendChild(li);
     }
-    out.push(h('section', {}, h('h4', {}, '참여자 (작성자 색)'), list));
+    const n = this.session.users.filter((u) => u.connected).length;
+    return section('참여자', { aside: `${n}명 접속 · 색 = 작성자` }, list);
+  }
 
+  private checkpointSection(): HTMLElement {
+    const cps = this.session.checkpoints;
+    const cpList = h('ul', { cls: 'rc-cps' });
+    for (const c of [...cps].reverse().slice(0, 10)) {
+      cpList.appendChild(h('li', {}, `확인 v${c.n} · ${time(c.ts)} · ${c.byName}${c.memo ? ` · ${c.memo}` : ''}`));
+    }
+    const sec = section('확인한 버전');
+    if (this.isAdmin()) {
+      const btn = h('button', { type: 'button', cls: 'rc-primary', textContent: '현재 버전 확인' });
+      btn.title = '지금 문서를 확인본으로 저장하고, 작성자 하이라이트를 초기화합니다.';
+      btn.addEventListener('click', () => {
+        const memo = prompt('확인 메모(선택):', '');
+        if (memo === null) return;
+        this.session.checkpoint(memo.trim() || undefined);
+      });
+      sec.appendChild(btn);
+    }
+    sec.appendChild(cps.length ? cpList : h('p', { cls: 'rc-muted' }, '아직 확인한 버전이 없습니다.'));
+    return sec;
+  }
+
+  /** This PC's view switches and the autocomplete choices (docs/autocomplete.md). */
+  private viewSection(): HTMLElement {
+    const sec = section('보기와 자동완성');
     const hl = h('input', { type: 'checkbox', checked: this.highlights.enabled });
     hl.addEventListener('change', () => this.highlights.setEnabled(hl.checked));
-    out.push(h('label', { cls: 'rc-row' }, hl, ' 작성자 하이라이트 보기'));
+    sec.append(option(hl, '작성자 하이라이트 보기', '누가 쓴 글인지 작성자 색으로 표시합니다.'));
 
-    // autocomplete (docs/autocomplete.md): this PC's switch; from a model when the host reaches one,
-    // else from the host PC's word dictionary (9절)
+    // this PC's switch; from a model when the host reaches one, else from the host PC's word dictionary (9절)
     const acOn = autocompleteOn();
     const ac = h('input', { type: 'checkbox', checked: acOn });
     ac.addEventListener('change', () => {
@@ -270,15 +314,15 @@ export class SharePanel {
     const src = this.session.autocompleteSource;
     const llmOn = this.session.llmOn;
     const acNote = !acOn
-      ? ''
+      ? '꺼져 있습니다.'
       : src === 'model'
         ? llmOn
-          ? ' — 잠시 멈추면 추천, Tab 넣기 · Esc 닫기'
-          : ' — 호스트 PC의 단어 사전으로 추천합니다(LLM 추천은 꺼져 있음)'
+          ? '잠시 멈추면 추천합니다. Tab 넣기 · Esc 닫기'
+          : '호스트 PC의 단어 사전으로 추천합니다(LLM 추천은 꺼져 있음).'
         : src === 'local'
-          ? ' — 모델 서버에 닿지 않아 호스트 PC의 단어 사전으로 추천합니다'
-          : ' — 지금은 쓸 수 없음(호스트가 모델이 있는 중계 서버에 연결되어야 함)';
-    out.push(h('label', { cls: 'rc-row' }, ac, ` 자동완성 추천 보기`, h('small', {}, acNote)));
+          ? '모델 서버에 닿지 않아 호스트 PC의 단어 사전으로 추천합니다.'
+          : '지금은 쓸 수 없습니다(호스트가 모델이 있는 중계 서버에 연결되어야 함).';
+    sec.append(option(ac, '자동완성 추천 보기', acNote));
 
     // LLM suggestions (0.9.3, docs/autocomplete.md 14): off at the start of every session, on only after the warning
     if (src === 'model') {
@@ -288,7 +332,7 @@ export class SharePanel {
         this.session.setLlmOn(llm.checked);
         this.render();
       });
-      out.push(h('label', { cls: 'rc-row' }, llm, ' LLM 추천 사용(이 공동편집)', h('small', {}, ' — 커서 앞뒤 글을 암호화해 LLM 서버로 보냅니다')));
+      sec.append(option(llm, 'LLM 추천 사용(이 공동편집)', '커서 앞뒤 글을 암호화해 LLM 서버로 보냅니다.'));
     }
 
     // training record of suggestion choices (docs/autocomplete.md 10): the host decides per session
@@ -296,36 +340,12 @@ export class SharePanel {
       if (this.session.you?.role === 'host') {
         const tr = h('input', { type: 'checkbox', checked: this.session.trainRecording });
         tr.addEventListener('change', () => this.session.setTrainConsent(tr.checked));
-        out.push(
-          h('label', { cls: 'rc-row' }, tr, ' 학습용 기록 허용(이 공동편집)', h('small', {}, ' — 추천을 받았는지·버렸는지와 대신 쓴 글을 커서 앞뒤 글과 함께 중계 서버에 남김')),
-        );
+        sec.append(option(tr, '학습용 기록 허용(이 공동편집)', '추천을 받았는지·버렸는지와 대신 쓴 글을 커서 앞뒤 글과 함께 중계 서버에 남깁니다.'));
       } else if (this.session.trainRecording) {
-        out.push(h('div', { cls: 'rc-row' }, h('small', {}, '이 공동편집은 자동완성 추천의 선택(받음·버림, 대신 쓴 글)을 커서 앞뒤 글과 함께 중계 서버에 학습용으로 기록합니다.')));
+        sec.append(h('p', { cls: 'rc-muted' }, '이 공동편집은 자동완성 추천의 선택(받음·버림, 대신 쓴 글)을 커서 앞뒤 글과 함께 중계 서버에 학습용으로 기록합니다.'));
       }
     }
-
-    // confirmed versions
-    const cps = this.session.checkpoints;
-    const cpList = h('ul', { cls: 'rc-cps' });
-    for (const c of [...cps].reverse().slice(0, 10)) {
-      cpList.appendChild(h('li', {}, `확인 v${c.n} · ${time(c.ts)} · ${c.byName}${c.memo ? ` · ${c.memo}` : ''}`));
-    }
-    const cpSection = h('section', {}, h('h4', {}, '확인한 버전'));
-    if (this.isAdmin()) {
-      const btn = h('button', { type: 'button', cls: 'rc-primary', textContent: '현재 버전 확인' });
-      btn.title = '지금 문서를 확인본으로 저장하고, 작성자 하이라이트를 초기화합니다.';
-      btn.addEventListener('click', () => {
-        const memo = prompt('확인 메모(선택):', '');
-        if (memo === null) return;
-        this.session.checkpoint(memo.trim() || undefined);
-      });
-      cpSection.appendChild(btn);
-    }
-    cpSection.appendChild(cps.length ? cpList : h('p', { cls: 'rc-muted' }, '아직 확인한 버전이 없습니다.'));
-    out.push(cpSection);
-
-    if (this.isHost()) out.push(this.hostSection());
-    return out;
+    return sec;
   }
 
   /** People waiting for the host's approval (auth.ts): approve or refuse each. */
@@ -340,7 +360,7 @@ export class SharePanel {
       });
       list.appendChild(h('li', {}, e.name, h('small', {}, `${e.ip} · ${time(e.at)}`), ok, no));
     }
-    return h('section', { cls: 'rc-entry' }, h('h4', {}, `입장 요청 (${this.session.entries.length})`), list);
+    return section(`입장 요청 (${this.session.entries.length})`, { aside: '승인해야 들어옵니다', cls: 'rc-entry' }, list);
   }
 
   /** Change my display name and colour; also kept for next time (profile-store.ts). */
@@ -418,14 +438,14 @@ export class SharePanel {
     name.select();
   }
 
-  private hostSection(): HTMLElement {
+  /** 참여 링크 (host): the direct link, the relay link, link management and entry approval. */
+  private linkSection(): HTMLElement {
     const s = this.adminState;
-    const sec = h('section', { cls: 'rc-host' }, h('h4', {}, '공유'));
+    const sec = section('참여 링크', { cls: 'rc-host' });
     if (!s) {
       sec.appendChild(h('p', { cls: 'rc-muted' }, '불러오는 중…'));
       return sec;
     }
-    sec.append(h('p', { cls: 'rc-muted' }, '같은 망(직접 연결)'));
     const link = h('input', { readOnly: true, value: s.invite.revoked ? '(링크 중지됨)' : s.invite.url, cls: 'rc-link' });
     const copy = h('button', { type: 'button', textContent: '복사' });
     copy.addEventListener('click', () => {
@@ -435,9 +455,19 @@ export class SharePanel {
     const qr = h('button', { type: 'button', textContent: 'QR', title: '휴대폰·태블릿 카메라로 찍을 QR 코드' });
     qr.disabled = s.invite.revoked;
     qr.addEventListener('click', () => showLinkQr(s.invite.url, '같은 망(직접 연결) 참여 링크', QR_NOTE));
-    sec.append(h('div', { cls: 'rc-row' }, link, copy, qr));
+    const direct = group('같은 망 (직접 연결)', h('div', { cls: 'rc-row' }, link, copy, qr));
     const left = Math.max(0, Math.round((s.invite.expiresAt - Date.now()) / 60_000));
-    sec.append(h('p', { cls: 'rc-muted' }, s.invite.revoked ? '새 참여가 중지되었습니다.' : `링크 유효: ${time(s.invite.expiresAt)}까지 (${left}분 남음)`));
+    direct.append(h('p', { cls: 'rc-muted' }, s.invite.revoked ? '새 참여가 중지되었습니다.' : `링크 유효: ${time(s.invite.expiresAt)}까지 (${left}분 남음)`));
+    if (s.lan.all.length > 1) {
+      const sel = h('select', {});
+      for (const a of s.lan.all) sel.appendChild(h('option', { value: a.address, selected: a.address === s.lan.current }, `${a.address} (${a.name}${a.virtual ? ', 가상' : ''})`));
+      sel.addEventListener('change', () => void this.act('lan', { address: sel.value }));
+      direct.append(h('label', { cls: 'rc-row' }, '주소 ', sel));
+    }
+    sec.append(direct);
+
+    const relay = this.relaySection(s);
+    if (relay.length) sec.append(group('다른 망 (중계 서버)', ...relay));
 
     const extend = h('button', { type: 'button', textContent: '30분 연장' });
     extend.addEventListener('click', () => void this.act('invite/extend', { minutes: 30 }));
@@ -448,7 +478,6 @@ export class SharePanel {
     });
     const revoke = h('button', { type: 'button', textContent: '참여 중지' });
     revoke.addEventListener('click', () => void this.act('invite/revoke', {}));
-    sec.append(h('div', { cls: 'rc-row' }, extend, reissue, revoke));
 
     // entry approval (user decision 2026-12-16: on by default, the host may turn it off for this session)
     const appr = h('input', { type: 'checkbox', checked: this.session.approval });
@@ -460,24 +489,19 @@ export class SharePanel {
       void this.act('entry/mode', { on: appr.checked });
     });
     sec.append(
-      h(
-        'label',
-        { cls: 'rc-row' },
-        appr,
-        ' 입장 승인 받기',
-        h('small', {}, appr.checked ? ' — 링크를 받은 사람도 호스트가 승인해야 들어옵니다. 승인된 이름은 바꿀 수 없습니다.' : ' — 링크를 가진 사람은 누구나 바로 들어옵니다.'),
+      group(
+        '링크 관리',
+        h('div', { cls: 'rc-row' }, extend, reissue, revoke),
+        option(appr, '입장 승인 받기', appr.checked ? '링크를 받은 사람도 호스트가 승인해야 들어옵니다. 승인된 이름은 바꿀 수 없습니다.' : '링크를 가진 사람은 누구나 바로 들어옵니다.'),
       ),
     );
+    return sec;
+  }
 
-    sec.append(...this.relaySection(s));
-
-    if (s.lan.all.length > 1) {
-      const sel = h('select', {});
-      for (const a of s.lan.all) sel.appendChild(h('option', { value: a.address, selected: a.address === s.lan.current }, `${a.address} (${a.name}${a.virtual ? ', 가상' : ''})`));
-      sel.addEventListener('change', () => void this.act('lan', { address: sel.value }));
-      sec.append(h('label', { cls: 'rc-row' }, '주소 ', sel));
-    }
-
+  /** 저장과 종료 (host): save to the Hangul file, end the session. */
+  private saveSection(): HTMLElement {
+    const s = this.adminState;
+    const sec = section('저장과 종료', { aside: s?.dirty ? '저장하지 않은 편집 있음' : '' });
     const save = h('button', { type: 'button', textContent: '저장', title: '한글 파일(.hwpx)로 저장합니다 (원본 옆의 _공동편집.hwpx, 원본은 바꾸지 않음)' });
     save.addEventListener('click', () =>
       void this.act('save', {}, (r) => {
@@ -494,44 +518,22 @@ export class SharePanel {
       }
       if (!confirm('공동편집을 끝낼까요? 모든 참여자의 연결이 끊어집니다.')) return;
       let save = true;
-      if (s.dirty && !confirm(`저장하지 않은 편집이 있습니다. 한글 파일(.hwpx)로 저장할까요?\n[확인] 저장하고 종료  [취소] 저장하지 않고 종료`)) {
+      if (s?.dirty && !confirm(`저장하지 않은 편집이 있습니다. 한글 파일(.hwpx)로 저장할까요?\n[확인] 저장하고 종료  [취소] 저장하지 않고 종료`)) {
         if (!confirm('저장하지 않고 끝냅니다. 저장하지 않은 편집은 모두 사라지고 복구할 수 없습니다. 계속할까요?')) return;
         save = false;
       }
       void this.act('end', { save });
     });
     sec.append(h('div', { cls: 'rc-row' }, save, end));
-    if (s.saved) sec.append(h('p', { cls: 'rc-muted' }, `마지막 저장: ${time(s.saved.ts)} — ${s.saved.path}`));
-    if (s.forms) sec.append(this.formRow());
+    if (s?.saved) sec.append(h('p', { cls: 'rc-muted' }, `마지막 저장: ${time(s.saved.ts)} — ${s.saved.path}`));
     return sec;
-  }
-
-  /** "양식으로 저장": the current document becomes a form in this PC's forms folder (start screen "양식으로 시작"). */
-  private formRow(): HTMLElement {
-    const name = h('input', { type: 'text', cls: 'rc-form-name', placeholder: '양식 이름', maxLength: 60, value: this.formName });
-    name.addEventListener('input', () => (this.formName = name.value));
-    const btn = h('button', { type: 'button', textContent: '양식으로 저장', title: '지금 문서를 양식으로 저장합니다. 시작 화면의 [양식으로 시작]에서 새 문서를 만들 때 씁니다.' });
-    const saveForm = (replace: boolean): void =>
-      void this.act('form', { name: name.value, replace }, (r) => {
-        if (r.ok) {
-          this.formName = '';
-          toast(`양식으로 저장했습니다: ${String(r.path)}`);
-        } else if (r.exists && confirm(`같은 이름의 양식이 있습니다. 바꿀까요?\n${name.value.trim()}`)) {
-          saveForm(true);
-        }
-      });
-    btn.addEventListener('click', () => saveForm(false));
-    name.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.isComposing) saveForm(false);
-    });
-    return h('div', { cls: 'rc-row' }, name, btn);
   }
 
   /** "다른 망(중계 서버)": address, connect / disconnect, status and the relay link. */
   private relaySection(s: AdminState): HTMLElement[] {
     const r = s.relay;
     if (!r) return [];
-    const out: HTMLElement[] = [h('p', { cls: 'rc-muted' }, '다른 망(중계 서버)')];
+    const out: HTMLElement[] = [];
     const on = r.status !== 'off' && r.status !== 'stopped';
     if (!on) {
       const addr = h('input', { placeholder: '중계 서버 주소 (예: 10.0.0.5:7800)', value: r.address || r.suggest || '', cls: 'rc-link' });

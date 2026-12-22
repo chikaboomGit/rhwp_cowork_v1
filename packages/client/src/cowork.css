@@ -172,11 +172,11 @@
 }
 
 .rc-panel-body {
-  width: 340px;
-  max-height: 70vh;
+  width: 360px;
+  max-height: 75vh;
   overflow: auto;
   margin-bottom: 6px;
-  padding: 10px 12px;
+  padding: 10px;
   border: 1px solid #d1d5db;
   border-radius: 8px;
   background: #fff;
@@ -186,15 +186,81 @@
   bottom: 100%;
 }
 
-.rc-panel-body h4 {
-  margin: 10px 0 4px;
-  font-size: 12px;
+.rc-doc {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0 2px 6px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.rc-doc small {
+  flex: none;
+  margin-left: auto;
+  font-weight: 400;
   color: #6b7280;
 }
 
-.rc-doc {
+/* one card per section (share-panel.ts section()) */
+.rc-sec {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #f9fafb;
+}
+
+.rc-sec > h4 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #e5e7eb;
+  font-size: 13px;
+  font-weight: 700;
+  color: #111827;
+}
+
+.rc-sec > h4 small {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+  color: #6b7280;
+}
+
+/* a labelled part of a card (같은 망 / 다른 망 / 링크 관리) */
+.rc-group + .rc-group {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed #d1d5db;
+}
+
+.rc-group-label {
+  font-size: 12px;
   font-weight: 600;
-  word-break: break-all;
+  color: #374151;
+}
+
+/* a switch with its explanation on the line below */
+.rc-opt {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 6px;
+  margin: 6px 0;
+  cursor: pointer;
+}
+
+.rc-opt input {
+  margin: 3px 0 0;
+}
+
+.rc-opt small {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #6b7280;
 }
 
 .rc-users,
@@ -228,12 +294,13 @@
   margin-left: 4px;
 }
 
-.rc-entry {
-  margin: 0 -8px 6px;
-  padding: 4px 8px;
-  border-radius: 6px;
+.rc-sec.rc-entry {
   background: #fff7e0;
-  border: 1px solid #f5c451;
+  border-color: #f5c451;
+}
+
+.rc-sec.rc-entry > h4 {
+  border-bottom-color: #f5c451;
 }
 
 .rc-dot {
@@ -261,6 +328,26 @@
   margin: 2px 0;
   color: #6b7280;
   font-size: 12px;
+}
+
+/* the panel's ordinary buttons (복사, QR, 30분 연장, 내보내기 …) */
+.rc-panel-body button:not(.rc-primary) {
+  padding: 2px 8px;
+  border: 1px solid #d1d5db;
+  border-radius: 4px;
+  background: #fff;
+  color: #111827;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.rc-panel-body button:not(.rc-primary):hover:not(:disabled) {
+  background: #f3f4f6;
+}
+
+.rc-panel-body button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .rc-primary {
@@ -521,6 +608,71 @@
 
 .rc-qr-box button {
   padding: 4px 18px;
+}
+
+/* 양식 > 양식으로 저장… (form-dialog.ts) */
+#rc-form-save {
+  position: fixed;
+  inset: 0;
+  z-index: 10001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(17, 24, 39, 0.45);
+  font: 13px/1.5 system-ui, 'Malgun Gothic', sans-serif;
+  color: #111827;
+}
+
+.rc-dialog-box {
+  width: min(400px, 92vw);
+  padding: 16px 18px 14px;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
+}
+
+.rc-dialog-title {
+  margin-bottom: 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.rc-dialog-note {
+  margin: 0 0 10px;
+  color: #4b5563;
+}
+
+.rc-dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.rc-dialog-field input {
+  padding: 4px 6px;
+  font: inherit;
+  font-weight: 400;
+}
+
+.rc-dialog-error {
+  margin: 6px 0 0;
+  color: #b91c1c;
+}
+
+.rc-dialog-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.rc-dialog-buttons button {
+  padding: 4px 16px;
+}
+
+.rc-dialog-buttons .rc-primary {
+  margin: 0;
 }
 
 /* zoom out / percentage / zoom in, left of the [공동편집] chip (its own control) */

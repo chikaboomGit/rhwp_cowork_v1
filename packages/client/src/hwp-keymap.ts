@@ -1,11 +1,13 @@
-// Hancom Hangul style chord shortcuts (Ctrl+N, x) mapped to rhwp-studio commands.
+// Hancom Hangul style chord shortcuts (Ctrl+N, x and Ctrl+K, x) mapped to rhwp-studio commands.
 // Browsers reserve Ctrl+N (new window), so rhwp-studio moved its chords to Ctrl+M, x but
 // handles only A, Z, N, S and M there. We take both Ctrl+N (desktop app: no menu
 // accelerators, the key reaches the page) and Ctrl+M (browsers) before rhwp sees them, so
-// the same second keys work with either prefix. rhwp never sees the first key, so its own
+// the same second keys work with either prefix. rhwp's Ctrl+K chord lacks E (누름틀), so Ctrl+K is
+// taken here too, in the document only (as rhwp does). rhwp never sees the first key, so its own
 // pending-chord state cannot leak into the next keystroke.
-// Keys are matched by physical key (KeyboardEvent.code), so the Korean IME state
-// does not matter.
+// Keys are matched by physical key (KeyboardEvent.code). While a chord waits for its second key, the
+// focus rests on a non-editable element: the Korean IME does not compose that key (a jamo in the
+// document, or a key event the browser reports only as "Process").
 
 import { confirmDialogOnEnter, dialogMnemonic, dispatchCommand, relabelShortcut, textarea, toast, toggleCharShapeAttr } from './rhwp-adapter.ts';
 
@@ -98,7 +100,33 @@ export const HANCOM_CTRL_N: Record<string, { cmd: string; label: string }> = {
   KeyK: { cmd: 'field:edit', label: '누름틀 고치기' },
 };
 
+/**
+ * Ctrl+K, <key>: rhwp-studio's own Ctrl+K chords (engine/input-handler-keyboard.ts chordMapK; re-check on
+ * rhwp upgrades) and 누름틀 (E) as in Hangul, which rhwp labels "Ctrl+K+E" but never bound.
+ */
+export const HANCOM_CTRL_K: Record<string, { cmd: string; label: string }> = {
+  KeyH: { cmd: 'insert:hyperlink', label: '하이퍼링크' },
+  KeyB: { cmd: 'insert:bookmark', label: '책갈피' },
+  KeyN: { cmd: 'format:para-num-shape', label: '문단 번호 모양' },
+  KeyE: { cmd: 'insert:field', label: '누름틀' },
+};
+
 const CHORD_TIMEOUT_MS = 2000;
+
+/** Where the focus waits for a chord's second key (not editable, so no IME composition). */
+let chordSink: HTMLElement | null = null;
+
+function sink(): HTMLElement {
+  if (!chordSink) {
+    chordSink = document.createElement('div');
+    chordSink.id = 'rc-chord-sink';
+    chordSink.tabIndex = -1;
+    chordSink.setAttribute('aria-hidden', 'true');
+    chordSink.style.cssText = 'position:fixed;left:-10000px;top:0;width:1px;height:1px;overflow:hidden;outline:none';
+    document.body.appendChild(chordSink);
+  }
+  return chordSink;
+}
 
 /** Autocomplete's keys (Tab accepts, Esc closes, anything else cancels); true = the key was used. */
 let suggestionKeys: ((e: KeyboardEvent) => boolean) | null = null;
@@ -109,7 +137,30 @@ export function setSuggestionKeys(fn: (e: KeyboardEvent) => boolean): void {
 const MODIFIERS = ['Control', 'Shift', 'Alt', 'Meta', 'Process'];
 
 export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (key: string) => void) => void }): void {
-  let pending = 0;
+  /** A chord waiting for its second key: its map, its timeout, and whether the focus was parked. */
+  let pending: { keys: Record<string, { cmd: string; label: string }>; timer: number; parked: boolean } | null = null;
+  const endChord = (refocus: boolean): void => {
+    if (!pending) return;
+    const { timer, parked } = pending;
+    pending = null;
+    window.clearTimeout(timer);
+    if (refocus && parked && document.activeElement === chordSink) textarea()?.focus({ preventScroll: true });
+  };
+  const startChord = (keys: Record<string, { cmd: string; label: string }>): void => {
+    endChord(true);
+    const ta = textarea();
+    const parked = Boolean(ta && document.activeElement === ta);
+    // a syllable being composed is committed by the blur, before the chord's second key
+    if (parked) sink().focus({ preventScroll: true });
+    pending = { keys, timer: window.setTimeout(() => endChord(true), CHORD_TIMEOUT_MS), parked };
+  };
+  // a click elsewhere while a chord waits ends it (the second key goes where the click put the focus); when the
+  // window loses the focus instead (Alt+Tab), the sink keeps it: give it back to the document for the return
+  sink().addEventListener('blur', () => {
+    const back = Boolean(pending?.parked) && document.activeElement === chordSink;
+    endChord(false);
+    if (back) textarea()?.focus({ preventScroll: true });
+  });
   for (const k of Object.values(HANCOM_CTRL_FKEYS)) relabelShortcut(k.cmd, k.rhwpLabel, k.label);
   // desktop app: Alt+Space is taken in the main process (before Windows' window menu) and arrives here
   opts.onShellKey?.((key) => void typeSpecialSpace(key));
@@ -123,12 +174,11 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
         return;
       }
       if (pending && !MODIFIERS.includes(e.key)) {
-        window.clearTimeout(pending);
-        pending = 0;
+        const hit = pending.keys[e.code];
+        endChord(true); // the document gets the focus back before the command runs (caret, dialogs)
         // the chord owns its second key, mapped or not (as in Hangul)
         e.preventDefault();
         e.stopImmediatePropagation();
-        const hit = HANCOM_CTRL_N[e.code];
         if (hit && !dispatchCommand(hit.cmd)) toast(`${hit.label}: 지금은 실행할 수 없습니다.`);
         return;
       }
@@ -169,7 +219,14 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
       if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && (e.code === 'KeyN' || e.code === 'KeyM')) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        pending = window.setTimeout(() => (pending = 0), CHORD_TIMEOUT_MS);
+        startChord(HANCOM_CTRL_N);
+        return;
+      }
+      // Ctrl+K in the document (rhwp takes it only there too; elsewhere it stays the browser's)
+      if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && e.code === 'KeyK' && ta && document.activeElement === ta) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        startChord(HANCOM_CTRL_K);
       }
     },
     { capture: true },
