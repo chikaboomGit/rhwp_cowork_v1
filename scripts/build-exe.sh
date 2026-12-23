@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the single portable Windows exe (packages/desktop/release/rhwp-cowork.exe) on Linux.
+# Build the single portable Windows exe (packages/desktop/release/rhwp-cowork-<version>.exe) on Linux.
 #   scripts/build-exe.sh            release: takes the release WASM of this rhwp and patch set from .cache/wasm
 #                                   (scripts/build-wasm.sh builds and keeps it) and stops when there is none
 #   scripts/build-exe.sh --dev      test build: version "<next>-dev-build<YYYYMMDDHHMMSS>" (scripts/dev-version.mjs), with whatever
@@ -10,8 +10,10 @@
 # Steps: editor bundle -> desktop bundle (+ trust server default) -> hash list of the served files ->
 # electron-builder (portable, x64) inside the electronuserland/builder:wine image, with our launcher
 # packages/desktop/nsis/portable.nsi mounted over electron-builder's template -> trust server file
-# release/<version>.json (with the exe hash), the relay launcher rhwp-cowork-relay.bat and a copy of the exe
-# named after the version (rhwp-cowork-<version>.exe, kept when the next build overwrites rhwp-cowork.exe).
+# release/<version>.json (with the exe hash) and the relay launcher rhwp-cowork-relay.bat -> checks inside the packaged
+# Electron and of the launcher under wine -> one exe per build (user decision 2026-12-23): electron-builder's
+# rhwp-cowork.exe becomes rhwp-cowork-<version>.exe and older exes in release/ are deleted (the .bat starts the newest
+# rhwp*.exe next to it). A failed check leaves rhwp-cowork.exe and the older exes as they are.
 # Needs Docker and Node 24 (npm install done).
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -70,15 +72,19 @@ docker run --rm \
   electronuserland/builder:wine \
   bash -ec "node /project/node_modules/electron-builder/cli.js --win portable --x64 --config electron-builder.yml --publish never $builder_args; chown -R $(id -u):$(id -g) release"
 
-ls -l packages/desktop/release/*.exe
-cp packages/desktop/relay/rhwp-cowork-relay.bat packages/desktop/release/
-node scripts/build-manifest.mjs --app "$version" --exe packages/desktop/release/rhwp-cowork.exe
-# same bytes, so the hash in <version>.json holds for the copy too
-cp packages/desktop/release/rhwp-cowork.exe "packages/desktop/release/rhwp-cowork-$version.exe"
-echo "versioned copy: packages/desktop/release/rhwp-cowork-$version.exe"
+rel=packages/desktop/release
+ls -l "$rel/rhwp-cowork.exe"
+cp packages/desktop/relay/rhwp-cowork-relay.bat "$rel/"
+node scripts/build-manifest.mjs --app "$version" --exe "$rel/rhwp-cowork.exe"
 node scripts/site-defaults.mjs
-echo "give packages/desktop/release/$version.json to the administrator to take in and upload to the trust server"
 # the host runs in Electron's Node (BoringSSL): check the encrypted WebSocket there, not only in plain Node
 scripts/electron-crypto-check.sh
 # the launcher keeps the app and checks it before every start: check that under wine too
-scripts/portable-cache-check.sh
+scripts/portable-cache-check.sh "$rel/rhwp-cowork.exe"
+
+# one exe per build, named after its version (user decision 2026-12-23); the hash in <version>.json is of these bytes
+exe="rhwp-cowork-$version.exe"
+mv -f "$rel/rhwp-cowork.exe" "$rel/$exe"
+find "$rel" -maxdepth 1 -type f -iname 'rhwp*.exe' ! -name "$exe" -printf 'removed older exe: %f\n' -delete
+echo "exe: $rel/$exe ($(stat -c %s "$rel/$exe") B)"
+echo "give $rel/$version.json to the administrator to take in and upload to the trust server"

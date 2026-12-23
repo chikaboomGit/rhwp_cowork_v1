@@ -4,6 +4,7 @@
 # against the SHA-256 list from afterSign before every start.
 appId: kr.rhwp.cowork
 productName: rhwp 공동편집
+# the build scripts rename it to rhwp-cowork-<version>.exe once their checks passed and delete older exes in release/
 artifactName: rhwp-cowork.exe
 directories:
   output: release

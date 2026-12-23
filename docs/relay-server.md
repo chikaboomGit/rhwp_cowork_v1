@@ -24,7 +24,7 @@
 | 검증 해시 | 신뢰 서버 `https://otmgt.fss.or.kr/rhwp/manifests/<버전>.json`(Apache 정적 파일, 담당자가 반입·업로드). https만 | 중계 서버를 거쳐 받기(바꿔치기 가능) |
 | 업데이트 | 중간안: 묻고 → 중계 서버에서 exe 받기 → 신뢰 서버의 exe 해시로 확인 → exe 옆에 `rhwp-cowork-<버전>.exe` → [새 버전으로 열기] | 실행 중인 exe 바꿔 끼우기(Windows 실기 확인 뒤 따로 정함) |
 | 검증 서버가 멈춤 | 참여자: 경고 뒤 승인하면 지금 버전으로 접속. 확인 못 한 exe는 설치하지 않음 | 무조건 차단 |
-| 실행 | 같은 exe `--relay`, 빌드가 내놓는 `rhwp-cowork-relay.bat`을 관리자가 실행. 서비스 등록 없음 | Windows 서비스(관리자 권한, Electron) |
+| 실행 | 같은 exe `--relay`, 빌드가 내놓는 `rhwp-cowork-relay.bat`을 관리자가 실행(0.9.6부터 bat은 같은 폴더의 가장 최근 `rhwp*.exe`를 실행). 서비스 등록 없음 | Windows 서비스(관리자 권한, Electron) |
 | 등록 키 | 없음. 대신 IP별 등록 횟수·세션 수 상한, `--allow-hosts` | 키(사용자 선택) |
 
 ## 3. 설계

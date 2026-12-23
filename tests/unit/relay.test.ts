@@ -227,6 +227,13 @@ test('relay settings: command line, settings file and the .bat launcher', () => 
   assert.equal(c.config.port, 7800);
   assert.equal(c.config.sessionPort, 7800, 'the launcher keeps everything on 7800');
   assert.equal(c.config.maxSessions, 100);
+  // builds name the exe after the version (user decision 2026-12-23): the .bat starts the newest rhwp*.exe next to
+  // it (last written first, files with the .exe extension only), so an update needs the new exe only
+  assert.match(text, /^for \/f "delims=" %%F in \('dir \/b \/a-d \/o-d \/t:w "%~dp0rhwp\*\.exe" 2\^>nul'\) do if not defined RC_EXE if \/i "%%~xF"=="\.exe" set "RC_EXE=%%F"\r$/m);
+  assert.match(text, /^start "" "%~dp0%RC_EXE%" --relay /m);
+  assert.match(text, /^if defined RC_EXE goto run\r$/m);
+  // the start line of the .bat before 0.9.6 still reads
+  assert.deepEqual(batArguments('@echo off\r\nstart "" "%~dp0rhwp-cowork.exe" --relay --port 7800\r\n'), ['--relay', '--port', '7800']);
 });
 
 // --------------------------------------------------------- trust server

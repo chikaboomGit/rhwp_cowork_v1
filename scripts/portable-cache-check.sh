@@ -4,10 +4,14 @@
 # unpacking, a changed or an added file makes it unpack again, another build's app-* folder is removed, a version still
 # running from the folder makes this one run from a folder of its own (and take the folder back later), and after an
 # update (--after-update) it waits for the old version to close.
-# Needs: packages/desktop/release/rhwp-cowork.exe and win-unpacked (scripts/build-exe.sh) and Docker
+#   scripts/portable-cache-check.sh [<exe>]   default: packages/desktop/release/rhwp-cowork.exe (build-exe.sh runs it
+#                                             before renaming it), afterwards e.g. release/rhwp-cowork-<version>.exe
+# Needs the exe, packages/desktop/release/win-unpacked (scripts/build-exe.sh) and Docker
 # (electronuserland/builder:wine). The app runs as Node (ELECTRON_RUN_AS_NODE) with a probe that writes its path.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+exe="$(realpath "${1:-$repo/packages/desktop/release/rhwp-cowork.exe}")"
+[ -f "$exe" ] || { echo "portable-cache-check: no $exe (pass the built exe)" >&2; exit 2; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cat > "$work/probe.cjs" <<'EOF'
@@ -22,7 +26,7 @@ fail() { echo "FAIL $*" >&2; exit 1; }
 # one start of the launcher (more arguments go to the app); prints the unix path of the folder the app ran from
 start() {
   rm -f /w/out.txt
-  ELECTRON_RUN_AS_NODE=1 timeout -k 10 300 wine /rel/rhwp-cowork.exe 'Z:\w\probe.cjs' 'Z:\w\out.txt' "$@" >/dev/null 2>&1 || true
+  ELECTRON_RUN_AS_NODE=1 timeout -k 10 300 wine /launcher/rhwp-cowork.exe 'Z:\w\probe.cjs' 'Z:\w\out.txt' "$@" >/dev/null 2>&1 || true
   [ -s /w/out.txt ] || fail "the app did not start (or wine hung)"
   dirname "$(winepath -u "$(tr -d '\r' < /w/out.txt)")"
 }
@@ -85,6 +89,6 @@ wait "$holder" || true
 echo "OK portable launcher keeps the app in one folder for every version and checks it (first start ${first} s, next ${next} s under wine); a changed and an added file were unpacked again, another build's folder was removed; a version still running from it made this one run from its own folder (${busy} s) and take the folder back later; after an update it waited for the old version (${waited} s)"
 EOF
 docker run --rm --network none -e WINEDEBUG=-all \
-  -v "$repo/packages/desktop/release":/rel:ro -v "$work":/w \
+  -v "$repo/packages/desktop/release":/rel:ro -v "$exe":/launcher/rhwp-cowork.exe:ro -v "$work":/w \
   electronuserland/builder:wine bash /w/check.sh 2>&1 | tail -n 1 | tee "$work/result"
 grep -q '^OK' "$work/result"

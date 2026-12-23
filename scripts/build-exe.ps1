@@ -1,4 +1,4 @@
-# Windows version of scripts/build-exe.sh: builds packages\desktop\release\rhwp-cowork.exe
+# Windows version of scripts/build-exe.sh: builds packages\desktop\release\rhwp-cowork-<version>.exe
 # natively on Windows 10/11, without Docker (Windows PowerShell 5.1 or PowerShell 7).
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1 -Wasm         # release build (hours the first time)
@@ -14,8 +14,9 @@
 # Steps: (optional) rhwp WASM -> editor bundle -> desktop bundle (+ trust server default) -> hash list
 # of the served files -> electron-builder (portable, x64; our launcher packages\desktop\nsis\portable.nsi
 # swapped in for electron-builder's template during the build) -> trust server file release\<version>.json
-# (with the exe hash), the relay launcher rhwp-cowork-relay.bat (docs/relay-server.md) and a copy
-# of the exe named rhwp-cowork-<version>.exe (kept when the next build overwrites rhwp-cowork.exe).
+# (with the exe hash), the relay launcher rhwp-cowork-relay.bat (docs/relay-server.md) -> one exe per
+# build (user decision 2026-12-23): electron-builder's rhwp-cowork.exe becomes rhwp-cowork-<version>.exe and
+# older exes in release\ are deleted (the .bat starts the newest rhwp*.exe next to it).
 # Needs: Node 24+, vendor\rhwp (scripts\fetch-rhwp.ps1); for -Wasm also rustup (the toolchain
 # pinned in vendor\rhwp\rust-toolchain.toml is installed on first use) and wasm-pack 0.15.0
 # (cargo install wasm-pack@0.15.0 --locked). The first run downloads npm packages, crates and
@@ -166,15 +167,24 @@ try {
     Move-Item -LiteralPath $templateKept -Destination $template -Force
 }
 
-$exe = Join-Path $desktop 'release\rhwp-cowork.exe'
-if (-not (Test-Path -LiteralPath $exe)) { throw "the build finished but $exe is missing" }
-$size = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB)
-Copy-Item -LiteralPath (Join-Path $desktop 'relay\rhwp-cowork-relay.bat') -Destination (Join-Path $desktop 'release') -Force
-Invoke-Checked 'trust server file' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version --exe $exe }
-# same bytes, so the hash in <version>.json holds for the copy too
-$versioned = Join-Path $desktop "release\rhwp-cowork-$version.exe"
-Copy-Item -LiteralPath $exe -Destination $versioned -Force
+$release = Join-Path $desktop 'release'
+$built = Join-Path $release 'rhwp-cowork.exe'
+if (-not (Test-Path -LiteralPath $built)) { throw "the build finished but $built is missing" }
+$size = [math]::Round((Get-Item -LiteralPath $built).Length / 1MB)
+Copy-Item -LiteralPath (Join-Path $desktop 'relay\rhwp-cowork-relay.bat') -Destination $release -Force
+Invoke-Checked 'trust server file' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version --exe $built }
 Invoke-Checked 'site defaults' { & node (Join-Path $root 'scripts\site-defaults.mjs') }
+# one exe per build, named after its version (user decision 2026-12-23); the hash in <version>.json is of these bytes
+$exeName = "rhwp-cowork-$version.exe"
+$exe = Join-Path $release $exeName
+Move-Item -LiteralPath $built -Destination $exe -Force
+foreach ($old in @(Get-ChildItem -LiteralPath $release -File | Where-Object { $_.Name -like 'rhwp*' -and $_.Extension -eq '.exe' -and $_.Name -ne $exeName })) {
+    try {
+        Remove-Item -LiteralPath $old.FullName -Force
+        Write-Host "removed older exe: $($old.Name)"
+    } catch {
+        Write-Warning "could not remove $($old.Name) (still running?): $($_.Exception.Message)"
+    }
+}
 Write-Host "done: $exe ($size MB)"
-Write-Host "versioned copy: $versioned"
 Write-Host "give packages\desktop\release\$version.json to the administrator to take in and upload to the trust server"

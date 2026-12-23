@@ -90,7 +90,8 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   The PowerShell script stays ASCII (Korean text reaches it through environment variables) and must keep passing
   `tests/unit/hangul-import.test.ts` (fake Hangul, needs pwsh or Docker). It travels in the environment variable
   `RHWP_HANGUL_SCRIPT` (run by a one-line `-EncodedCommand`), since it no longer fits the command line.
-- Relay server ("우체부", `docs/relay-server.md`, `rhwp-cowork.exe --relay`, launched by `rhwp-cowork-relay.bat`): an allowlist
+- Relay server ("우체부", `docs/relay-server.md`, `rhwp-cowork.exe --relay`, launched by `rhwp-cowork-relay.bat`, which starts
+  the newest `rhwp*.exe` in its folder since 0.9.6, so an update needs only the new exe; `batArguments` reads its start line): an allowlist
   gateway, not a byte pipe. It forwards only `relayRoute()` (`packages/protocol/src/relay.ts`): its own hash-checked editor and
   join page, the two join-page JSON calls (answers rebuilt by `checkInviteBody`/`checkJoinBody`, the cookie header built by the
   relay) and `/ws` (hello, then sealed binary frames only). Since 0.9.0 (user decision 2026-12-17) every session shares one
@@ -232,9 +233,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   class C, i.e. a document lock, and log `[cowork] uncatalogued mutation` once).
 - Dev host: `npm run host -- <doc.hwp> [--relay 127.0.0.1:7800]` (serves `packages/client/dist`, prints host and invite URLs).
 - Dev relay: `npm run relay -- [--port 7800] [--session-port 7801] [--vllm-url=http://h:8000] [--relay-log-level debug]` (serves `packages/client/dist` without a hash list).
-- `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json`, copies `rhwp-cowork-relay.bat`
-  and keeps a versioned copy `rhwp-cowork-<version>.exe` (same bytes; `build-exe.ps1` too);
-  its last step (`electron-crypto-check.sh`) checks direct and relayed encrypted joins inside the packaged Electron.
+- `scripts/build-exe.sh [--dev] [--manifest-url <url>]` also writes `release/<version>.json` and copies `rhwp-cowork-relay.bat`;
+  `electron-crypto-check.sh` checks direct and relayed encrypted joins inside the packaged Electron. It leaves one exe
+  (user decision 2026-12-23): once the checks passed, electron-builder's `rhwp-cowork.exe` becomes `release/rhwp-cowork-<version>.exe`
+  and older `rhwp*.exe` in `release/` are deleted (`build-exe.ps1` too; `<version>.json` files stay).
 - Training data from a relay's record: `node scripts/export-training.ts <train.sqlite> --format kto|dpo|sft|stats [--out f.jsonl]`
   (read-only; `--since`/`--until`/`--model`, `--eval-share 0.1 --eval-out eval.jsonl`).
 - Suggestion settings against recorded contexts: `RHWP_VLLM_KEY=... node scripts/replay-eval.ts <train.sqlite> --vllm-url=<url>

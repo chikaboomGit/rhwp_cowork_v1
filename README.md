@@ -81,7 +81,7 @@ npm install
 scripts/build-exe.sh
 ```
 
-결과물은 `packages/desktop/release/rhwp-cowork.exe`입니다.
+결과물은 `packages/desktop/release/rhwp-cowork-<버전>.exe` 하나입니다(빌드할 때 그 폴더의 예전 exe는 지움).
 
 ### 개발
 

@@ -301,10 +301,11 @@ export function electronRefusesArgs(args: readonly string[]): boolean {
   return args.slice(0, -1).some(urlLikeArg);
 }
 
-/** Arguments of the start line in rhwp-cowork-relay.bat ("start "" "%~dp0rhwp-cowork.exe" --relay ..."). */
+/** Arguments of the start line in rhwp-cowork-relay.bat: `start "" "%~dp0%RC_EXE%" --relay ...` (the newest
+ *  rhwp*.exe next to the .bat, since 0.9.6) or `start "" "%~dp0rhwp-cowork.exe" --relay ...` (before). */
 export function batArguments(bat: string): string[] | null {
   const line = bat.split(/\r\n/).find((l) => /^start\s/i.test(l.trim()));
   if (!line) return null;
-  const m = /"%~dp0rhwp-cowork\.exe"\s+(.*)$/i.exec(line.trim());
+  const m = /"%~dp0[^"]+"\s+(.*)$/i.exec(line.trim());
   return m ? m[1]!.split(/\s+/).filter(Boolean) : null;
 }
