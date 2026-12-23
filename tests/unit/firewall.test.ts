@@ -35,8 +35,13 @@ test('verdict: no rule on a private network is missing, on a public one public',
 test('verdict: an allow rule for the exe on that profile', () => {
   const ok = report(['category=Private', ...PROFILES, 'rule=Allow|Domain, Private|Any|Any|exe']);
   assert.equal(firewallVerdict(ok, PORT), 'ok');
-  // the rule from [허용 설정] does not cover a public network
+  // the rule of 0.9.6 test builds before 2026-12-23 (domain and private only) does not cover a public network
   assert.equal(firewallVerdict(report(['category=Public', ...PROFILES, 'rule=Allow|Domain, Private|Any|Any|exe']), PORT), 'public');
+  // what a staff PC showed (2026-12-23): public networks, that rule and Windows' block rules from a cancelled question;
+  // after the fix: Windows' rules gone, the allow rule for every profile
+  const seen = ['category=Public', 'category=Public', ...PROFILES, 'rule=Allow|Domain, Private|Any|Any|exe', 'rule=Block|Public|TCP|Any|exe', 'rule=Block|Public|UDP|Any|exe'];
+  assert.equal(firewallVerdict(report(seen), PORT), 'blocked');
+  assert.equal(firewallVerdict(report(['category=Public', 'category=Public', ...PROFILES, 'rule=Allow|Domain, Private, Public|TCP|Any|exe']), PORT), 'ok');
   assert.equal(firewallVerdict(report(['category=Public', ...PROFILES, 'rule=Allow|Any|TCP|Any|exe']), PORT), 'ok');
   // UDP only (Windows makes a TCP and a UDP rule) does not let the link in
   assert.equal(firewallVerdict(report(['category=Private', ...PROFILES, 'rule=Allow|Private|UDP|Any|exe']), PORT), 'missing');
@@ -74,14 +79,16 @@ test('verdict: unreadable rules are unknown', () => {
   assert.equal(firewallVerdict(parseFirewallReport(['category=Private', ...PROFILES].join('\n')), PORT), 'unknown');
 });
 
-test('texts: [허용 설정] is offered except on a public network; messages after the fix', () => {
+test('texts: [허용 설정] is offered whenever the link is in the way, public networks too; messages after the fix', () => {
   assert.deepEqual(
     (['blocked', 'missing', 'public', 'unknown'] as const).map((s) => firewallInfo(s).canFix),
-    [true, true, false, true],
+    [true, true, true, true],
   );
   assert.equal(firewallInfo('ok').canFix, false);
   assert.equal(fixMessage('ok', 'ok').ok, true);
   assert.equal(fixMessage('ok', 'blocked').ok, false);
+  // the rule covers public networks now: still public after it means a policy in the way
+  assert.match(fixMessage('ok', 'public').text, /기관 보안 정책/);
   assert.equal(fixMessage('cancelled', null).ok, false);
   assert.match(fixMessage('failed', null).text, /전산 담당자/);
 });
@@ -92,6 +99,7 @@ test('guide: the exe path quoted for PowerShell, the port', () => {
   assert.ok(g.includes(`-Program 'C:\\Users\\o''neil\\AppData`), g);
   assert.ok(g.includes('TCP 7700'));
   assert.ok(g.includes(exe));
+  assert.ok(g.includes('-Protocol TCP -Profile Domain,Private,Public'), g);
   assert.equal(psQuote('a\u2019b'), "'a\u2019\u2019b'");
 });
 
@@ -146,8 +154,8 @@ function Get-NetFirewallPortFilter { param($PolicyStore) @($global:spec.rules) |
 function Get-NetFirewallRule { param($PolicyStore, $Direction, $Enabled)
   @($global:spec.rules) | Where-Object { $_.dir -eq $Direction -and ($null -eq $Enabled -or $_.enabled -eq $Enabled) } | ForEach-Object { [pscustomobject]@{ InstanceID = $_.id; Name = $_.id; DisplayName = $_.display; Action = $_.action; Profile = $_.profile } } }
 function Remove-NetFirewallRule { param($Name, $PolicyStore) [Console]::Out.WriteLine('@@FAKE remove ' + $Name + ' ' + $PolicyStore) }
-function New-NetFirewallRule { param($DisplayName, $Direction, $Action, $Program, [Alias('Profile')]$Prof, $Enabled, $PolicyStore)
-  [Console]::Out.WriteLine('@@FAKE new ' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ name = $DisplayName; dir = $Direction; action = $Action; program = $Program; profile = @($Prof); enabled = $Enabled; store = $PolicyStore })))
+function New-NetFirewallRule { param($DisplayName, $Direction, $Action, $Program, $Protocol, [Alias('Profile')]$Prof, $Enabled, $PolicyStore)
+  [Console]::Out.WriteLine('@@FAKE new ' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ name = $DisplayName; dir = $Direction; action = $Action; program = $Program; protocol = $Protocol; profile = @($Prof); enabled = $Enabled; store = $PolicyStore })))
 }
 `;
 
@@ -256,7 +264,8 @@ $global:spec = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'spec.json')) | C
   };
 }
 
-const allowRule = (exe: string) => ({ name: 'rhwp-cowork', dir: 'Inbound', action: 'Allow', program: exe, profile: ['Domain', 'Private'], enabled: 'True', store: 'PersistentStore' });
+// every profile, public too (user decision 2026-12-23), TCP only
+const allowRule = (exe: string) => ({ name: 'rhwp-cowork', dir: 'Inbound', action: 'Allow', program: exe, protocol: 'TCP', profile: ['Domain', 'Private', 'Public'], enabled: 'True', store: 'PersistentStore' });
 
 test('PowerShell: the fix removes block rules of this exe, old rhwp-cowork rules and rules of earlier builds, then allows it', { skip }, () => {
   const root = "C:\\Users\\o'neil\\AppData\\Local\\rhwp-cowork";
@@ -276,9 +285,12 @@ test('PowerShell: the fix removes block rules of this exe, old rhwp-cowork rules
     // gone, but not in the unpack folder: not ours to remove
     { id: 'x3', dir: 'Inbound', display: 'other', program: 'C:\\gone\\other.exe', action: 'Allow', profile: 'Any' },
     { id: 'x4', dir: 'Inbound', display: 'other', program: `${root}-old\\x.exe`, action: 'Allow', profile: 'Any' },
+    // Windows' rules for the temp folder 0.9.2 and before unpacked to (gone), and another program in that temp folder
+    { id: 't1', dir: 'Inbound', display: 'rhwp-cowork.exe', program: "c:\\users\\o'neil\\appdata\\local\\temp\\rhwp-cowork\\rhwp-cowork.exe", action: 'Allow', profile: 'Private, Public' },
+    { id: 'x5', dir: 'Inbound', display: 'other', program: "C:\\Users\\o'neil\\AppData\\Local\\Temp\\other\\x.exe", action: 'Allow', profile: 'Any' },
   ]);
   assert.equal(r.status, 0, r.stdout);
-  assert.deepEqual(r.removed, ['b1 PersistentStore', 'o1 PersistentStore', 'o2 PersistentStore', 'w1 PersistentStore', 'w2 PersistentStore']);
+  assert.deepEqual(r.removed, ['b1 PersistentStore', 'o1 PersistentStore', 'o2 PersistentStore', 'w1 PersistentStore', 'w2 PersistentStore', 't1 PersistentStore']);
   assert.deepEqual(r.added, [allowRule(exe)]);
 });
 

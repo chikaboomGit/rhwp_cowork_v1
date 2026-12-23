@@ -77,8 +77,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   question may be open), the share panel's 같은 망 card keeps a warning (`firewallBox`) and the check runs every minute
   until ok; unknown (rules not readable) shows a grey note only. [허용 설정] runs the fix elevated (UAC through
   ShellExecute runas; the exe path travels inside the encoded command, environment variables do not cross UAC): removes this
-  exe's inbound Block rules and `rhwp-cowork` rules of this exe or of vanished paths, adds `rhwp-cowork` Allow for
-  Domain,Private (never Public: IT's decision). [안내 복사] copies the path, port and commands for IT. `--firewall` runs the
+  exe's inbound Block rules and `rhwp-cowork` rules of this exe or of vanished paths (any rule of an exe gone from the
+  unpack folder or from 0.9.2's `%LOCALAPPDATA%\Temp\rhwp-cowork`), adds `rhwp-cowork` Allow, TCP, for Domain,Private,Public
+  (user decision 2026-12-23, replacing "never Public": staff PCs see the LAN as a public network, and a rule without
+  Public left Windows asking at every listen and a cancelled question as a block rule reported at every start). [안내 복사] copies the path, port and commands for IT. `--firewall` runs the
   same fix for the user who runs it. `tests/unit/firewall.test.ts` runs the scripts against fake cmdlets (pwsh or Docker).
 - DRM-encrypted documents are taken from the Hangul program (`packages/desktop/src/hangul-import.ts`, rules from
   `docs/hwp_lesson_learn/README.md`): open with ShellExecute, attach through the ROT, `GetTextFile("HWP","")`; never COM Open(),

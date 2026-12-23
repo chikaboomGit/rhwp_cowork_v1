@@ -9,8 +9,10 @@
 // The check runs PowerShell's NetSecurity cmdlets on the active store (no network, no files) and reports only
 // enum values; the verdict is made here. [허용 설정] runs the fix elevated (UAC): it removes the inbound block
 // rules Windows made for this exe when its question was cancelled, old rhwp-cowork rules of this exe or of exes
-// that are gone, and any rule of an exe gone from the unpack folder, then adds an allow rule for the domain and
-// private profiles. The scripts stay ASCII; the
+// that are gone, and any rule of an exe gone from the unpack folder (or from the temp folder of 0.9.2 and before),
+// then adds a TCP allow rule for every profile. Public too (user decision 2026-12-23): the institution's LAN shows as
+// a public network on staff PCs, and a rule without it left Windows asking again at every listen, its cancelled
+// question becoming a block rule that the check reported at every hosting start. The scripts stay ASCII; the
 // exe path reaches the check through an environment variable and the elevated fix inside its encoded command
 // (environment variables do not cross UAC). No electron import: tests/unit/firewall.test.ts runs this module.
 
@@ -19,8 +21,8 @@ import { powershellPath } from './hangul-import.ts';
 
 /**
  * ok: LAN participants can connect (allowed, or the firewall is off for this network); blocked: a block rule
- * applies; missing: no allow rule for a domain/private network; public: no allow rule on a public network (the
- * fix allows domain and private only); unknown: the rules could not be read.
+ * applies; missing: no allow rule for a domain/private network; public: no allow rule on a public network (as
+ * after the fix of 0.9.6 test builds before 2026-12-23, which left public out); unknown: the rules could not be read.
  */
 export type FirewallState = 'ok' | 'blocked' | 'missing' | 'public' | 'unknown';
 
@@ -83,23 +85,28 @@ $ProgressPreference = 'SilentlyContinue'
 $exe = @@EXE@@
 $name = '${FW_RULE_NAME}'
 try {
-  # the unpack folder, this exe's grandparent (...\rhwp-cowork\app or app-<version>-<id>): rules of exes gone from it
-  # were left by earlier builds, Windows' own rules too. String splitting, not Split-Path: the same on every PowerShell
-  $root = ''
+  # the unpack folder, this exe's grandparent (...\rhwp-cowork\app or app-<version>-<id>), and the temp folder 0.9.2 and
+  # before unpacked to (...\Local\Temp\rhwp-cowork): rules of exes gone from them were left by earlier builds, Windows'
+  # own rules too. String splitting, not Split-Path: the same on every PowerShell
+  $roots = @()
   $parts = $exe -split '\\'
-  if ($parts.Count -ge 3 -and $parts[-2] -match '^app(-|$)' -and $parts[-3] -ieq '${UNPACK_DIR_NAME}') { $root = ($parts[0..($parts.Count - 3)] -join '\') + '\' }
+  if ($parts.Count -ge 4 -and $parts[-2] -match '^app(-|$)' -and $parts[-3] -ieq '${UNPACK_DIR_NAME}') {
+    $base = ($parts[0..($parts.Count - 4)] -join '\') + '\'
+    $roots = @(($base + '${UNPACK_DIR_NAME}\'), ($base + 'Temp\' + '${UNPACK_DIR_NAME}\'))
+  }
   $prog = @{}
   foreach ($f in @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore)) { $prog[[string]$f.InstanceID] = [Environment]::ExpandEnvironmentVariables([string]$f.Program) }
   foreach ($r in @(Get-NetFirewallRule -PolicyStore PersistentStore -Direction Inbound)) {
     $p = [string]$prog[[string]$r.InstanceID]
     $mine = $p -ieq $exe
     $ours = [string]$r.DisplayName -eq $name
-    $kept = $root -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
+    $kept = $false
+    foreach ($x in $roots) { if ($p.StartsWith($x, [StringComparison]::OrdinalIgnoreCase)) { $kept = $true } }
     $gone = $false
     if (($ours -or $kept) -and $p -and $p -ne 'Any' -and -not $mine) { try { $gone = -not (Test-Path -LiteralPath $p) } catch { $gone = $false } }
     if (($mine -and ($ours -or [string]$r.Action -eq 'Block')) -or $gone) { Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore }
   }
-  New-NetFirewallRule -DisplayName $name -Direction Inbound -Action Allow -Program $exe -Profile Domain,Private -Enabled True -PolicyStore PersistentStore | Out-Null
+  New-NetFirewallRule -DisplayName $name -Direction Inbound -Action Allow -Program $exe -Protocol TCP -Profile Domain,Private,Public -Enabled True -PolicyStore PersistentStore | Out-Null
   exit 0
 } catch {
   exit 2
@@ -212,7 +219,7 @@ export interface FirewallInfo {
   state: FirewallState;
   title: string;
   note: string;
-  /** [허용 설정] helps (not on a public network, where the allow rule does not apply). */
+  /** [허용 설정] is offered (every state but ok; its rule covers public networks too). */
   canFix: boolean;
 }
 
@@ -223,8 +230,8 @@ const TEXTS: Record<FirewallState, { title: string; note: string }> = {
   blocked: { title: 'Windows 방화벽이 이 프로그램으로 들어오는 연결을 막고 있습니다.', note: `같은 망 참여자가 직접 링크로 들어오지 못합니다. ${ASK_FIX}` },
   missing: { title: 'Windows 방화벽에 이 프로그램의 허용 규칙이 없습니다.', note: `같은 망 참여자가 직접 링크로 들어오지 못할 수 있습니다. ${ASK_FIX}` },
   public: {
-    title: '이 PC의 네트워크가 "공용 네트워크"로 되어 있어 같은 망 참여자가 들어오지 못합니다.',
-    note: '전산 담당자에게 네트워크 종류를 "개인" 또는 도메인으로 바꾸거나 이 프로그램을 허용해 달라고 요청하세요. [안내 복사]로 보낼 안내를 복사할 수 있습니다.',
+    title: '이 PC의 네트워크가 "공용 네트워크"인데 이 프로그램은 공용에서 허용되어 있지 않습니다.',
+    note: `같은 망 참여자가 직접 링크로 들어오지 못합니다. [허용 설정]은 공용 네트워크에서도 허용합니다. ${ASK_FIX}`,
   },
   unknown: {
     title: 'Windows 방화벽 허용 여부를 확인하지 못했습니다.',
@@ -233,7 +240,7 @@ const TEXTS: Record<FirewallState, { title: string; note: string }> = {
 };
 
 export function firewallInfo(state: FirewallState): FirewallInfo {
-  return { state, ...TEXTS[state], canFix: state !== 'ok' && state !== 'public' };
+  return { state, ...TEXTS[state], canFix: state !== 'ok' };
 }
 
 /** The dialog when hosting starts and the firewall is in the way. */
@@ -251,8 +258,7 @@ export function fixMessage(result: FixResult, state: FirewallState | null): { ok
   if (result === 'cancelled') return { ok: false, text: '방화벽 허용을 취소했습니다. 공유 패널의 [허용 설정]으로 다시 할 수 있습니다.' };
   if (result === 'failed') return { ok: false, text: '방화벽 허용 규칙을 넣지 못했습니다. [안내 복사]로 전산 담당자에게 보낼 안내를 복사하세요.' };
   if (state === 'ok') return { ok: true, text: '방화벽 허용을 마쳤습니다. 같은 망 참여자가 직접 링크로 들어올 수 있습니다.' };
-  if (state === 'public') return { ok: false, text: '허용 규칙은 넣었지만 이 PC의 네트워크가 "공용"이라 아직 막혀 있습니다. 전산 담당자에게 네트워크 종류를 바꿔 달라고 요청하세요.' };
-  if (state === 'blocked' || state === 'missing') {
+  if (state === 'blocked' || state === 'missing' || state === 'public') {
     return { ok: false, text: '허용 규칙을 넣었지만 아직 막혀 있습니다(기관 보안 정책일 수 있음). [안내 복사]로 전산 담당자에게 보낼 안내를 복사하세요.' };
   }
   return { ok: true, text: '방화벽 허용 규칙을 넣었습니다.' };
@@ -272,10 +278,10 @@ export function firewallGuide(exe: string, port: number, state: FirewallState): 
     '',
     '관리자 권한 PowerShell에서 실행할 명령:',
     `Get-NetFirewallApplicationFilter -Program ${q} -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule`,
-    `New-NetFirewallRule -DisplayName '${FW_RULE_NAME}' -Direction Inbound -Action Allow -Program ${q} -Profile Domain,Private`,
+    `New-NetFirewallRule -DisplayName '${FW_RULE_NAME}' -Direction Inbound -Action Allow -Program ${q} -Protocol TCP -Profile Domain,Private,Public`,
     '',
     '· 첫 줄은 Windows가 이 프로그램에 만든 차단 규칙을 지웁니다(없으면 아무 일도 하지 않음).',
-    '· 네트워크 종류가 "공용"이면 이 규칙이 적용되지 않습니다. 네트워크 종류를 개인 또는 도메인으로 바꾸거나 -Profile에 Public을 더해야 합니다.',
+    '· 회사 망이 "공용 네트워크"로 잡힌 PC가 있어 공용까지 허용합니다(받는 연결 TCP만).',
     '· 새 버전도 같은 폴더에 풀리므로 한 번 허용하면 됩니다(다른 버전이 실행 중일 때 연 버전은 따로 풀려 다시 허용해야 합니다).',
     '· 직원 계정으로 프로그램을 연 채 공유 패널의 [허용 설정]을 누르고, Windows 확인 창에 관리자 계정을 넣어도 됩니다.',
   ].join('\n');
