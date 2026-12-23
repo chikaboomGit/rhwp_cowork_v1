@@ -454,8 +454,61 @@ function editorWindow(url: string, title: string): BrowserWindow {
       detail: `${failedUrl}\n${desc}\n\n호스트 PC에서 공동편집이 실행 중인지, 같은 네트워크에 있는지, 방화벽이 허용되어 있는지 확인해 주세요.`,
     });
   });
+  watchEditorRenderer(win, url);
   void win.loadURL(url);
   return win;
+}
+
+/** One line per event in userData\editor.log (reasons and codes only, never document text). */
+function logEditor(line: string): void {
+  try {
+    appendFileSync(join(app.getPath('userData'), 'editor.log'), `[${new Date().toISOString()}] ${line}\n`);
+  } catch {
+    /* not important */
+  }
+}
+
+/**
+ * A white editor window (user report 2026-12-23, not reproduced): when the page's renderer dies or hangs, the window
+ * stayed white without a word (no menu, so no Ctrl+R either). Now the host or participant is asked to load the
+ * page again (the session goes on in the host's hub, nothing is lost), and editor.log keeps what happened.
+ */
+function watchEditorRenderer(win: BrowserWindow, url: string): void {
+  let asking = false;
+  const offer = async (message: string, other: string): Promise<void> => {
+    if (asking || win.isDestroyed()) return;
+    asking = true;
+    try {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'error',
+        title: 'rhwp 공동편집',
+        message,
+        detail: '공동편집 세션은 계속 진행 중입니다. [다시 불러오기]를 누르면 편집 화면을 다시 엽니다(편집한 내용은 호스트에 그대로 있습니다).',
+        buttons: ['다시 불러오기', other],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      });
+      if (response !== 0 || win.isDestroyed()) return;
+      logEditor('reload');
+      if (win.webContents.getURL()) win.webContents.reload();
+      else void win.loadURL(url);
+    } finally {
+      asking = false;
+    }
+  };
+  win.webContents.on('render-process-gone', (_e, d) => {
+    logEditor(`render-process-gone reason=${d.reason} exitCode=${d.exitCode}`);
+    if (d.reason !== 'clean-exit') void offer('편집 화면이 멈췄습니다.', '닫기');
+  });
+  win.on('unresponsive', () => {
+    logEditor('unresponsive');
+    void offer('편집 화면이 응답하지 않습니다.', '기다리기');
+  });
+  win.on('responsive', () => logEditor('responsive'));
+  win.webContents.on('did-fail-load', (_e, code, desc) => {
+    if (code !== -3) logEditor(`did-fail-load code=${code} ${desc}`);
+  });
 }
 
 let altSpaceOwner: BrowserWindow | null = null;
