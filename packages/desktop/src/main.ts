@@ -615,6 +615,11 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
   }
   const name = host.hub.doc.name;
   if (opts.doc) remember({ kind: 'doc', target: opts.doc, label: basename(opts.doc) });
+  // the Hangul file "저장" writes (blank and form starts included) is what the host opens next time: on top of the
+  // start page's recent documents (user report 2026-12-23: saved files were missing there)
+  host.hub.on((e) => {
+    if (e.t === 'saved') remember({ kind: 'doc', target: e.path, label: basename(e.path) });
+  });
   startWin?.close();
   hostWin = editorWindow(host.hostUrl, `${name} — rhwp 공동편집 (호스트)`);
   // an entry request needs the host's answer: bring it to their attention even from the tray
@@ -1280,7 +1285,8 @@ function registerIpc(): void {
     return {
       version: app.getVersion(),
       busy: busyText,
-      recent: recentList(),
+      // a document that is gone (moved, deleted) cannot be opened from the list
+      recent: recentList().filter((r) => r.kind !== 'doc' || existsSync(r.target)),
       recover: DocStore.list(sessionsRoot())
         .filter((m) => !m.endedAt)
         .slice(0, 5)
