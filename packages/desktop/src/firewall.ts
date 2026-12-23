@@ -1,13 +1,16 @@
 // Windows Firewall and the direct link (user request 2026-12-23): LAN participants connect to the host PC, so
 // the exe that listens (process.execPath, the unpacked app; not the portable launcher) needs an inbound allow
-// rule. Every build unpacks to its own folder (%LOCALAPPDATA%\rhwp-cowork\app-<version>-<hash>), and a standard
-// user cannot approve Windows' own question, so a missing or blocked rule is easy to miss: the relay link
-// (outgoing) works while the direct link does not.
+// rule. A standard user cannot approve Windows' own question, so a missing or blocked rule is easy to miss: the
+// relay link (outgoing) works while the direct link does not. Rules name a program by its path; every version is
+// unpacked to the same %LOCALAPPDATA%\rhwp-cowork\app (nsis/portable.nsi, since 0.9.6), so one allow rule holds for
+// later versions too. Builds before that (and a version started while another still runs from app) used
+// app-<version>-<hash> folders of their own: the fix removes the rules of exes gone from there.
 //
 // The check runs PowerShell's NetSecurity cmdlets on the active store (no network, no files) and reports only
 // enum values; the verdict is made here. [허용 설정] runs the fix elevated (UAC): it removes the inbound block
-// rules Windows made for this exe when its question was cancelled, and old rhwp-cowork rules of this exe or of
-// exes that are gone, then adds an allow rule for the domain and private profiles. The scripts stay ASCII; the
+// rules Windows made for this exe when its question was cancelled, old rhwp-cowork rules of this exe or of exes
+// that are gone, and any rule of an exe gone from the unpack folder, then adds an allow rule for the domain and
+// private profiles. The scripts stay ASCII; the
 // exe path reaches the check through an environment variable and the elevated fix inside its encoded command
 // (environment variables do not cross UAC). No electron import: tests/unit/firewall.test.ts runs this module.
 
@@ -22,6 +25,8 @@ import { powershellPath } from './hangul-import.ts';
 export type FirewallState = 'ok' | 'blocked' | 'missing' | 'public' | 'unknown';
 
 export const FW_RULE_NAME = 'rhwp-cowork';
+/** The launcher's folder under %LOCALAPPDATA% (electron-builder.yml portable.unpackDirName). */
+export const UNPACK_DIR_NAME = 'rhwp-cowork';
 
 /** What the check prints: `profile=<name>|<enabled>|<default inbound>`, `category=<network category>` (of the
  *  link address's interface, else of every connected network), `rule=<action>|<profiles>|<protocol>|<local ports>|<exe|any>`
@@ -78,14 +83,20 @@ $ProgressPreference = 'SilentlyContinue'
 $exe = @@EXE@@
 $name = '${FW_RULE_NAME}'
 try {
+  # the unpack folder, this exe's grandparent (...\rhwp-cowork\app or app-<version>-<id>): rules of exes gone from it
+  # were left by earlier builds, Windows' own rules too. String splitting, not Split-Path: the same on every PowerShell
+  $root = ''
+  $parts = $exe -split '\\'
+  if ($parts.Count -ge 3 -and $parts[-2] -match '^app(-|$)' -and $parts[-3] -ieq '${UNPACK_DIR_NAME}') { $root = ($parts[0..($parts.Count - 3)] -join '\') + '\' }
   $prog = @{}
   foreach ($f in @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore)) { $prog[[string]$f.InstanceID] = [Environment]::ExpandEnvironmentVariables([string]$f.Program) }
   foreach ($r in @(Get-NetFirewallRule -PolicyStore PersistentStore -Direction Inbound)) {
     $p = [string]$prog[[string]$r.InstanceID]
     $mine = $p -ieq $exe
     $ours = [string]$r.DisplayName -eq $name
+    $kept = $root -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
     $gone = $false
-    if ($ours -and $p -and $p -ne 'Any' -and -not $mine) { try { $gone = -not (Test-Path -LiteralPath $p) } catch { $gone = $false } }
+    if (($ours -or $kept) -and $p -and $p -ne 'Any' -and -not $mine) { try { $gone = -not (Test-Path -LiteralPath $p) } catch { $gone = $false } }
     if (($mine -and ($ours -or [string]$r.Action -eq 'Block')) -or $gone) { Remove-NetFirewallRule -Name $r.Name -PolicyStore PersistentStore }
   }
   New-NetFirewallRule -DisplayName $name -Direction Inbound -Action Allow -Program $exe -Profile Domain,Private -Enabled True -PolicyStore PersistentStore | Out-Null
@@ -265,7 +276,7 @@ export function firewallGuide(exe: string, port: number, state: FirewallState): 
     '',
     '· 첫 줄은 Windows가 이 프로그램에 만든 차단 규칙을 지웁니다(없으면 아무 일도 하지 않음).',
     '· 네트워크 종류가 "공용"이면 이 규칙이 적용되지 않습니다. 네트워크 종류를 개인 또는 도메인으로 바꾸거나 -Profile에 Public을 더해야 합니다.',
-    '· 새 버전을 쓰면 프로그램 폴더가 바뀌므로 다시 허용해야 합니다.',
+    '· 새 버전도 같은 폴더에 풀리므로 한 번 허용하면 됩니다(다른 버전이 실행 중일 때 연 버전은 따로 풀려 다시 허용해야 합니다).',
     '· 직원 계정으로 프로그램을 연 채 공유 패널의 [허용 설정]을 누르고, Windows 확인 창에 관리자 계정을 넣어도 됩니다.',
   ].join('\n');
 }

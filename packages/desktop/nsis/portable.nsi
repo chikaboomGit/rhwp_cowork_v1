@@ -1,10 +1,16 @@
 ; rhwp-cowork portable launcher: electron-builder's templates/nsis/portable.nsi (app-builder-lib 26.18.0), changed
 ; so that the app is unpacked once and kept instead of on every start (user decision 2026-12-19):
-; - the app lives in %LOCALAPPDATA%\rhwp-cowork\app-<version>-<package id> and stays there after the app ends;
+; - every version lives in the same folder, %LOCALAPPDATA%\rhwp-cowork\app (user request 2026-12-23: Windows Firewall
+;   allows a program by its path, so the allow rule given once must hold for later versions), and stays there after
+;   the app ends;
 ; - before every start each kept file is checked against the SHA-256 list baked into this exe at build time
-;   (nsis/cache-hashes.cjs, afterSign hook) and the number of files must match: a changed, missing or added file
-;   means the folder is unpacked again from this exe, which the updater checked against the trust server;
-; - folders of other builds are removed when no program runs from them (their exe can be deleted).
+;   (nsis/cache-hashes.cjs, afterSign hook) and the number of files must match: a changed, missing or added file, or
+;   another build, means the folder is unpacked again from this exe, which the updater checked against the trust server;
+; - the folder is replaced only when no program runs from it (its exe can be deleted). Right after an update
+;   (--after-update) the old version is still closing, so that is waited for up to 30 s, else 3 s; while another
+;   version still runs from it, this build uses a folder of its own, app-<version>-<package id> (as before 0.9.6;
+;   Windows then asks about that exe once more);
+; - app-* folders other than the one in use are removed when no program runs from them.
 ; scripts/build-exe.sh mounts this file over the template inside its container, scripts/build-exe.ps1 swaps it in
 ; for the build; cache-hashes.cjs refuses to build without it. After an electron-builder upgrade compare with the
 ; new template and update APP_BUILDER_LIB in cache-hashes.cjs.
@@ -15,6 +21,8 @@
 !ifndef RC_CACHE_FILE_COUNT
   !error "the hash list (RHWP_CACHE_HASHES) defines no RC_CACHE_FILE_COUNT"
 !endif
+; updater.ts AFTER_UPDATE: the new version started by the old one, which quits right after
+!define RC_AFTER_UPDATE "--after-update"
 
 # https://github.com/electron-userland/electron-builder/issues/3972#issuecomment-505171582
 CRCCheck off
@@ -28,6 +36,8 @@ Var rcCount
 Var rcAlg
 Var rcBuf
 Var rcDigest
+Var rcArgs
+Var rcTries
 
 Function .onInit
   !ifndef SPLASH_IMAGE
@@ -127,6 +137,34 @@ Function rcCheckCache
 checkEnd:
 FunctionEnd
 
+; $rcOk = 1 when no program runs from $INSTDIR: it has no exe, or its exe could be deleted (Windows keeps the exe of
+; a running program, wine too)
+Function rcFolderFree
+  StrCpy $rcOk 1
+  IfFileExists "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 freeEnd
+  ClearErrors
+  Delete "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+  IfErrors 0 freeEnd
+  StrCpy $rcOk 0
+freeEnd:
+FunctionEnd
+
+; $rcTries: how many times (250 ms apart) to try freeing the folder; 120 (30 s) when the parameters hold --after-update
+Function rcWaitBudget
+  StrCpy $rcTries 12
+  StrLen $2 "${RC_AFTER_UPDATE}"
+  StrCpy $1 0
+budgetLoop:
+  StrCpy $3 $rcArgs $2 $1
+  StrCmp $3 "" budgetEnd
+  StrCmp $3 "${RC_AFTER_UPDATE}" budgetFound
+  IntOp $1 $1 + 1
+  Goto budgetLoop
+budgetFound:
+  StrCpy $rcTries 120
+budgetEnd:
+FunctionEnd
+
 ; other builds' folders, unless a program still runs from one (its exe cannot be deleted then)
 Function rcRemoveOtherBuilds
   FindFirst $1 $2 "$rcRoot\app-*"
@@ -152,16 +190,40 @@ Section
   !endif
 
   StrCpy $rcRoot "$LOCALAPPDATA\${UNPACK_DIR_NAME}"
-  ; the package's SHA-512 tells builds of the same version apart (test builds)
-  !ifdef APP_64_HASH
-    StrCpy $0 "${APP_64_HASH}" 16
-  !else
-    StrCpy $0 "build"
-  !endif
-  StrCpy $INSTDIR "$rcRoot\app-${VERSION}-$0"
+  ${StdUtils.GetAllParameters} $rcArgs 0
+  ; the same folder for every version: Windows Firewall's allow rule for its exe holds for later versions
+  StrCpy $INSTDIR "$rcRoot\app"
 
   Call rcOpenHasher
   Call rcCheckCache
+  ${If} $rcOk != 1
+    ; another build or a changed file: replace it once no program runs from it
+    Call rcWaitBudget
+    ${Do}
+      Call rcFolderFree
+      ${If} $rcOk == 1
+        ${ExitDo}
+      ${EndIf}
+      IntOp $rcTries $rcTries - 1
+      ${If} $rcTries <= 0
+        ${ExitDo}
+      ${EndIf}
+      Sleep 250
+    ${Loop}
+    ${If} $rcOk == 1
+      StrCpy $rcOk 0
+    ${Else}
+      ; another version still runs from it: a folder of this build's own; the package's SHA-512 tells builds of the
+      ; same version apart (test builds)
+      !ifdef APP_64_HASH
+        StrCpy $0 "${APP_64_HASH}" 16
+      !else
+        StrCpy $0 "build"
+      !endif
+      StrCpy $INSTDIR "$rcRoot\app-${VERSION}-$0"
+      Call rcCheckCache
+    ${EndIf}
+  ${EndIf}
   Call rcCloseHasher
 
   ${If} $rcOk != 1
@@ -211,13 +273,12 @@ Section
   System::Call 'Kernel32::SetEnvironmentVariable(t, t)i ("PORTABLE_EXECUTABLE_DIR", "$EXEDIR").r0'
   System::Call 'Kernel32::SetEnvironmentVariable(t, t)i ("PORTABLE_EXECUTABLE_FILE", "$EXEPATH").r0'
   System::Call 'Kernel32::SetEnvironmentVariable(t, t)i ("PORTABLE_EXECUTABLE_APP_FILENAME", "${APP_FILENAME}").r0'
-  ${StdUtils.GetAllParameters} $R0 0
 
   !ifdef SPLASH_IMAGE
     BgImage::Destroy
   !endif
 
-  ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" $R0' $0
+  ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" $rcArgs' $0
   SetErrorLevel $0
 
   ; the app stays for the next start

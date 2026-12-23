@@ -1102,7 +1102,8 @@ function openJoin(url: string): void {
 // Windows Firewall and the direct link (user request 2026-12-23, firewall.ts): checked when hosting starts and
 // every minute while it is in the way; the host gets a dialog once per hosting session and the share panel keeps
 // a warning with [허용 설정] until the check passes. The rule is for process.execPath, the unpacked exe that
-// listens (not the portable launcher), so it has to be given again for every new version.
+// listens (not the portable launcher); every version is unpacked to the same folder (nsis/portable.nsi), so it is
+// given once.
 
 const FIREWALL_TITLE = 'rhwp 공동편집 — 방화벽';
 let firewall: FirewallInfo | null = null;
@@ -1205,7 +1206,7 @@ async function addFirewallRule(): Promise<number> {
     type: r === 'ok' ? 'info' : 'warning',
     title: FIREWALL_TITLE,
     message: r === 'ok' ? '방화벽 허용 규칙(rhwp-cowork)을 넣었습니다.' : r === 'cancelled' ? '방화벽 허용을 취소했습니다.' : '방화벽 허용 규칙을 넣지 못했습니다.',
-    detail: `프로그램: ${process.execPath}\n이 사용자 계정으로 실행할 때 쓰는 파일입니다. 새 버전을 쓰면 다시 허용해야 합니다.`,
+    detail: `프로그램: ${process.execPath}\n이 사용자 계정으로 실행할 때 쓰는 파일입니다. 새 버전도 같은 자리에 풀리므로 한 번 허용하면 됩니다.`,
   });
   return r === 'ok' ? 0 : 1;
 }

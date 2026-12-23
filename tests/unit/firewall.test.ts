@@ -238,30 +238,66 @@ foreach ($c in $cases) {
   assert.equal(firewallVerdict(denied, PORT), 'unknown');
 });
 
-test('PowerShell: the fix removes block rules of this exe and old rhwp-cowork rules, then allows it', { skip }, () => {
-  const exe = "C:\\Users\\o'neil\\AppData\\Local\\rhwp-cowork\\app-2\\rhwp-cowork.exe";
-  const spec = {
-    rules: [
-      { id: 'b1', dir: 'Inbound', display: 'rhwp 공동편집', program: exe, action: 'Block', profile: 'Private' },
-      { id: 'a1', dir: 'Inbound', display: 'rhwp 공동편집', program: exe, action: 'Allow', profile: 'Public' },
-      { id: 'o1', dir: 'Inbound', display: 'rhwp-cowork', program: exe, action: 'Allow', profile: 'Domain, Private' },
-      { id: 'o2', dir: 'Inbound', display: 'rhwp-cowork', program: 'C:\\gone\\rhwp-cowork.exe', action: 'Allow', profile: 'Domain, Private' },
-      // another build's folder that is still there (an existing path inside the test container)
-      { id: 'o3', dir: 'Inbound', display: 'rhwp-cowork', program: '/etc/hostname', action: 'Allow', profile: 'Domain, Private' },
-      { id: 'x1', dir: 'Inbound', display: 'other', program: 'C:\\other.exe', action: 'Block', profile: 'Any' },
-      { id: 'x2', dir: 'Outbound', display: 'rhwp 공동편집', program: exe, action: 'Block', profile: 'Any' },
-    ],
-  };
+/** Runs the fix over fake rules: the ids it removed and the rules it added. */
+function runFix(exe: string, rules: object[]): { removed: string[]; added: unknown[]; status: number | null; stdout: string } {
   const { stdout, status } = runPs(
     String.raw`
 $global:spec = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'spec.json')) | ConvertFrom-Json
 & ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fix.txt'))))`,
     {},
-    { 'spec.json': JSON.stringify(spec), 'fix.txt': fixScript(exe) },
+    { 'spec.json': JSON.stringify({ rules }), 'fix.txt': fixScript(exe) },
   );
-  assert.equal(status, 0, stdout);
   const fake = stdout.split(/\r?\n/).filter((l) => l.startsWith('@@FAKE '));
-  assert.deepEqual(fake.filter((l) => l.startsWith('@@FAKE remove')), ['@@FAKE remove b1 PersistentStore', '@@FAKE remove o1 PersistentStore', '@@FAKE remove o2 PersistentStore']);
-  const added = fake.filter((l) => l.startsWith('@@FAKE new ')).map((l) => JSON.parse(l.slice('@@FAKE new '.length)));
-  assert.deepEqual(added, [{ name: 'rhwp-cowork', dir: 'Inbound', action: 'Allow', program: exe, profile: ['Domain', 'Private'], enabled: 'True', store: 'PersistentStore' }]);
+  return {
+    removed: fake.filter((l) => l.startsWith('@@FAKE remove ')).map((l) => l.split(' ').slice(2).join(' ')),
+    added: fake.filter((l) => l.startsWith('@@FAKE new ')).map((l) => JSON.parse(l.slice('@@FAKE new '.length))),
+    status,
+    stdout,
+  };
+}
+
+const allowRule = (exe: string) => ({ name: 'rhwp-cowork', dir: 'Inbound', action: 'Allow', program: exe, profile: ['Domain', 'Private'], enabled: 'True', store: 'PersistentStore' });
+
+test('PowerShell: the fix removes block rules of this exe, old rhwp-cowork rules and rules of earlier builds, then allows it', { skip }, () => {
+  const root = "C:\\Users\\o'neil\\AppData\\Local\\rhwp-cowork";
+  const exe = `${root}\\app-2\\rhwp-cowork.exe`;
+  const r = runFix(exe, [
+    { id: 'b1', dir: 'Inbound', display: 'rhwp 공동편집', program: exe, action: 'Block', profile: 'Private' },
+    { id: 'a1', dir: 'Inbound', display: 'rhwp 공동편집', program: exe, action: 'Allow', profile: 'Public' },
+    { id: 'o1', dir: 'Inbound', display: 'rhwp-cowork', program: exe, action: 'Allow', profile: 'Domain, Private' },
+    { id: 'o2', dir: 'Inbound', display: 'rhwp-cowork', program: 'C:\\gone\\rhwp-cowork.exe', action: 'Allow', profile: 'Domain, Private' },
+    // another build's folder that is still there (an existing path inside the test container)
+    { id: 'o3', dir: 'Inbound', display: 'rhwp-cowork', program: '/etc/hostname', action: 'Allow', profile: 'Domain, Private' },
+    // Windows' own rules for exes of earlier builds, gone from the unpack folder (any case)
+    { id: 'w1', dir: 'Inbound', display: 'rhwp 공동편집', program: `${root}\\app-1\\rhwp-cowork.exe`, action: 'Allow', profile: 'Private, Public' },
+    { id: 'w2', dir: 'Inbound', display: 'rhwp-cowork.exe', program: "c:\\users\\o'neil\\appdata\\local\\RHWP-COWORK\\app-0.9.5-dev-abc\\rhwp-cowork.exe", action: 'Block', profile: 'Public' },
+    { id: 'x1', dir: 'Inbound', display: 'other', program: 'C:\\other.exe', action: 'Block', profile: 'Any' },
+    { id: 'x2', dir: 'Outbound', display: 'rhwp 공동편집', program: exe, action: 'Block', profile: 'Any' },
+    // gone, but not in the unpack folder: not ours to remove
+    { id: 'x3', dir: 'Inbound', display: 'other', program: 'C:\\gone\\other.exe', action: 'Allow', profile: 'Any' },
+    { id: 'x4', dir: 'Inbound', display: 'other', program: `${root}-old\\x.exe`, action: 'Allow', profile: 'Any' },
+  ]);
+  assert.equal(r.status, 0, r.stdout);
+  assert.deepEqual(r.removed, ['b1 PersistentStore', 'o1 PersistentStore', 'o2 PersistentStore', 'w1 PersistentStore', 'w2 PersistentStore']);
+  assert.deepEqual(r.added, [allowRule(exe)]);
+});
+
+test('PowerShell: the fix for the shared app folder (0.9.6); outside the unpack folder nothing else is removed', { skip }, () => {
+  const root = 'C:\\Users\\u\\AppData\\Local\\rhwp-cowork';
+  const exe = `${root}\\app\\rhwp-cowork.exe`;
+  const old = `${root}\\app-0.9.6-dev-build20261223102816-0123456789abcdef\\rhwp-cowork.exe`;
+  const shared = runFix(exe, [
+    { id: 'k1', dir: 'Inbound', display: 'rhwp 공동편집', program: exe, action: 'Allow', profile: 'Private' },
+    { id: 'k2', dir: 'Inbound', display: 'rhwp 공동편집', program: exe, action: 'Block', profile: 'Public' },
+    { id: 'k3', dir: 'Inbound', display: 'rhwp 공동편집', program: old, action: 'Allow', profile: 'Private, Public' },
+  ]);
+  assert.equal(shared.status, 0, shared.stdout);
+  assert.deepEqual(shared.removed, ['k2 PersistentStore', 'k3 PersistentStore']);
+  assert.deepEqual(shared.added, [allowRule(exe)]);
+  // a development run (electron.exe elsewhere): the unpack folder is unknown, so only its own rules
+  const dev = 'C:\\dev\\node_modules\\electron\\dist\\electron.exe';
+  const outside = runFix(dev, [{ id: 'k3', dir: 'Inbound', display: 'rhwp 공동편집', program: old, action: 'Allow', profile: 'Private, Public' }]);
+  assert.equal(outside.status, 0, outside.stdout);
+  assert.deepEqual(outside.removed, []);
+  assert.deepEqual(outside.added, [allowRule(dev)]);
 });

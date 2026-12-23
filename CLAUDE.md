@@ -170,11 +170,14 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `templates/nsis/portable.nsi` during the build (bind mount in `build-exe.sh`, copy and restore in `build-exe.ps1`; the path is
   fixed inside app-builder-lib, so the `afterSign` hook `nsis/cache-hashes.cjs` refuses any app-builder-lib but 26.18.0 and
   electron-builder's own template: re-check the template on upgrades). The app is unpacked once into
-  `%LOCALAPPDATA%\rhwp-cowork\app-<version>-<16 hex of APP_64_HASH>` and kept (not deleted at exit). Every start compares the
+  `%LOCALAPPDATA%\rhwp-cowork\app`, the same folder for every version (user request 2026-12-23: Windows Firewall allows a
+  program by its path, so the allow rule is given once), and kept (not deleted at exit). Every start compares the
   file count and each file's SHA-256 (CNG through the System plugin) with the list the hook bakes in (`cache-hashes.nsh`,
-  plus `resources\elevate.exe`, which electron-builder adds after the hook) and unpacks again on any difference; other builds'
-  folders are removed only when their exe can be deleted (not running). `scripts/portable-cache-check.sh` (run by
-  `build-exe.sh`) checks this under wine. Chromium locales are cut to `ko` and `en-US` (`electronLanguages`).
+  plus `resources\elevate.exe`, which electron-builder adds after the hook) and unpacks again on any difference (another
+  build too), but only once no program runs from the folder (its exe can be deleted; up to 30 s after `--after-update`, else
+  3 s); while another version still runs from it, the build uses `app-<version>-<16 hex of APP_64_HASH>` of its own. Other
+  `app-*` folders are removed only when their exe can be deleted (not running). Do not make the path depend on the version
+  again. `scripts/portable-cache-check.sh` (run by `build-exe.sh`) checks this under wine. Chromium locales are cut to `ko` and `en-US` (`electronLanguages`).
 - Trust server for hash lists (manifests): `https://otmgt.fss.or.kr/rhwp/manifests/<version>.json` (user decision 2026-12-15;
   default in `site-defaults.json`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
   exe hash) for the administrator to take in and upload. Desktop updates (`updater.ts`) download from the relay, check against the

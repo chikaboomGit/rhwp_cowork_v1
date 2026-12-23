@@ -1,6 +1,7 @@
 # Single portable exe for Windows 10 (LTSC 2019/2021 included), no installation, no admin rights.
 # Its launcher is nsis/portable.nsi (swapped in by scripts/build-exe.sh / .ps1): the app is unpacked once into
-# %LOCALAPPDATA%\rhwp-cowork\app-<version>-<id> and checked against the SHA-256 list from afterSign before every start.
+# %LOCALAPPDATA%\rhwp-cowork\app (the same folder for every version, so Windows Firewall allows it once) and checked
+# against the SHA-256 list from afterSign before every start.
 appId: kr.rhwp.cowork
 productName: rhwp 공동편집
 artifactName: rhwp-cowork.exe
