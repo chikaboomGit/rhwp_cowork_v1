@@ -1,0 +1,287 @@
+diff --git a/src/document_core/queries/field_query.rs b/src/document_core/queries/field_query.rs
+index 5ab907fc..5e2a47ad 100644
+--- a/src/document_core/queries/field_query.rs
++++ b/src/document_core/queries/field_query.rs
+@@ -2508,7 +2508,15 @@ pub(crate) fn insert_field_in_para(
+ ) -> Result<(usize, usize), HwpError> {
+     let text_len = para.text.chars().count();
+     let start = char_offset.min(text_len);
+-    let gaps = raw_slot_gaps(para)?;
++    // [rhwp-cowork 0003] 자동 번호 자리표 글자도 슬롯으로 센다(새 번호 지정은 원래 순수 슬롯).
++    let gaps = slot_gaps(para, true)?;
++    // 자동 번호 바로 뒤에 넣으면 자리표 글자의 stride 가 8 을 넘어 `control_text_positions` 가
++    // 번호 자리를 알아보지 못한다(그 판별은 stride 정확히 8 을 요구). 그 한 자리만 거절한다.
++    if start > 0 && is_number_placeholder(para, start - 1) {
++        return Err(HwpError::InvalidField(
++            "자동 번호 바로 뒤에는 누름틀을 넣을 수 없습니다. 한 칸 띄우고 넣어 주세요.".into(),
++        ));
++    }
+     // 새 BEGIN·END는 시작 글자 바로 앞, 그 갭의 끝에 놓인다. 거기까지의 슬롯에서
+     // 거기까지 끝난 누름틀의 END를 빼면 앞에 남는 컨트롤 수다.
+     let insert_pos = gaps[start].1;
+@@ -2690,20 +2698,41 @@ fn invalid_raw_slots() -> HwpError {
+ /// 갭에 있어야 한다. 숨은 슬롯이 있거나 갭마다 거기까지의 슬롯 수가 이 배치와 맞지 않으면
+ /// 위치를 추정하지 않고 오류를 낸다.
+ pub(crate) fn raw_slot_gaps(para: &Paragraph) -> Result<Vec<(u32, u32)>, HwpError> {
++    slot_gaps(para, false)
++}
++
++/// [rhwp-cowork 0003] 자동 번호(0x12) 자리표 글자인가: 파서 두 경로와
++/// `insert_auto_number_at_cursor` 는 번호 슬롯(8유닛)의 **시작 자리**에 공백 한 글자를 남긴다.
++/// 그래서 그 글자에서 다음 글자까지(stride)는 8의 배수다 — 일반 글자는 자기 폭 + 8k 라
++/// 8의 배수가 될 수 없고, 탭은 공백이 아니다(`control_text_positions` [#3466] 판별과 같은 근거).
++/// 다음 글자가 없는 마지막 글자는 판별하지 않는다(호출자가 번호 수로 거른다).
++fn is_number_placeholder(para: &Paragraph, idx: usize) -> bool {
++    let (Some(&offset), Some(&next)) = (para.char_offsets.get(idx), para.char_offsets.get(idx + 1))
++    else {
++        return false;
++    };
++    para.text.chars().nth(idx) == Some(' ') && next > offset && (next - offset) % 8 == 0
++}
++
++/// `raw_slot_gaps` 의 본체. `numbers` 이면 자동 번호 자리표 글자를 그 번호 컨트롤의 슬롯으로 센다
++/// (자리표 글자 뒤 갭이 그 글자 자리에서 시작해 번호 슬롯 8유닛을 담는다). 찾은 자리표 수가 자동
++/// 번호 컨트롤 수와 다르면(마지막 글자 자리표 따위) 위치를 추정하지 않고 오류를 낸다.
++///
++/// [rhwp-cowork 0003] 새 번호 지정(0x15)은 자리표 없는 순수 8유닛 슬롯이라(HWP5 직렬화
++/// `0x0015`, HWPX `newNum` 파서 주석, `control_text_positions` [#3466] 주석) 감추기·책갈피처럼
++/// 거절하지 않는다.
++fn slot_gaps(para: &Paragraph, numbers: bool) -> Result<Vec<(u32, u32)>, HwpError> {
+     if !para.title_marks.is_empty()
+         || !para.orphan_field_ends.is_empty()
+         || para.text.contains('\u{fffc}')
+         || para.char_offsets.len() != para.text.chars().count()
+-        || para.controls.iter().any(|control| {
+-            matches!(
+-                control,
+-                Control::Hyperlink(_)
+-                    | Control::AutoNumber(_)
+-                    | Control::NewNumber(_)
+-                    | Control::Ruby(_)
+-                    | Control::CharOverlap(_)
+-                    | Control::Unknown(_)
+-            )
++        || para.controls.iter().any(|control| match control {
++            Control::AutoNumber(_) => !numbers,
++            Control::Hyperlink(_)
++            | Control::Ruby(_)
++            | Control::CharOverlap(_)
++            | Control::Unknown(_) => true,
++            _ => false,
+         })
+     {
+         return Err(invalid_raw_slots());
+@@ -2711,14 +2740,45 @@ pub(crate) fn raw_slot_gaps(para: &Paragraph) -> Result<Vec<(u32, u32)>, HwpErro
+     let mut gaps = Vec::with_capacity(para.char_offsets.len() + 1);
+     let mut end = 0u32;
+     let mut inner = 0;
+-    for (&offset, ch) in para.char_offsets.iter().zip(para.text.chars()) {
++    let mut placeholders = 0usize;
++    for (idx, (&offset, ch)) in para.char_offsets.iter().zip(para.text.chars()).enumerate() {
+         let units = offset
+             .checked_sub(end)
+             .filter(|units| units % 8 == 0)
+             .ok_or_else(invalid_raw_slots)?;
+         inner += (units / 8) as usize;
+         gaps.push((end, offset));
+-        end = offset + if ch == '\t' { 8 } else { ch.len_utf16() as u32 };
++        end = if numbers && is_number_placeholder(para, idx) {
++            // 번호 슬롯은 이 글자 자리에서 시작한다: 다음 갭이 그 8유닛을 슬롯 하나로 센다.
++            placeholders += 1;
++            offset
++        } else {
++            offset + if ch == '\t' { 8 } else { ch.len_utf16() as u32 }
++        };
++    }
++    if numbers {
++        let autonumbers = para
++            .controls
++            .iter()
++            .filter(|control| matches!(control, Control::AutoNumber(_)))
++            .count();
++        // 마지막 글자 자리표는 다음 글자가 없어 stride 를 읽을 수 없다. `control_text_positions` 의
++        // 말미 판별과 같이, 문단 끝 표시 앞에 원시 8유닛이 더 남은 마지막 공백을 번호 슬롯으로 본다.
++        if placeholders + 1 == autonumbers {
++            if let (Some(&offset), Some(' ')) = (para.char_offsets.last(), para.text.chars().last()) {
++                if end == offset + 1
++                    && offset
++                        .checked_add(8)
++                        .is_some_and(|slot_end| slot_end <= para.char_count.saturating_sub(1))
++                {
++                    end = offset;
++                    placeholders += 1;
++                }
++            }
++        }
++        if placeholders != autonumbers {
++            return Err(invalid_raw_slots());
++        }
+     }
+     // 문단 끝 갭에는 남은 슬롯이 온다. 합성 문단은 char_count가 어긋나 있기도 해서 쓰지 않는다.
+     let ranges = &para.field_ranges;
+@@ -3252,3 +3312,165 @@ mod tests {
+         assert!(composed.lines[1].char_start > 0);
+     }
+ }
++
++/// [rhwp-cowork 0003] 새 번호 지정·자동 번호가 있는 문단에 누름틀 넣기 (patches/0003, 2026-12-22).
++/// 관계형: 저장(HWP·HWPX)하고 다시 연 문서에서 글자·번호 컨트롤·누름틀 자리가 넣은 대로인지 본다.
++#[cfg(test)]
++mod cowork0003_tests {
++    use super::*;
++    use crate::document_core::DocumentCore;
++    use crate::model::control::Control;
++    use crate::model::paragraph::Paragraph;
++
++    /// 이름이 `name` 인 누름틀 범위의 시작 글자.
++    fn field_start(p: &Paragraph, name: &str) -> Option<usize> {
++        p.field_ranges
++            .iter()
++            .find_map(|r| match p.controls.get(r.control_idx) {
++                Some(Control::Field(f)) if f.ctrl_data_name.as_deref() == Some(name) => {
++                    Some(r.start_char_idx)
++                }
++                _ => None,
++            })
++    }
++
++    /// 자동 번호 컨트롤의 글자 자리(`control_text_positions`).
++    fn number_position(p: &Paragraph) -> Option<usize> {
++        let positions = p.control_text_positions();
++        p.controls
++            .iter()
++            .position(|c| matches!(c, Control::AutoNumber(_)))
++            .map(|i| positions[i])
++    }
++
++    /// HWP·HWPX 로 저장해 다시 연 문서.
++    fn reopened(core: &DocumentCore) -> Vec<(&'static str, DocumentCore)> {
++        let hwp = core.export_hwp_native().expect("HWP 저장");
++        let hwpx = core.export_hwpx_native().expect("HWPX 저장");
++        vec![
++            ("hwp", DocumentCore::from_bytes(&hwp).expect("HWP 다시 열기")),
++            ("hwpx", DocumentCore::from_bytes(&hwpx).expect("HWPX 다시 열기")),
++        ]
++    }
++
++    #[test]
++    fn click_here_field_in_paragraph_with_new_number() {
++        for offset in [0usize, 2, 4] {
++            let mut core = DocumentCore::new_empty();
++            core.create_blank_document_native().unwrap();
++            core.insert_text_native(0, 0, 0, "제목 줄").unwrap();
++            core.insert_new_number_native(0, 0, 0, 1).unwrap();
++            core.insert_click_here_field_at(0, 0, offset, "입력", "", "날짜", true)
++                .unwrap_or_else(|e| panic!("offset {offset}: {e}"));
++            for (kind, doc) in reopened(&core) {
++                let p = &doc.document.sections[0].paragraphs[0];
++                assert_eq!(p.text, "제목 줄", "{kind} offset {offset}: 글자");
++                assert!(
++                    p.controls.iter().any(|c| matches!(c, Control::NewNumber(_))),
++                    "{kind} offset {offset}: 새 번호 지정이 남아야 한다"
++                );
++                assert_eq!(field_start(p, "날짜"), Some(offset), "{kind} offset {offset}: 누름틀 자리");
++            }
++        }
++    }
++
++    #[test]
++    fn click_here_field_around_auto_number() {
++        // "번호 " 뒤(글자 3)에 쪽 번호: 글자 0 번 1 호 2 공백 3 번호 자리표 4 다 5 음.
++        // 막 넣은 번호는 저장 전까지 자리표 글자 뒤 슬롯(8유닛)이 문단 축에 없으므로(그 함수 주석:
++        // 저장에서 7 → 15) 한 번 저장해 다시 연 문서 — 파일에서 온 양식과 같은 꼴 — 로 시험한다.
++        let numbered = || {
++            let mut core = DocumentCore::new_empty();
++            core.create_blank_document_native().unwrap();
++            core.insert_text_native(0, 0, 0, "번호 다음").unwrap();
++            let pos = core.document.sections[0].paragraphs[0].char_offsets[3] as usize;
++            core.insert_auto_number_at_cursor(ROOT_LIST_ID, 0, pos, "page").unwrap();
++            core
++        };
++        // 막 넣은 꼴에서는 번호 자리를 셀 수 없다: 엉뚱한 자리에 넣지 않고 거절한다
++        let mut fresh = numbered();
++        let err = fresh
++            .insert_click_here_field_at(0, 0, 0, "입력", "", "칸", true)
++            .unwrap_err();
++        assert!(err.to_string().contains("원시 슬롯"), "{err}");
++        // 저장하면 rhwp 는 막 넣은 번호를 문단 끝으로 보낸다(그 함수의 동작): 말미 번호 꼴
++        let trailing = numbered().export_hwp_native().unwrap();
++        // 그 뒤에 글자를 쳐서 다시 저장한 문서: 번호가 문단 가운데
++        let middle = {
++            let mut core = DocumentCore::from_bytes(&trailing).unwrap();
++            let len = core.document.sections[0].paragraphs[0].text.chars().count();
++            core.insert_text_native(0, 0, len, "끝").unwrap();
++            core.export_hwp_native().unwrap()
++        };
++        let check = |bytes: &[u8], allowed: &[usize], refused: &[usize]| {
++            let base = DocumentCore::from_bytes(bytes).unwrap();
++            let p0 = &base.document.sections[0].paragraphs[0];
++            let text = p0.text.clone();
++            let number = number_position(p0).expect("자동 번호");
++            assert_eq!(text.chars().nth(number), Some(' '), "번호 자리표: {text:?} @{number}");
++            for &offset in allowed {
++                let mut core = DocumentCore::from_bytes(bytes).unwrap();
++                core.insert_click_here_field_at(0, 0, offset, "입력", "", "칸", true)
++                    .unwrap_or_else(|e| panic!("{text:?} offset {offset}: {e}"));
++                for (kind, doc) in reopened(&core) {
++                    let p = &doc.document.sections[0].paragraphs[0];
++                    assert_eq!(p.text, text, "{kind} {text:?} offset {offset}: 글자");
++                    assert_eq!(number_position(p), Some(number), "{kind} {text:?} offset {offset}: 번호 자리");
++                    assert_eq!(field_start(p, "칸"), Some(offset), "{kind} {text:?} offset {offset}: 누름틀 자리");
++                }
++            }
++            for &offset in refused {
++                let mut core = DocumentCore::from_bytes(bytes).unwrap();
++                let before = core.document.sections[0].paragraphs[0].clone();
++                let err = core
++                    .insert_click_here_field_at(0, 0, offset, "입력", "", "칸", true)
++                    .unwrap_err();
++                assert!(err.to_string().contains("자동 번호 바로 뒤"), "{text:?} offset {offset}: {err}");
++                let after = &core.document.sections[0].paragraphs[0];
++                assert_eq!(after.text, before.text);
++                assert_eq!(after.char_offsets, before.char_offsets);
++                assert_eq!(after.controls.len(), before.controls.len());
++            }
++            (text, number)
++        };
++        // "번호  다음 " — 번호 자리표가 마지막 글자(6)
++        let (text, number) = check(&trailing, &[0, 3, 6, 7], &[]);
++        assert_eq!((text.chars().count(), number), (7, 6), "{text:?}");
++        // "번호  다음 끝" — 번호가 가운데(6): 바로 뒤(7)만 거절
++        let (text, number) = check(&middle, &[0, 3, 6, 8], &[7]);
++        assert_eq!((text.chars().count(), number), (8, 6), "{text:?}");
++        assert!(is_number_placeholder(&DocumentCore::from_bytes(&middle).unwrap().document.sections[0].paragraphs[0], 6));
++    }
++
++    #[test]
++    fn click_here_field_in_every_body_paragraph_of_samples() {
++        for name in ["biz_plan.hwp", "kps-ai.hwp"] {
++            let path = format!("{}/rhwp-studio/public/samples/{name}", env!("CARGO_MANIFEST_DIR"));
++            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
++            let mut core = DocumentCore::from_bytes(&bytes).unwrap();
++            let mut inserted = 0usize;
++            for s in 0..core.document.sections.len() {
++                for p in 0..core.document.sections[s].paragraphs.len() {
++                    core.insert_click_here_field_at(s, p, 0, "입력", "", &format!("cw{s}_{p}"), true)
++                        .unwrap_or_else(|e| {
++                            let para = &core.document.sections[s].paragraphs[p];
++                            panic!("{name} sec {s} para {p} {:?}: {e}", para.text)
++                        });
++                    inserted += 1;
++                }
++            }
++            for (kind, doc) in reopened(&core) {
++                let found = doc
++                    .document
++                    .sections
++                    .iter()
++                    .flat_map(|sec| sec.paragraphs.iter())
++                    .filter(|p| {
++                        p.controls.iter().any(|c| matches!(c, Control::Field(f) if f.ctrl_data_name.as_deref().is_some_and(|n| n.starts_with("cw"))))
++                    })
++                    .count();
++                assert_eq!(found, inserted, "{name} {kind}: 다시 연 문서의 누름틀 수");
++            }
++        }
++    }
++}

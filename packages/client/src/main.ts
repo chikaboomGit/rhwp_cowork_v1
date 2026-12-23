@@ -2,7 +2,7 @@
 // installs the hooks first, then boots the unmodified studio, then connects.
 
 import './cowork.css';
-import { documentPhrases, phraseCorpus, type DocInfo, type ParaAddr, type SequencedBatch, type Step } from '../../protocol/src/index.ts';
+import { documentPhrases, favoriteSymbols, phraseCorpus, type DocInfo, type ParaAddr, type SequencedBatch, type Step } from '../../protocol/src/index.ts';
 import { BusyDialog, installPasteProgress, showRemoteBusy } from './busy.ts';
 import { flush, installCapture, localBlob, setCaptureSuspended } from './capture.ts';
 import { Gates } from './gates.ts';
@@ -33,6 +33,8 @@ import {
   installPageSetupLayout,
   installPageSetupScope,
   pageSizes,
+  installFieldInsertReasons,
+  bodyNoteTexts,
   documentFields,
   fillFields,
   memoList,
@@ -56,6 +58,7 @@ import { autocompleteOn, SharePanel, type ShellFirewall } from './share-panel.ts
 import { showFormSaveDialog } from './form-dialog.ts';
 import { attachFieldPicker } from './field-picker.ts';
 import { arrangePageMargins } from './page-margins.ts';
+import { addFavoriteSymbols } from './symbol-favorites.ts';
 import { offerFormFill } from './form-fill.ts';
 
 declare global {
@@ -192,6 +195,8 @@ const autocomplete = new Autocomplete({
   command: (id: string) => dispatchCommand(id),
   /** Tests: the document's named fields and their values ("양식 채우기"). */
   fieldList: () => documentFields(),
+  /** Tests: the paragraphs of the body's footnotes / endnotes. */
+  noteTexts: () => bodyNoteTexts(),
   /** Tests: the document's memos (author, text, reply). */
   memos: () => memoList(),
   /** Tests: the paragraph texts the host's word dictionary would be seeded with. */
@@ -361,8 +366,20 @@ async function boot(): Promise<void> {
     onShellKey: window.rhwpCoworkShell?.onShellKey?.bind(window.rhwpCoworkShell),
   });
   installDigestOnInsecurePages(); // before the studio loads installed font programs
-  installSymbolsDialog(); // 문자표: the selected character's block, circled numbers, replace the selection
+  // 문자표: the selected character's block, circled numbers, replace the selection, arrow keys, 자주 쓰는 문자
+  let favoriteChars = '';
+  void loadSavedProfile().then((p) => (favoriteChars = favoriteSymbols(p.symbols) ?? favoriteChars));
+  installSymbolsDialog((parts) =>
+    addFavoriteSymbols(parts, {
+      get: () => favoriteChars,
+      set: (symbols) => {
+        favoriteChars = symbols;
+        saveProfile({ symbols });
+      },
+    }),
+  );
   installFieldNamePicker(attachFieldPicker); // "자동 채우기" drop-downs above the field name boxes
+  installFieldInsertReasons(); // 필드 입력 refused by the engine says why
   installPageSetupLayout(arrangePageMargins); // 편집 용지 (F7): margins around a page preview, as in Hangul
   installPageSetupScope(); // 편집 용지: the caret's section, 적용 범위 현재 구역 / 문서 전체 / 새 구역으로
   if (window.rhwpCoworkShell) await detectInstalledFonts(window.rhwpCoworkShell.fonts);

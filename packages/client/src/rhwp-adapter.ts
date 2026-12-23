@@ -588,18 +588,75 @@ function pathArgs(a: ParaAddr): [number, number, string] {
   return [a.sec, ppi, encodeRhwpPath(a)];
 }
 
+/**
+ * The paragraphs of a footnote / endnote, which op-catalog addresses like a table cell ('footnote':
+ * `path: [{ para, ctrl, cell: 0 }]`) but rhwp's cell APIs refuse ("…가 표/글상자/그림 캡션이 아닙니다"):
+ * read through getFootnoteInfo instead. Null when the path is not a note of the body.
+ */
+function noteTexts(doc: Any, c: ContainerAddr): string[] | null {
+  const step = c.path.length === 1 ? c.path[0] : undefined;
+  if (!step || step.cell !== 0) return null;
+  try {
+    // rhwp escapes only \ and " in these texts: a tab or line break would break the JSON
+    const raw = String(doc.getFootnoteInfo(c.sec, step.para, step.ctrl)).replace(
+      /[\u0000-\u001f]/g,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    );
+    const info = JSON.parse(raw);
+    return info?.ok && Array.isArray(info.texts) ? info.texts.map((t: unknown) => String(t)) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Tests: the paragraphs of every footnote / endnote in the body, in document order. */
+export function bodyNoteTexts(): string[][] {
+  const doc = mainDoc();
+  if (!doc) return [];
+  let ctrls: Array<{ list?: number; para?: number; controlIndex?: number }>;
+  try {
+    ctrls = JSON.parse(String(doc.getControls()));
+  } catch {
+    return [];
+  }
+  const out: string[][] = [];
+  for (const c of ctrls) {
+    if (c.list !== 0 || typeof c.para !== 'number' || typeof c.controlIndex !== 'number') continue;
+    for (let sec = 0; sec < Number(doc.getSectionCount()); sec++) {
+      const texts = noteTexts(doc, { sec, path: [{ para: c.para, ctrl: c.controlIndex, cell: 0 }] });
+      if (texts) out.push(texts);
+    }
+  }
+  return out;
+}
+
+/** A cell API call, or `note(texts)` when the container is a footnote (typing in footnotes, 2026-12-22). */
+function cellOrNote<T>(doc: Any, c: ContainerAddr, cell: () => T, note: (texts: string[]) => T): T {
+  try {
+    return cell();
+  } catch (err) {
+    const texts = noteTexts(doc, c);
+    if (texts) return note(texts);
+    throw err;
+  }
+}
+
 export function paraCount(doc: Any, c: ContainerAddr): number {
   if (c.sec >= HF_SEC_BASE) return -1; // not measured
   if (c.path.length === 0) return Number(doc.getParagraphCount(c.sec));
   const [sec, ppi, path] = pathArgs({ ...c, para: 0 });
-  return Number(doc.getCellParagraphCountByPath(sec, ppi, path));
+  return cellOrNote(doc, c, () => Number(doc.getCellParagraphCountByPath(sec, ppi, path)), (texts) => texts.length);
 }
 
 export function paraLength(doc: Any, a: ParaAddr): number {
   if (isHfAddr(a)) return -1;
   if (a.path.length === 0) return Number(doc.getParagraphLength(a.sec, a.para));
   const [sec, ppi, path] = pathArgs(a);
-  return Number(doc.getCellParagraphLengthByPath(sec, ppi, path));
+  return cellOrNote(doc, a, () => Number(doc.getCellParagraphLengthByPath(sec, ppi, path)), (texts) => {
+    const t = texts[a.para];
+    if (t === undefined) throw new Error(`no paragraph ${a.para} in the note`);
+    return [...t].length; // rhwp counts characters (Rust chars), as getParagraphLength
+  });
 }
 
 export function paraText(doc: Any, a: ParaAddr): string {
@@ -607,7 +664,7 @@ export function paraText(doc: Any, a: ParaAddr): string {
   if (len <= 0) return '';
   if (a.path.length === 0) return textOf(doc.getTextRange(a.sec, a.para, 0, len));
   const [sec, ppi, path] = pathArgs(a);
-  return textOf(doc.getTextInCellByPath(sec, ppi, path, 0, len));
+  return cellOrNote(doc, a, () => textOf(doc.getTextInCellByPath(sec, ppi, path, 0, len)), (texts) => texts[a.para] ?? '');
 }
 
 /** The text of paragraph `a` now, or null when it cannot be read (gone, header / footer). */
@@ -1419,35 +1476,143 @@ function selectedCharacter(): { ch: string; cp: number } | null {
 
 /**
  * 문자표 (Ctrl+F10 / Alt+F10) as in Hangul (user request 2026-12-22): it also lists the blocks above, opens at
- * the block of a selected character with that character chosen, and [넣기] replaces the selection (rhwp inserts
- * next to it). Uses the dialog's private members by name (blockList, currentBlock, selectBlock, renderGrid,
- * selectChar, selectedChar, addToRecent, updateRecent): re-check them on rhwp upgrades.
+ * the block of a selected character with that character chosen, [넣기] replaces the selection (rhwp inserts
+ * next to it) and closes the dialog. The arrow keys move the chosen character and Enter is [넣기]; `extend` adds rows under 최근 사용한
+ * 문자 (자주 쓰는 문자; user requests 2026-12-22). Uses the dialog's private members by name (_open, dialog,
+ * blockList, charGrid, recentGrid, currentBlock, selectBlock, renderGrid, selectChar, selectedChar, doInsert,
+ * addToRecent, updateRecent): re-check them on rhwp upgrades.
  */
-export function installSymbolsDialog(): void {
+/** What 문자표 hands to its extra parts (symbol-favorites.ts: 자주 쓰는 문자). */
+export interface SymbolsParts {
+  /** rhwp's 최근 사용한 문자 row: ours go after it. */
+  recent: HTMLElement;
+  /** The chosen character (null: none). */
+  selected(): string | null;
+  /** Chooses `ch` (shown with its code and preview; not in the grid unless it is in the shown block). */
+  choose(ch: string): void;
+  /** [넣기] with the chosen character. */
+  insert(): void;
+  /** Called after the chosen character or the shown block changes. */
+  onChange(fn: () => void): void;
+}
+
+export function installSymbolsDialog(extend?: (parts: SymbolsParts) => void): void {
   const P = SymbolsDialog.prototype as Any;
+  const keyHandlers = new WeakMap<object, (e: KeyboardEvent) => void>();
   const origShow = P.show;
   P.show = function (this: Any, ...args: unknown[]) {
     const wasOpen = this._open;
     const picked = wasOpen ? null : selectedCharacter(); // before the dialog takes the focus
     origShow.apply(this, args);
-    if (wasOpen || !this._open || !this.blockList) return;
+    if (wasOpen || !this._open) return;
+    // rhwp's capture handler on the document stops every key but Esc; one added after it on the same node
+    // still runs (stopPropagation does not stop listeners of the node it is called on)
+    let keys = keyHandlers.get(this);
+    if (!keys) {
+      keys = (e: KeyboardEvent) => symbolsKey(this, e);
+      keyHandlers.set(this, keys);
+    }
+    document.addEventListener('keydown', keys, true);
+    if (!this.blockList) return;
     const blocks = addSymbolBlocks(this);
+    if (extend && this.recentGrid instanceof HTMLElement) {
+      try {
+        extend(symbolsParts(this));
+      } catch (e) {
+        console.warn('[cowork] 문자표', e);
+      }
+    }
     const hit = picked && blocks.find((b) => picked.cp >= b.start && picked.cp <= b.end);
     if (!picked || !hit) return;
     hit.item.click();
     this.selectChar(picked.ch, picked.cp);
     this.charGrid?.querySelector('.sym-cell.selected')?.scrollIntoView({ block: 'center' });
   };
+  const origHide = P.hide;
+  P.hide = function (this: Any, ...args: unknown[]) {
+    const keys = keyHandlers.get(this);
+    if (keys) document.removeEventListener('keydown', keys, true);
+    return origHide.apply(this, args);
+  };
   const origInsert = P.doInsert;
   P.doInsert = function (this: Any, ...args: unknown[]) {
     const ch: string | null = this.selectedChar;
-    if (!ch || !studio || !studio.ih.cursor?.hasSelection?.()) return origInsert.apply(this, args);
-    // typed over the selection: the editor's own input path replaces it (locks, recorded, one undo step)
-    studio.ih.focus();
-    if (!insertAtCaret(ch)) return;
-    this.addToRecent(ch);
-    this.updateRecent();
+    if (!ch) return origInsert.apply(this, args);
+    if (!studio || !studio.ih.cursor?.hasSelection?.()) {
+      origInsert.apply(this, args);
+    } else {
+      // typed over the selection: the editor's own input path replaces it (locks, recorded, one undo step).
+      // Focus the text box itself: rhwp's ih.focus() does nothing while a dialog is open, and a character
+      // picked with the mouse has taken the focus away from it (user report 2026-12-22: [넣기] did nothing).
+      textarea()?.focus({ preventScroll: true });
+      if (!insertAtCaret(ch)) return;
+      this.addToRecent(ch);
+      this.updateRecent();
+    }
+    // as in Hangul, [넣기] (also double click, Enter) closes 문자표 (user request 2026-12-22; rhwp keeps it open)
+    this.hide();
   };
+}
+
+/** The parts of an open 문자표 for `extend`; the change listeners ride on its selectChar / selectBlock. */
+function symbolsParts(dlg: Any): SymbolsParts {
+  const listeners: Array<() => void> = [];
+  const changed = () => listeners.forEach((fn) => fn());
+  for (const name of ['selectChar', 'selectBlock'] as const) {
+    const orig = (SymbolsDialog.prototype as Any)[name];
+    dlg[name] = function (this: Any, ...args: unknown[]) {
+      const r = orig.apply(this, args);
+      changed();
+      return r;
+    };
+  }
+  return {
+    recent: dlg.recentGrid,
+    selected: () => (typeof dlg.selectedChar === 'string' ? dlg.selectedChar : null),
+    choose: (ch) => dlg.selectChar(ch, ch.codePointAt(0) ?? 0),
+    insert: () => dlg.doInsert(),
+    onChange: (fn) => listeners.push(fn),
+  };
+}
+
+/**
+ * 문자표 keys as in Hangul: ←/→ move the chosen character by one, ↑/↓ by one row, within the shown block
+ * (nothing chosen yet: its first character); Enter = [넣기], except on a button of the dialog (its own Enter).
+ */
+function symbolsKey(dlg: Any, e: KeyboardEvent): void {
+  if (!dlg._open || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+  const wrap = dlg.dialog as HTMLElement | undefined;
+  if (!wrap || topDialog() !== wrap) return; // a dialog over it owns the keys
+  const onButton = e.target instanceof HTMLButtonElement && wrap.contains(e.target);
+  if (e.key === 'Enter') {
+    if (onButton) return; // the button's own Enter ([등록], [취소], …)
+    e.preventDefault();
+    if (!e.repeat && dlg.selectedChar) wrap.querySelector<HTMLButtonElement>('.dialog-btn-primary')?.click();
+    return;
+  }
+  const grid = dlg.charGrid as HTMLElement | undefined;
+  const block = dlg.currentBlock;
+  if (!grid || !block) return;
+  const cols = gridColumns(grid);
+  const step = ({ ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols } as Record<string, number>)[e.key];
+  if (!step) return;
+  e.preventDefault(); // not the editor's hidden text box
+  const start = Number(block.start);
+  const end = Number(block.end);
+  const cp = typeof dlg.selectedChar === 'string' ? dlg.selectedChar.codePointAt(0) : undefined;
+  const next = cp !== undefined && cp >= start && cp <= end ? cp + step : start;
+  if (next < start || next > end) return;
+  dlg.selectChar(String.fromCodePoint(next), next);
+  grid.querySelector('.sym-cell.selected')?.scrollIntoView({ block: 'nearest' });
+}
+
+/** Characters per row of the 문자표 grid, counted from the first row as laid out (rhwp: 16). */
+function gridColumns(grid: HTMLElement): number {
+  const cells = [...grid.children] as HTMLElement[];
+  const top = cells[0]?.offsetTop;
+  let n = 0;
+  while (n < cells.length && cells[n].offsetTop === top) n++;
+  return n || 16;
 }
 
 /** Adds EXTRA_SYMBOL_BLOCKS to an open 문자표 and returns every block's list item with its code point range. */
@@ -1503,6 +1668,35 @@ export function installFieldNamePicker(attach: (input: HTMLInputElement) => void
   hook(FieldInsertDialog.prototype, 'show', 'nameInput');
   hook(FieldEditDialog.prototype, 'showWith', 'nameInput');
   hook(TableCellPropsDialog.prototype, 'show', 'cellFieldNameInput');
+}
+
+/**
+ * 필드 입력 that rhwp refuses says why (user report 2026-12-22: only "명령을 완료하지 못했습니다" showed). With
+ * patches/0003 the engine takes paragraphs with 새 번호 지정 and 자동 번호; it still refuses next to a number and in
+ * paragraphs whose control slots it cannot place (하이퍼링크, 덧말, 글자 겹치기, unknown controls). Our own
+ * refusals (CaptureBlocked: someone else's lock) have their notice already.
+ */
+export function installFieldInsertReasons(): void {
+  const P = WasmBridge.prototype as Any;
+  const orig = P.insertClickHereField;
+  if (typeof orig !== 'function') return;
+  P.insertClickHereField = function (this: Any, ...args: unknown[]) {
+    try {
+      return orig.apply(this, args);
+    } catch (err) {
+      if (!(err instanceof Error && err.name === 'CaptureBlocked')) toast(fieldInsertReason(err));
+      throw err;
+    }
+  };
+}
+
+export function fieldInsertReason(err: unknown): string {
+  const msg = String((err as Error)?.message ?? err).replace(/^필드 오류:\s*/, '');
+  if (msg.includes('자동 번호 바로 뒤')) return msg;
+  if (msg.includes('원시 슬롯')) {
+    return '이 문단에는 누름틀을 넣을 수 없습니다. 하이퍼링크·덧말·글자 겹치기가 있는 문단입니다. 다른 문단에 넣어 주세요.';
+  }
+  return `누름틀을 넣지 못했습니다: ${msg}`;
 }
 
 export type MarginKey = 'top' | 'header' | 'left' | 'right' | 'gutter' | 'footer' | 'bottom';

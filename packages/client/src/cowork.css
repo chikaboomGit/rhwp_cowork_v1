@@ -1062,3 +1062,22 @@
   background: #eff6ff;
   color: #1d4ed8;
 }
+
+/* 문자표 자주 쓰는 문자 (symbol-favorites.ts): label with [등록] [빼기], then a row like 최근 사용한 문자 */
+.rc-sym-fav-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 4px;
+}
+
+.rc-sym-fav-head .sym-label {
+  margin: 0;
+}
+
+.dialog-btn.rc-sym-fav-btn {
+  height: 22px;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: var(--font-size-xs);
+}

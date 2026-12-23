@@ -212,6 +212,25 @@ export function authorColor(raw: unknown): string | null {
   return typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw) ? raw.toLowerCase() : null;
 }
 
+/** How many characters 문자표 keeps as 자주 쓰는 문자 (user request 2026-12-22). */
+export const MAX_FAVORITE_SYMBOLS = 64;
+
+/**
+ * 자주 쓰는 문자 as stored (profile.json, localStorage): one string of single characters in the user's order,
+ * without control characters, blanks, unpaired surrogates or repeats, at most MAX_FAVORITE_SYMBOLS. An empty
+ * string is a valid (empty) list; null for anything that is not a string.
+ */
+export function favoriteSymbols(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const seen = new Set<string>();
+  for (const ch of raw) {
+    if (/[\p{C}\p{Z}\s]/u.test(ch) || seen.has(ch)) continue;
+    seen.add(ch);
+    if (seen.size === MAX_FAVORITE_SYMBOLS) break;
+  }
+  return [...seen].join('');
+}
+
 export function colorFor(seed: string, taken: ReadonlySet<string> = new Set()): string {
   let h = 2166136261;
   for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619) >>> 0;

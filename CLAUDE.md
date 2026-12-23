@@ -13,7 +13,11 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `0002-substitute-fonts-for-missing-faces.patch` (bundled substitutes the user chose on 2026-12-15 for faces missing on the PC:
   HY울릉도M → Cafe24 Ssurround, HY헤드라인M → NanumGothic ExtraBold, 휴먼명조 → RHWP Public Batang, 맑은 고딕 → Noto Sans KR,
   한컴 윤고딕 240 → Pretendard Medium; edits the generated `webfont-supply.ts`, so regenerate-and-reapply on upgrades; installed
-  faces still win). After an rhwp upgrade, re-check each patch still applies and is still needed.
+  faces still win); `0003-click-here-field-in-numbered-paragraphs.patch` (user decision 2026-12-22: 누름틀 into paragraphs
+  with 새 번호 지정, a plain 8-unit slot no longer refused by `raw_slot_gaps`, which hyperlinks and memos share, and, for field
+  insertion only, with 자동 번호, whose placeholder space counts as its slot; refused right after a number; Rust tests
+  `cowork0003_tests` in `field_query.rs`, docs/rhwp-internals.md 12-5). After an rhwp upgrade, re-check each patch still
+  applies and is still needed.
 - All access to rhwp-studio internals goes through `packages/client/src/rhwp-adapter.ts` (single place to re-check on rhwp upgrades).
 - `packages/protocol` is pure TypeScript shared by server and client: no DOM, no Node APIs, no rhwp imports.
   Use only erasable TS syntax (no enums, namespaces or parameter properties) so Node runs it directly.
@@ -184,7 +188,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   model server `llm-gateway.ts`, relay log `log-file.ts`, tunnel encryption `tunnel-cipher.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
-  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (one card per section; + `qr-dialog.ts`, invite link QR codes), `form-dialog.ts` (양식 > 양식으로 저장…), `page-margins.ts` (F7 편집 용지 margins around a page preview, as in Hangul; rhwp's own boxes moved, Tab in reading order), `zoom-buttons.ts` (zoom − % + left of the chip), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
+  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (one card per section; + `qr-dialog.ts`, invite link QR codes), `form-dialog.ts` (양식 > 양식으로 저장…), `page-margins.ts` (F7 편집 용지 margins around a page preview, as in Hangul; rhwp's own boxes moved, Tab in reading order), `symbol-favorites.ts` (문자표 자주 쓰는 문자: kept per PC in the profile, `favoriteSymbols` in protocol; `profile.json` `symbols`), `zoom-buttons.ts` (zoom − % + left of the chip), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
   `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,

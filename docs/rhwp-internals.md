@@ -286,6 +286,27 @@
   - `document-page-invalidated`, `document-changed`, `document-view-changed`가 `CanvasView`에서 하는 일
   - 업스트림이 이 준비를 스스로 묶게 되면 이 감싸기를 뺀다.
 
+## 12-4. 각주 안 입력 (2026-12-22)
+
+- **증상**: 공동편집에서 각주 안에 글자를 치면 모든 키가 "문서 전체에 영향을 주는 편집입니다"로 거절됐습니다(빈 문서에서도). 처음부터 있었고 E2E에 각주가 없어 드러나지 않았습니다.
+- **원인**: op-catalog의 `footnote` 주소(`insertTextInFootnote` 등)는 각주를 표 칸처럼 `path: [{ para, ctrl, cell: 0 }]`로 적습니다. 기록할 때 문단 길이·글자를 셀 API(`getCellParagraphLengthByPath`, `getTextInCellByPath`, `getCellParagraphCountByPath`)로 읽는데, rhwp는 각주에 대해 "controls[n]가 표/글상자/그림 캡션이 아닙니다"로 거절합니다. 그래서 주소를 못 만들고 C 연산으로 바뀌어 거절됐습니다.
+- **고침**: 어댑터 `paraCount`·`paraLength`·`paraText`가 셀 API가 거절하면 `getFootnoteInfo(sec, para, ctrl)`(`{paraCount, texts}`)로 읽습니다(`noteTexts`, 셀이 먼저). rhwp는 이 글들에서 `\`와 `"`만 이스케이프하므로 제어 문자(탭 등)를 이스케이프한 뒤 파싱합니다. 길이는 글자 수(Rust `chars`)로 셉니다.
+- **확인**: 호스트가 각주를 넣고 두 문단을 치면 참여자에게 같은 글이 보입니다(E2E `typing in a footnote`). 되돌리기도 같습니다.
+- **참고(rhwp, 고치지 않음)**: 각주가 든 문단에서 `Ctrl+End` 뒤 `Enter`를 누르면 문단이 한 글자 앞에서 나뉩니다(`moveToDocumentEnd`가 글자 길이로 캐럿을 두는데 `Enter`는 한 칸 앞에서 나눔). `End`는 맞습니다.
+
+## 12-5. 누름틀 넣기와 조판 부호 (patches/0003, 2026-12-22)
+
+- **증상**: 양식으로 시작한 뒤 [필드 입력]이 "명령을 완료하지 못했습니다. 편집 상태를 복구했습니다."로 실패했습니다.
+- **원인**: rhwp `insert_field_in_para`는 새 누름틀의 컨트롤 번호와 원시 위치를 `raw_slot_gaps`로 셉니다. 이 함수는 하이퍼링크·자동 번호·새 번호 지정·덧말·글자 겹치기·알 수 없는 컨트롤이 있는 문단을 "원시 슬롯 위치를 확인할 수 없습니다"로 거절합니다. 한글 문서는 쪽 번호를 새로 시작하려고 첫 문단(제목 줄)에 **새 번호 지정**을 두는 일이 많습니다. 샘플(biz_plan.hwp, kps-ai.hwp)에서 거절된 본문 문단은 모두 새 번호 지정이 있는 문단이었습니다(원본·HWPX 왕복 모두).
+- **패치(`patches/0003-click-here-field-in-numbered-paragraphs.patch`, `field_query.rs`)**:
+  - 새 번호 지정은 자리표 없는 순수 8유닛 슬롯입니다(HWP5 `0x0015`, HWPX `newNum` 파서 주석, `control_text_positions` [#3466] 주석). 감추기·책갈피처럼 거절하지 않습니다. `raw_slot_gaps`를 같이 쓰는 하이퍼링크·메모 넣기도 이 문단에서 됩니다.
+  - 자동 번호(`0x12`)는 슬롯 시작 자리에 공백 자리표 한 글자를 남깁니다. 누름틀 넣기에서만(`slot_gaps(para, true)`) 그 글자에서 다음 글자까지가 8의 배수인 공백을 번호 슬롯으로 셉니다. 마지막 글자는 `control_text_positions`와 같은 말미 판별(문단 끝 표시 앞에 8유닛이 남은 마지막 공백)을 씁니다. 찾은 자리표 수가 자동 번호 수와 다르면(막 넣고 저장하지 않은 번호 등) 그대로 거절합니다.
+  - 자동 번호 **바로 뒤**에는 넣지 않습니다("자동 번호 바로 뒤에는 누름틀을 넣을 수 없습니다. 한 칸 띄우고 넣어 주세요."). 넣으면 자리표의 stride가 8을 넘어 rhwp의 `control_text_positions`(stride 정확히 8을 요구)가 번호 자리를 알아보지 못합니다.
+  - 하이퍼링크·덧말·글자 겹치기·알 수 없는 컨트롤은 그대로 거절합니다(이유를 모름).
+  - 시험: `field_query.rs`의 `cowork0003_tests` 세 개(새 번호 지정 문단의 처음·가운데·끝, 자동 번호의 앞·뒤·떨어진 자리와 말미 번호, 샘플 두 문서의 모든 본문 문단). 넣은 뒤 HWP·HWPX로 저장해 다시 열어 글자·번호 컨트롤 자리·누름틀 자리를 봅니다. Docker `rhwp-wasm` 이미지에서 `cargo test -p rhwp --lib cowork0003`(이 checkout에는 `samples/` 일부가 없어 그 파일을 읽는 업스트림 시험 몇 개는 패치와 상관없이 실패합니다).
+  - 한글에서 다시 열어 누름틀과 새 번호·자동 번호가 그대로인지는 Windows에서 확인해야 합니다.
+- **편집기**: rhwp가 그래도 거절하면 어댑터 `installFieldInsertReasons`가 이유를 알립니다(자동 번호 바로 뒤, 하이퍼링크·덧말·글자 겹치기 문단). rhwp의 "명령을 완료하지 못했습니다" 알림은 그대로 함께 뜹니다.
+
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 
 2026-12-14에 개발용 WASM(LTO 끔)과 `tests/e2e/coedit.e2e.ts`(chrome-headless-shell 159, 호스트와 참여자 3명)로 확인한 결과입니다.

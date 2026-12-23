@@ -397,6 +397,42 @@ async function presenterChecks(kim: Peer, peers: Peer[]): Promise<void> {
   console.log(`✔ presenter mode: ${others.length} attendees followed the presenter's screen, scrolled away freely and came back; pressing again ended it`);
 }
 
+const noteTexts = (p: Peer) => p.page.evaluate(() => JSON.stringify((window as Any).__rhwpCowork.noteTexts())) as Promise<string>;
+
+/** Typing in a footnote reaches everyone (2026-12-22: every key in a footnote was refused as a document-wide edit). */
+async function footnoteTyping(h: Peer, peers: Peer[]): Promise<void> {
+  await h.page.keyboard.down('Control');
+  await h.page.keyboard.press('End');
+  await h.page.keyboard.up('Control');
+  await h.page.keyboard.press('Enter');
+  // the note goes between 앞 and 뒤 (not at the very end of the paragraph)
+  await h.page.keyboard.type('각주 앞뒤');
+  await h.page.keyboard.press('ArrowLeft');
+  const before = JSON.parse(await noteTexts(h)).length;
+  const ran = await h.page.evaluate(() => (window as Any).__rhwpCowork.command('insert:footnote'));
+  await waitFor('footnote inserted', async () => JSON.parse(await noteTexts(h)).length > before).catch(async (err) => {
+    const info = await h.page.evaluate(() => {
+      const c = (window as Any).__rhwpCowork;
+      return { caret: c.caret(), notes: c.noteTexts(), tail: c.digestSource().split('\n')[0].slice(-120) };
+    });
+    console.log('footnote step:', JSON.stringify({ ran, before, ...info }));
+    throw err;
+  });
+  await h.page.keyboard.type('각주 글');
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('둘째 줄');
+  await converge(peers);
+  const notes = await Promise.all(peers.map(noteTexts));
+  assert.ok(notes.every((n) => n === notes[0]), `the same footnotes everywhere: ${notes.join(' | ')}`);
+  const last = (JSON.parse(notes[0]!) as string[][]).at(-1) ?? [];
+  assert.ok(last.length === 2 && last[0]!.endsWith('각주 글') && last[1] === '둘째 줄', `typed into the footnote: ${JSON.stringify(last)}`);
+  // back to the body (Esc, rhwp), at the end of this last paragraph for the next checks. End, not Ctrl+End:
+  // rhwp's Ctrl+End then Enter splits a paragraph holding a footnote one character early (rhwp, seen 2026-12-22)
+  await h.page.keyboard.press('Escape');
+  await h.page.keyboard.press('End');
+  console.log('✔ typing in a footnote (two paragraphs) reached everyone');
+}
+
 const caret = (p: Peer) =>
   p.page.evaluate(() => (window as Any).__rhwpCowork.caret()) as Promise<{ addr: { path: Array<{ cell: number }> }; offset: number; para: string; bold: boolean | null } | null>;
 
@@ -1454,6 +1490,8 @@ async function main(): Promise<void> {
     text = await converge(peers);
     assert.ok(text.includes('imesp x y'), `special spaces: ${JSON.stringify(text)}`);
     console.log('✔ Alt+Space / Ctrl+Alt+Space typed a fixed-width / non-breaking space');
+
+    await footnoteTyping(h, peers);
 
     await formatCopyChecks(h, peers);
     await emptyLineFontSizeChecks(h, peers);

@@ -24,14 +24,15 @@ contextBridge.exposeInMainWorld('rhwpCoworkShell', {
           names: (id: number) => ipcRenderer.invoke('fonts:names', Number(id)),
           file: (id: number) => ipcRenderer.invoke('fonts:file', Number(id)),
         },
-        /** Display name, author colour and the host's memo name used last time on this PC (checked again in the main process). */
+        /** Display name, author colour, the host's memo name and 자주 쓰는 문자 used last time on this PC (checked again in the main process). */
         profile: {
           get: () => ipcRenderer.invoke('profile:get'),
-          set: (p: { name?: string; color?: string; memoName?: string }) =>
+          set: (p: { name?: string; color?: string; memoName?: string; symbols?: string }) =>
             ipcRenderer.invoke('profile:set', {
               name: typeof p?.name === 'string' ? p.name : undefined,
               color: typeof p?.color === 'string' ? p.color : undefined,
               memoName: typeof p?.memoName === 'string' ? p.memoName : undefined,
+              symbols: typeof p?.symbols === 'string' ? p.symbols : undefined,
             }),
         },
         /** Windows Firewall warning for the host (firewall.ts; the main process answers the host window only). */

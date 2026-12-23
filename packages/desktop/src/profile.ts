@@ -1,21 +1,24 @@
 // The display name and author colour this PC used last time (any host), so joining and
-// hosting start with them, and the name the host writes memos under (0.9.4, memo-author.ts).
+// hosting start with them, the name the host writes memos under (0.9.4, memo-author.ts) and the
+// 문자표's 자주 쓰는 문자 (symbol-favorites.ts).
 // Kept in the user data folder next to recent.json; only these values, checked on every read
 // and write (the editor pages come from the host).
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { authorColor } from '../../protocol/src/index.ts';
+import { authorColor, favoriteSymbols } from '../../protocol/src/index.ts';
 import { Auth } from '../../server/src/auth.ts';
 
 export interface Profile {
   name?: string;
   color?: string;
   memoName?: string;
+  /** 자주 쓰는 문자, one string ('' = none kept). */
+  symbols?: string;
 }
 
 export function cleanProfile(raw: unknown): Profile {
   if (typeof raw !== 'object' || raw === null) return {};
-  const r = raw as { name?: unknown; color?: unknown; memoName?: unknown };
+  const r = raw as { name?: unknown; color?: unknown; memoName?: unknown; symbols?: unknown };
   const out: Profile = {};
   const name = Auth.cleanName(r.name);
   if (name) out.name = name;
@@ -23,6 +26,8 @@ export function cleanProfile(raw: unknown): Profile {
   if (color) out.color = color;
   const memoName = Auth.cleanName(r.memoName);
   if (memoName) out.memoName = memoName;
+  const symbols = favoriteSymbols(r.symbols); // '' stays: it empties the list
+  if (symbols !== null) out.symbols = symbols;
   return out;
 }
 
