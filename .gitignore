@@ -8,6 +8,8 @@ out/
 /sessions/
 .env
 .env.*
+# relay settings next to the exe (may hold the model server key); the example is tracked
+run_config.ini
 
 # upstream checkout (see vendor/rhwp.lock, scripts/fetch-rhwp.sh)
 /vendor/rhwp/

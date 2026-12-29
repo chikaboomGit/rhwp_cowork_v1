@@ -1,0 +1,35 @@
+; rhwp-cowork relay server settings, read by rhwp-cowork-relay.bat.
+; Copy this file to run_config.ini (same folder as the .bat and the exe) and change the values.
+; One name=value per line, no spaces around the equals sign. A line starting with ; is a comment.
+; Keep this file plain English text (ANSI): no Korean, no UTF-8 signature.
+; After a change, turn the relay server off (tray icon) and run the .bat again.
+
+; Hosts register on this port, and every co-editing session uses the same port.
+port=7800
+; Co-editing sessions at one time (1 to 1000).
+max-sessions=100
+; To give participants a port of their own (both ports must be open):
+;session-port=7801
+
+; Who may use the relay (addresses or ranges, separated by commas).
+;allow-hosts=10.1.0.0/16,10.2.3.4
+;allow-clients=10.0.0.0/8
+;max-sessions-per-host=3
+
+; Version files (<version>.json, for example 0.9.6.json) lying next to the .bat are moved into this
+; folder when the .bat runs. A folder name (made next to the .bat) or a full path. Empty: nothing is moved.
+;manifest-dir=manifests
+
+; Autocomplete (optional, docs/autocomplete.md). https keeps the text private on the way to the model server.
+;vllm-url=https://model-server.example:8000
+;vllm-model=model-name
+; The model server key (empty when the server needs none). It is not put on the command line.
+vllm-key=
+;vllm-n=8
+;vllm-logprobs=on
+;suggest-min-prob=0.3
+;suggest-floor-prob=0.1
+
+; Log: debug writes one line per request (sizes and times, never text).
+;relay-log-level=debug
+;relay-log-file=D:\logs\relay.log

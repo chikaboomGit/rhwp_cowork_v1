@@ -24,7 +24,7 @@ import {
 import { startHost } from '../../packages/server/src/index.ts';
 import { LlmGateway, llmBaseUrl, type LlmFetch, type LogLevel } from '../../packages/server/src/llm-gateway.ts';
 import { createLogFile } from '../../packages/server/src/log-file.ts';
-import { batArguments, electronRefusesArgs, relayConfig, urlLikeArg } from '../../packages/server/src/relay-config.ts';
+import { electronRefusesArgs, relayConfig, runConfigArguments, urlLikeArg } from '../../packages/server/src/relay-config.ts';
 import { RelayServer } from '../../packages/server/src/relay-server.ts';
 import { TrainStore } from '../../packages/server/src/train-store.ts';
 import { secureSocket } from './helpers/secure-socket.ts';
@@ -242,10 +242,15 @@ test('relay settings: model server, key from the command line or the environment
   // the launcher still starts with plain --relay settings and stays ASCII
   const bat = readFileSync(join(repo, 'packages/desktop/relay/rhwp-cowork-relay.bat'));
   assert.ok(bat.every((b) => b < 0x80));
-  const c = relayConfig(batArguments(bat.toString('latin1'))!);
+  const ini = readFileSync(join(repo, 'packages/desktop/relay/run_config.ini.example'), 'latin1');
+  const c = relayConfig(runConfigArguments(ini).args);
   assert.ok(c.ok && c.config.llm === undefined);
+  // with the example's model lines turned on: a model server, the key outside the command line
+  const on = runConfigArguments(ini.replace(/^;(vllm-(url|model)=)/gm, '$1').replace(/^vllm-key=$/m, 'vllm-key=k1'));
+  const m = relayConfig(on.args, {}, { RHWP_VLLM_KEY: on.key });
+  assert.ok(m.ok && m.config.llm?.key === 'k1' && !on.args.some((a) => a.includes('k1')) && !electronRefusesArgs(on.args), JSON.stringify(m));
   // URLs are written with "=" wherever an administrator copies a command line from
-  for (const f of ['packages/desktop/relay/rhwp-cowork-relay.bat', 'docs/사용설명서.md', 'docs/relay-server.md', 'docs/autocomplete.md', 'CLAUDE.md']) {
+  for (const f of ['packages/desktop/relay/rhwp-cowork-relay.bat', 'packages/desktop/relay/run_config.ini.example', 'docs/사용설명서.md', 'docs/relay-server.md', 'docs/autocomplete.md', 'CLAUDE.md']) {
     assert.doesNotMatch(readFileSync(join(repo, f), 'utf8'), /--(vllm|manifest)-url\s+[^\s`|]*:/, f);
   }
 });

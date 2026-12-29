@@ -74,7 +74,7 @@ docker run --rm \
 
 rel=packages/desktop/release
 ls -l "$rel/rhwp-cowork.exe"
-cp packages/desktop/relay/rhwp-cowork-relay.bat "$rel/"
+cp packages/desktop/relay/rhwp-cowork-relay.bat packages/desktop/relay/run_config.ini.example "$rel/"
 node scripts/build-manifest.mjs --app "$version" --exe "$rel/rhwp-cowork.exe"
 node scripts/site-defaults.mjs
 # the host runs in Electron's Node (BoringSSL): check the encrypted WebSocket there, not only in plain Node

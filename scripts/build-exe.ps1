@@ -172,6 +172,7 @@ $built = Join-Path $release 'rhwp-cowork.exe'
 if (-not (Test-Path -LiteralPath $built)) { throw "the build finished but $built is missing" }
 $size = [math]::Round((Get-Item -LiteralPath $built).Length / 1MB)
 Copy-Item -LiteralPath (Join-Path $desktop 'relay\rhwp-cowork-relay.bat') -Destination $release -Force
+Copy-Item -LiteralPath (Join-Path $desktop 'relay\run_config.ini.example') -Destination $release -Force
 Invoke-Checked 'trust server file' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version --exe $built }
 Invoke-Checked 'site defaults' { & node (Join-Path $root 'scripts\site-defaults.mjs') }
 # one exe per build, named after its version (user decision 2026-12-23); the hash in <version>.json is of these bytes

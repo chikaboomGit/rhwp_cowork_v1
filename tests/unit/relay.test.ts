@@ -36,7 +36,7 @@ import { buildManifest, parseManifest, sha256Hex } from '../../packages/server/s
 import { startHost, type HostSession } from '../../packages/server/src/index.ts';
 import { ManifestSource, manifestUrlOf, type FetchedText } from '../../packages/server/src/manifest-source.ts';
 import { parseRelayAddress, RelayLink } from '../../packages/server/src/relay-client.ts';
-import { batArguments, relayConfig } from '../../packages/server/src/relay-config.ts';
+import { relayConfig, relayFlags, runConfigArguments } from '../../packages/server/src/relay-config.ts';
 import { RelayServer, type RelayServerOptions } from '../../packages/server/src/relay-server.ts';
 import { TunnelHandshake, type TunnelCipher } from '../../packages/server/src/tunnel-cipher.ts';
 import { secureSocket } from './helpers/secure-socket.ts';
@@ -220,20 +220,38 @@ test('relay settings: command line, settings file and the .bat launcher', () => 
   assert.ok(bat.every((b) => b < 0x80), 'the .bat is ASCII (cmd reads the system code page)');
   const text = bat.toString('latin1');
   assert.ok(text.endsWith('\r\n') && !/[^\r]\n/.test(text), 'CRLF line ends');
-  const args = batArguments(text)!;
-  assert.deepEqual(args.slice(0, 1), ['--relay']);
-  const c = relayConfig(args);
+  // settings live in run_config.ini next to the .bat (user request 2026-12-30); the example is what the .bat used to hold
+  const ini = readFileSync(join(repo, 'packages/desktop/relay/run_config.ini.example'));
+  assert.ok(ini.every((b) => b < 0x80), 'the example is ASCII (cmd reads the system code page)');
+  const iniText = ini.toString('latin1');
+  assert.ok(iniText.startsWith(';') && iniText.endsWith('\r\n') && !/[^\r]\n/.test(iniText), 'a comment first, CRLF line ends');
+  const run = runConfigArguments(iniText);
+  assert.deepEqual(run, { args: ['--relay', '--port=7800', '--max-sessions=100'], key: '', manifestDir: '' });
+  const c = relayConfig(run.args);
   assert.ok(c.ok);
   assert.equal(c.config.port, 7800);
   assert.equal(c.config.sessionPort, 7800, 'the launcher keeps everything on 7800');
   assert.equal(c.config.maxSessions, 100);
+  // every setting the example names (commented out or not) is one the relay knows, or the .bat's own
+  for (const m of iniText.matchAll(/^;?([a-z][a-z-]*)=/gm)) {
+    const name = m[1]!;
+    if (name === 'vllm-key' || name === 'manifest-dir') continue;
+    assert.ok(Object.hasOwn(relayFlags([`--${name}=1`]).values, `--${name}`), name);
+  }
+  assert.deepEqual(runConfigArguments('; c=1\r\n[relay]\r\nPort=7900\r\nempty=\r\nvllm-url=https://h:8000/v1?a=b\r\nvllm-key=k=1\r\nmanifest-dir=D:\\web\\manifests\r\n'), {
+    args: ['--relay', '--port=7900', '--vllm-url=https://h:8000/v1?a=b'],
+    key: 'k=1',
+    manifestDir: 'D:\\web\\manifests',
+  });
+  // the .bat: reads run_config.ini, starts with 7800 / 100 without one, moves version files (<version>.json) away
+  assert.match(text, /^for \/f "usebackq eol=; tokens=1,\* delims==" %%A in \("%~dp0run_config\.ini"\) do \(\r$/m);
+  assert.match(text, /^set "RC_ARGS= "--port=7800" "--max-sessions=100""\r$/m);
+  assert.match(text, /^for %%D in \(0 1 2 3 4 5 6 7 8 9\) do for %%J in \(%%D\*\.\*\.\*\.json\) do \(\r$/m);
   // builds name the exe after the version (user decision 2026-12-23): the .bat starts the newest rhwp*.exe next to
   // it (last written first, files with the .exe extension only), so an update needs the new exe only
   assert.match(text, /^for \/f "delims=" %%F in \('dir \/b \/a-d \/o-d \/t:w "%~dp0rhwp\*\.exe" 2\^>nul'\) do if not defined RC_EXE if \/i "%%~xF"=="\.exe" set "RC_EXE=%%F"\r$/m);
-  assert.match(text, /^start "" "%~dp0%RC_EXE%" --relay /m);
+  assert.match(text, /^start "" "%~dp0%RC_EXE%" --relay%RC_ARGS%\r$/m);
   assert.match(text, /^if defined RC_EXE goto run\r$/m);
-  // the start line of the .bat before 0.9.6 still reads
-  assert.deepEqual(batArguments('@echo off\r\nstart "" "%~dp0rhwp-cowork.exe" --relay --port 7800\r\n'), ['--relay', '--port', '7800']);
 });
 
 // --------------------------------------------------------- trust server

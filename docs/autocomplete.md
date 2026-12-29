@@ -106,7 +106,7 @@ rhwp-cowork.exe --relay [--port 7800] [--max-sessions 100]   (0.9.0: 공동편�
 - 로그 옵션은 0.8.2부터 `--relay-log-file`, `--relay-log-level`이다. 예전 이름 `--log-file`, `--log-level`은 Chromium의 같은 이름 스위치와 겹쳐(`--log-file=`은 `ELECTRON_ENABLE_LOGGING`이 있으면 Chromium이 그 파일에 씀) 바꿨고, 예전 이름을 쓰면 새 이름을 알려 주며 시작하지 않는다.
 - 시작 중 예외(설정 오류 포함)는 `relay.log`에 `ERROR relay start failed: …`로 남기고 오류 창을 띄운 뒤 끝난다. 시작한 뒤의 예외는 로그에만 남기고 계속 돈다.
 - `rhwp-cowork.json`의 `relayServer`에도 `vllmUrl`, `vllmModel`, `vllmTimeout`, `vllmMaxConcurrency`, `logFile`, `logLevel`을 둘 수 있다. **키는 설정 파일에서 읽지 않는다.**
-- 명령줄 인자는 같은 PC의 다른 프로세스가 볼 수 있다. 그래서 bat은 `set RHWP_VLLM_KEY=` 줄로 키를 넘기게 해 두었다(bat 파일 자체는 평문이다).
+- 명령줄 인자는 같은 PC의 다른 프로세스가 볼 수 있다. 그래서 bat은 `run_config.ini`의 `vllm-key=` 값을 환경 변수 `RHWP_VLLM_KEY`로 넘긴다(`run_config.ini` 자체는 평문이다).
 - 로그 파일은 기본이 `userData/relay.log`다. `--relay-log-file`이 상대 경로면 exe 폴더 기준이다. 5MB마다 `.1`~`.3`으로 돌린다. 줄 형식은 `[ISO 시각] LEVEL 내용`이다.
   - `error`: 모델 서버 확인 실패, 요청의 HTTP 오류, 시간 초과, 실패
   - `info`(기본): 위에 더해 기존 중계 기록(등록, 거절, 차단, 포트 반납), 시작 설정(주소, 모델, `key set (N chars)`), 모델 확인 결과, `busy` 거절, 1분 요약(요청 수, ok·취소·시간 초과·오류, 평균 첫 토큰 시간)

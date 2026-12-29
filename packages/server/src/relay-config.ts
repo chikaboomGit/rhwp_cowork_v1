@@ -301,11 +301,22 @@ export function electronRefusesArgs(args: readonly string[]): boolean {
   return args.slice(0, -1).some(urlLikeArg);
 }
 
-/** Arguments of the start line in rhwp-cowork-relay.bat: `start "" "%~dp0%RC_EXE%" --relay ...` (the newest
- *  rhwp*.exe next to the .bat, since 0.9.6) or `start "" "%~dp0rhwp-cowork.exe" --relay ...` (before). */
-export function batArguments(bat: string): string[] | null {
-  const line = bat.split(/\r\n/).find((l) => /^start\s/i.test(l.trim()));
-  if (!line) return null;
-  const m = /"%~dp0[^"]+"\s+(.*)$/i.exec(line.trim());
-  return m ? m[1]!.split(/\s+/).filter(Boolean) : null;
+/**
+ * What rhwp-cowork-relay.bat makes of run_config.ini (user request 2026-12-30; the .bat itself is no longer edited):
+ * `name=value` lines, `;` starts a comment, a name without a value is left out. `vllm-key` goes to the exe as
+ * RHWP_VLLM_KEY, `manifest-dir` is the .bat's own (version files next to it are moved there), every other name
+ * becomes `--name=value`. Keep in step with the .bat's `for /f` loop.
+ */
+export function runConfigArguments(ini: string): { args: string[]; key: string; manifestDir: string } {
+  const out = { args: ['--relay'], key: '', manifestDir: '' };
+  for (const line of ini.split(/\r?\n/)) {
+    if (!line || line.startsWith(';')) continue;
+    const eq = line.indexOf('=');
+    const name = (eq < 0 ? line : line.slice(0, eq)).toLowerCase();
+    const value = eq < 0 ? '' : line.slice(eq + 1);
+    if (name === 'vllm-key') out.key = value;
+    else if (name === 'manifest-dir') out.manifestDir = value;
+    else if (value) out.args.push(`--${name}=${value}`);
+  }
+  return out;
 }

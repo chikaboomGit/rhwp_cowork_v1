@@ -1415,7 +1415,7 @@ async function runRelay(args: string[]): Promise<void> {
   const r = relayConfig(args, settings.relayServer ?? {}, process.env);
   if (!r.ok) {
     const path = relayLogError(`relay settings: ${r.error}`);
-    dialog.showMessageBoxSync({ type: 'error', title, message: '중계 서버 설정이 올바르지 않습니다.', detail: `${r.error}\n\nrhwp-cowork-relay.bat이나 rhwp-cowork.json의 relayServer를 확인하세요.\n(기록: ${path})` });
+    dialog.showMessageBoxSync({ type: 'error', title, message: '중계 서버 설정이 올바르지 않습니다.', detail: `${r.error}\n\nrun_config.ini(rhwp-cowork-relay.bat 옆)나 rhwp-cowork.json의 relayServer를 확인하세요.\n(기록: ${path})` });
     app.exit(2);
     return;
   }
@@ -1484,7 +1484,7 @@ async function runRelay(args: string[]): Promise<void> {
       type: 'error',
       title,
       message: '중계 서버를 시작하지 못했습니다.',
-      detail: e.code === 'EADDRINUSE' ? `포트 ${c.port}을(를) 다른 프로그램이 쓰고 있습니다. 이미 중계 서버가 켜져 있는지 확인하거나 rhwp-cowork-relay.bat의 --port 숫자를 바꾸세요.` : String(e.message ?? e),
+      detail: e.code === 'EADDRINUSE' ? `포트 ${c.port}을(를) 다른 프로그램이 쓰고 있습니다. 이미 중계 서버가 켜져 있는지 확인하거나 run_config.ini의 port 숫자를 바꾸세요.` : String(e.message ?? e),
     });
     await relay.close().catch(() => undefined);
     app.exit(1);

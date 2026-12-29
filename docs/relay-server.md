@@ -24,7 +24,7 @@
 | 검증 해시 | 신뢰 서버 `https://otmgt.fss.or.kr/rhwp/manifests/<버전>.json`(Apache 정적 파일, 담당자가 반입·업로드). https만 | 중계 서버를 거쳐 받기(바꿔치기 가능) |
 | 업데이트 | 중간안: 묻고 → 중계 서버에서 exe 받기 → 신뢰 서버의 exe 해시로 확인 → exe 옆에 `rhwp-cowork-<버전>.exe` → [새 버전으로 열기] | 실행 중인 exe 바꿔 끼우기(Windows 실기 확인 뒤 따로 정함) |
 | 검증 서버가 멈춤 | 참여자: 경고 뒤 승인하면 지금 버전으로 접속. 확인 못 한 exe는 설치하지 않음 | 무조건 차단 |
-| 실행 | 같은 exe `--relay`, 빌드가 내놓는 `rhwp-cowork-relay.bat`을 관리자가 실행(0.9.6부터 bat은 같은 폴더의 가장 최근 `rhwp*.exe`를 실행). 서비스 등록 없음 | Windows 서비스(관리자 권한, Electron) |
+| 실행 | 같은 exe `--relay`, 빌드가 내놓는 `rhwp-cowork-relay.bat`을 관리자가 실행(0.9.6부터 bat은 같은 폴더의 가장 최근 `rhwp*.exe`를 실행하고, 설정은 bat 옆의 `run_config.ini`에서 읽으며(`이름=값` → `--이름=값`, 예시 `run_config.ini.example`), `manifest-dir`이 있으면 옆의 `<버전>.json`을 그 폴더로 옮김: 2026-12-30). 서비스 등록 없음 | Windows 서비스(관리자 권한, Electron) |
 | 등록 키 | 없음. 대신 IP별 등록 횟수·세션 수 상한, `--allow-hosts` | 키(사용자 선택) |
 
 ## 3. 설계
@@ -163,7 +163,7 @@
 | `packages/server/src/index.ts`, `cli.ts` | `startHost({ appVersion, relay, onRelay, onRelayAddress })`, `HostSession.relay`, `npm run host -- … --relay` |
 | `packages/desktop/src/main.ts` | `--relay` 모드(트레이), `--check-trust`, 호스트 중계 연결·기억(`relay.json`)·업데이트 질문, 참여 전 버전 확인, `--after-update`, 처음 실행 안내, 설정 `relay`·`autoUpdate`·`relayServer` |
 | `packages/desktop/src/updater.ts` (새) | 버전 비교, 받기·해시 검사·저장 위치·재사용, 새 exe 실행, `update.json` |
-| `packages/desktop/relay/rhwp-cowork-relay.bat` (새), `.gitattributes` | 중계 서버 실행 bat(ASCII, CRLF) |
+| `packages/desktop/relay/rhwp-cowork-relay.bat` (새), `run_config.ini.example`, `.gitattributes` | 중계 서버 실행 bat과 설정 예시(ASCII, CRLF). 실제 `run_config.ini`는 gitignore |
 | `packages/client/src/share-panel.ts` | "같은 망(직접 연결)"과 "다른 망(중계 서버)": 주소, 연결/끊기, 상태, 중계 링크, 버전 안내 |
 | `scripts/build-manifest.mjs`, `site-defaults.mjs`(옛 `trust.mjs`)·`site-defaults.json` (새), `build-desktop.mjs`, `build-exe.sh`, `build-exe.ps1`, `dev-version.mjs` | manifest, 신뢰 서버 기본값, bat 복사, `release/<버전>.json` |
 | `packages/server/src/tunnel-cipher.ts` (새, 2026-12-16) | 터널 키 교환(X25519)과 봉인(`TunnelHandshake`, `TunnelCipher`) |
