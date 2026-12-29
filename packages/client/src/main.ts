@@ -189,6 +189,10 @@ const autocomplete = new Autocomplete({
   spacingAt(para: number, off: number) {
     return (bodyCharProps({ sec: 0, path: [], para }, off)?.spacings as number[] | undefined)?.[0] ?? null;
   },
+  /** Tests: character width (장평, %) of the body character at `off` of paragraph `para` (section 0). */
+  ratioAt(para: number, off: number) {
+    return (bodyCharProps({ sec: 0, path: [], para }, off)?.ratios as number[] | undefined)?.[0] ?? null;
+  },
   /** Tests: font size of the character at `off` of any body or table-cell paragraph. */
   fontSizeIn(addr: ParaAddr, off: number) {
     return charPropsAt(addr, off)?.fontSize ?? null;

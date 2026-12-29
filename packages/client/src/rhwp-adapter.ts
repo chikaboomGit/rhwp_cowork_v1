@@ -409,6 +409,14 @@ export function installStudioHooks(hooks: StudioHooks): void {
     if (typeof kept === 'number') return this.applyCharFormat({ spacings: Array(7).fill(Math.max(-50, Math.min(50, Math.round(kept + delta)))) });
     return origAdjustSpacing.call(this, delta);
   };
+  // ... and for Alt+Shift+J / Alt+Shift+K (장평).
+  const origAdjustRatio = I.adjustCharRatio;
+  I.adjustCharRatio = function (this: Any, delta: number) {
+    const pending = this === studio?.ih && !this.getNonEmptySelection?.() ? this.getPendingCharShape?.() : undefined;
+    const kept = pending?.ratios?.[0];
+    if (typeof kept === 'number') return this.applyCharFormat({ ratios: Array(7).fill(Math.max(50, Math.min(200, Math.round(kept + delta)))) });
+    return origAdjustRatio.call(this, delta);
+  };
 
   const origExec = I.executeOperation;
   I.executeOperation = function (this: Any, desc: OperationDescriptor) {

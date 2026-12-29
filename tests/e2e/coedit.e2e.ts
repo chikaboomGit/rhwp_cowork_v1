@@ -896,8 +896,23 @@ async function charSpacingChecks(h: Peer, peers: Peer[]): Promise<void> {
   await waitFor('글자 모양 closed', () => h.page.evaluate(() => !document.querySelector('.cs-dialog')));
   await h.page.keyboard.type('d');
   await everywhere('자간 from the dialog goes to the next typing', para, 0, [s0, s0, s0 + 3, 20]);
+  // 장평: Alt+Shift+K three times without a block
+  const r0 = (await h.page.evaluate((n: number) => (window as Any).__rhwpCowork.ratioAt(n, 0), para)) as number;
+  await h.page.keyboard.down('Alt');
+  await h.page.keyboard.down('Shift');
+  for (let i = 0; i < 3; i++) await h.page.keyboard.press('KeyK');
+  await h.page.keyboard.up('Shift');
+  await h.page.keyboard.up('Alt');
+  await h.page.keyboard.type('e');
+  await waitFor('three presses of Alt+Shift+K are three steps', async () => {
+    for (const p of peers) {
+      const got = await p.page.evaluate((n: number) => [(window as Any).__rhwpCowork.ratioAt(n, 3), (window as Any).__rhwpCowork.ratioAt(n, 4)], para);
+      if (JSON.stringify(got) !== JSON.stringify([r0, r0 + 3])) return false;
+    }
+    return true;
+  });
   await converge(peers);
-  console.log(`✔ 자간 without a block: Alt+Shift+W ×3 typed at ${s0 + 3} % (line at ${s0} %), Alt+L opened 글자 모양 and its 자간 20 went to the next typing, for everyone`);
+  console.log(`✔ 자간 without a block: Alt+Shift+W ×3 typed at ${s0 + 3} % (line at ${s0} %), Alt+L opened 글자 모양 and its 자간 20 went to the next typing, for everyone; 장평 Alt+Shift+K ×3 typed at ${r0 + 3} %`);
   await h.page.evaluate(() => localStorage.removeItem('rc_autocomplete_off'));
 }
 
