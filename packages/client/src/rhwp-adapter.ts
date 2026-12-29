@@ -401,6 +401,14 @@ export function installStudioHooks(hooks: StudioHooks): void {
     if (typeof pending?.fontSize === 'number') return this.applyCharFormat({ fontSize: Math.max(100, pending.fontSize + delta) });
     return origAdjustSize.call(this, delta);
   };
+  // The same for Alt+Shift+N / Alt+Shift+W (자간) without a block (user report 2026-12-30).
+  const origAdjustSpacing = I.adjustCharSpacing;
+  I.adjustCharSpacing = function (this: Any, delta: number) {
+    const pending = this === studio?.ih && !this.getNonEmptySelection?.() ? this.getPendingCharShape?.() : undefined;
+    const kept = pending?.spacings?.[0];
+    if (typeof kept === 'number') return this.applyCharFormat({ spacings: Array(7).fill(Math.max(-50, Math.min(50, Math.round(kept + delta)))) });
+    return origAdjustSpacing.call(this, delta);
+  };
 
   const origExec = I.executeOperation;
   I.executeOperation = function (this: Any, desc: OperationDescriptor) {
@@ -421,6 +429,7 @@ export function installStudioHooks(hooks: StudioHooks): void {
     if (this === studio?.dispatcher && !hooks.beforeCommand(id, () => this.dispatchWithResult(id, params))) {
       return { ok: false, reason: 'cowork-lock-pending' };
     }
+    if (this === studio?.dispatcher && id === 'format:char-shape' && charShapeWithoutBlock()) return { ok: true };
     return origDispatch.call(this, id, params);
   };
 
@@ -456,6 +465,31 @@ export function installStudioHooks(hooks: StudioHooks): void {
       return hooks.allowInternalClipboard() ? origHasClip.apply(this, args) : false;
     };
   }
+}
+
+/**
+ * 글자 모양 (Alt+L) without a block (user report 2026-12-30): rhwp-studio's command ends without a dialog when
+ * nothing is selected. As in Hangul, the dialog opens with the format the next typing will get, and [설정]
+ * goes the way of the toolbar and the shortcuts (kept for the next typing; an empty paragraph, a cell block
+ * or a header/footer block takes it at once). False = a block in the body: rhwp's own command.
+ */
+function charShapeWithoutBlock(): boolean {
+  const s = studio;
+  if (!s || s.ih.getNonEmptySelection?.()) return false;
+  const ih = s.ih;
+  const dialog = new CharShapeDialog(s.wasm, s.bus) as Any;
+  dialog.onApply = (mods: Record<string, unknown>) => {
+    // as rhwp's command: the document takes font ids only
+    if (mods.fontName) {
+      const fontId = s.wasm.findOrCreateFontId(mods.fontName);
+      if (fontId >= 0) mods.fontId = fontId;
+      delete mods.fontName;
+    }
+    ih.applyCharFormat(mods);
+  };
+  dialog.onClose = () => ih.focus();
+  dialog.show({ ...ih.getCharProperties(), ...ih.getPendingCharShape?.() });
+  return true;
 }
 
 export function inOperation(): boolean {

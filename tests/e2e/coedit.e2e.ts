@@ -857,6 +857,51 @@ async function emptyLineFontSizeChecks(h: Peer, peers: Peer[]): Promise<void> {
 }
 
 /**
+ * 자간 without a block (user report 2026-12-30): Alt+Shift+W three times counts three steps for the next typing
+ * (upstream: one), and Alt+L opens 글자 모양 (upstream: nothing), whose 자간 goes to the next typing too.
+ */
+async function charSpacingChecks(h: Peer, peers: Peer[]): Promise<void> {
+  const everywhere = (what: string, para: number, off: number, want: number[]) =>
+    waitFor(what, async () => {
+      for (const p of peers) {
+        const got = await p.page.evaluate((n: number, o: number, len: number) => Array.from({ length: len }, (_, i) => (window as Any).__rhwpCowork.spacingAt(n, o + i)), para, off, want.length);
+        if (JSON.stringify(got) !== JSON.stringify(want)) return false;
+      }
+      return true;
+    });
+  await h.page.evaluate(() => localStorage.setItem('rc_autocomplete_off', '1'));
+  await h.page.keyboard.press('End');
+  await h.page.keyboard.press('Enter');
+  await h.page.keyboard.type('ab');
+  const c = (await caret(h))!;
+  const para = (c.addr as unknown as { para: number }).para;
+  const s0 = (await h.page.evaluate((n: number) => (window as Any).__rhwpCowork.spacingAt(n, 0), para)) as number;
+  await h.page.keyboard.down('Alt');
+  await h.page.keyboard.down('Shift');
+  for (let i = 0; i < 3; i++) await h.page.keyboard.press('KeyW');
+  await h.page.keyboard.up('Shift');
+  await h.page.keyboard.up('Alt');
+  await h.page.keyboard.type('c');
+  await everywhere('three presses of Alt+Shift+W are three steps', para, 0, [s0, s0, s0 + 3]);
+  // Alt+L without a block: the dialog opens with the caret's format; 자간(P) 20, Enter = [설정]
+  const field = () => h.page.evaluate(() => (document.activeElement?.closest('.cs-dialog') ? (document.activeElement as HTMLInputElement).value : null));
+  await h.page.keyboard.down('Alt');
+  await h.page.keyboard.press('KeyL');
+  await waitFor('글자 모양 opened without a block', () => h.page.evaluate(() => !!document.activeElement?.closest('.cs-dialog')));
+  await h.page.keyboard.press('KeyP');
+  await h.page.keyboard.up('Alt');
+  assert.equal(await field(), String(s0 + 3), 'the dialog shows the caret\'s 자간');
+  await h.page.keyboard.type('20');
+  await h.page.keyboard.press('Enter');
+  await waitFor('글자 모양 closed', () => h.page.evaluate(() => !document.querySelector('.cs-dialog')));
+  await h.page.keyboard.type('d');
+  await everywhere('자간 from the dialog goes to the next typing', para, 0, [s0, s0, s0 + 3, 20]);
+  await converge(peers);
+  console.log(`✔ 자간 without a block: Alt+Shift+W ×3 typed at ${s0 + 3} % (line at ${s0} %), Alt+L opened 글자 모양 and its 자간 20 went to the next typing, for everyone`);
+  await h.page.evaluate(() => localStorage.removeItem('rc_autocomplete_off'));
+}
+
+/**
  * 편집 용지 (F7) 새 구역으로 (user report 2026-12-23): a landscape section from the caret's paragraph on, for
  * everyone, authorship moved along with its paragraphs; F7 there opens that section; Ctrl+Z joins them again.
  */
@@ -1495,6 +1540,7 @@ async function main(): Promise<void> {
 
     await formatCopyChecks(h, peers);
     await emptyLineFontSizeChecks(h, peers);
+    await charSpacingChecks(h, peers);
     await sectionChecks(h, peers);
 
     // autocomplete with the local test provider (docs/autocomplete.md, phase 1): a suggestion after a
