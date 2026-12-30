@@ -36,7 +36,7 @@ import { buildManifest, parseManifest, sha256Hex } from '../../packages/server/s
 import { startHost, type HostSession } from '../../packages/server/src/index.ts';
 import { ManifestSource, manifestUrlOf, type FetchedText } from '../../packages/server/src/manifest-source.ts';
 import { parseRelayAddress, RelayLink } from '../../packages/server/src/relay-client.ts';
-import { relayConfig, relayFlags, runConfigArguments } from '../../packages/server/src/relay-config.ts';
+import { RELAY_FLAGS, electronRefusesArgs, relayConfig, relayFlags, runConfigArguments } from '../../packages/server/src/relay-config.ts';
 import { RelayServer, type RelayServerOptions } from '../../packages/server/src/relay-server.ts';
 import { TunnelHandshake, type TunnelCipher } from '../../packages/server/src/tunnel-cipher.ts';
 import { secureSocket } from './helpers/secure-socket.ts';
@@ -238,6 +238,17 @@ test('relay settings: command line, settings file and the .bat launcher', () => 
     if (name === 'vllm-key' || name === 'manifest-dir') continue;
     assert.ok(Object.hasOwn(relayFlags([`--${name}=1`]).values, `--${name}`), name);
   }
+  // ...and it names every setting the relay knows (user request 2026-12-30), but the old --ports range
+  const named = new Set([...iniText.matchAll(/^;?([a-z][a-z-]*)=/gm)].map((m) => m[1]));
+  for (const flag of RELAY_FLAGS) {
+    if (flag !== '--ports') assert.ok(named.has(flag.slice(2)), `${flag} in run_config.ini.example`);
+  }
+  // every value it shows, switched on together, is accepted, and no URL argument stops Windows Electron
+  const allRun = runConfigArguments(iniText.replace(/^;([a-z][a-z-]*=)/gm, '$1'));
+  const all = relayConfig(allRun.args);
+  assert.ok(all.ok, all.ok ? '' : all.error);
+  assert.equal(electronRefusesArgs(allRun.args), false);
+  assert.equal(allRun.manifestDir, 'manifests');
   // the training record (--train-db) is in the example too: switched on with a model server, it reaches the relay
   const trainRun = runConfigArguments(iniText.replace(/^;(vllm-url|train-db|train-retention-days)=/gm, '$1='));
   const tc = relayConfig(trainRun.args);

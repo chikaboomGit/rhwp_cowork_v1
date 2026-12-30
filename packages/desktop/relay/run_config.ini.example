@@ -3,6 +3,7 @@
 ; One name=value per line, no spaces around the equals sign. A line starting with ; is a comment.
 ; Keep this file plain English text (ANSI): no Korean, no UTF-8 signature.
 ; After a change, turn the relay server off (tray icon) and run the .bat again.
+; To use a setting, remove the ; in front of it. The values shown are the defaults or examples.
 
 ; Hosts register on this port, and every co-editing session uses the same port.
 port=7800
@@ -10,24 +11,53 @@ port=7800
 max-sessions=100
 ; To give participants a port of their own (both ports must be open):
 ;session-port=7801
+; Listen on this address of the PC only (default: every address of the PC).
+;bind=10.0.0.5
 
-; Who may use the relay (addresses or ranges, separated by commas).
+; Who may use the relay (addresses or ranges, separated by commas). Unset: anyone who reaches the port.
+; Hosts that may register:
 ;allow-hosts=10.1.0.0/16,10.2.3.4
+; Participants that may join:
 ;allow-clients=10.0.0.0/8
+; Co-editing sessions one host PC may hold at one time (1 to 100, default 3).
 ;max-sessions-per-host=3
+; Hosts served: same = only hosts of this relay's version, others are told to update (default, the only value).
+;version-policy=same
 
+; Trust server for the hash lists (<version>.json is added to this address). https only.
+; Unset: the trust server this build was made with.
+;manifest-url=https://trust-server.example/rhwp/manifests/
 ; Version files (<version>.json, for example 0.9.6.json) lying next to the .bat are moved into this
 ; folder when the .bat runs. A folder name (made next to the .bat) or a full path. Empty: nothing is moved.
 ;manifest-dir=manifests
 
 ; Autocomplete (optional, docs/autocomplete.md). https keeps the text private on the way to the model server.
+; Without vllm-url there is no model: the settings below up to the training record are then refused.
 ;vllm-url=https://model-server.example:8000
+; Model name (default: the first model the server lists).
 ;vllm-model=model-name
 ; The model server key (empty when the server needs none). It is not put on the command line.
 vllm-key=
+; Seconds one request may take (1 to 60) and requests sent to the model at one time (1 to 64).
+;vllm-timeout=8
+;vllm-max-concurrency=8
+; Samples per request (1 to 10): more gives more different suggestions and more load on the model server.
 ;vllm-n=8
+; How the samples are drawn; usually left as they are (defaults with several samples: 0.7 and 0.95;
+; min-p 0 = off, the default).
+;vllm-temperature=0.7
+;vllm-top-p=0.95
+;vllm-min-p=0.05
+; Ask the model server for token probabilities (on or off, default off). Check the server supports it.
+; Needed by suggest-min-prob and suggest-floor-prob.
 ;vllm-logprobs=on
+; Quality bar for the 4th and 5th suggestion: samples starting with the same word (1 to vllm-n) and
+; probability (0 to 1). Unset: no bar, the scores are only recorded. Choose the values from the record
+; (docs/autocomplete-data.md).
+;suggest-min-support=2
 ;suggest-min-prob=0.3
+; Floor for boxes that open by themselves (0 to 1): when every suggestion is below it, no box opens.
+; Ctrl+Space always shows them.
 ;suggest-floor-prob=0.1
 
 ; Training record (optional, docs/autocomplete.md 10): which model suggestions people took or dropped,
@@ -39,6 +69,9 @@ vllm-key=
 ;train-retention-days=180
 ;train-max-mb=2048
 
-; Log: debug writes one line per request (sizes and times, never text).
+; Log: error (errors only), info (default) or debug (one line per autocomplete request: sizes and times).
+; Document text and keys are never written, at any level.
 ;relay-log-level=debug
+; Log file (default: relay.log in the log folder of the tray menu; a relative path is taken from the exe
+; folder). A new file every 5 MB, the last three kept as .1 to .3.
 ;relay-log-file=D:\logs\relay.log

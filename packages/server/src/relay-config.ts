@@ -83,6 +83,8 @@ const FLAGS = [
   '--train-retention-days',
   '--train-max-mb',
 ] as const;
+/** Every relay flag (the tests check run_config.ini.example names them all but the old --ports). */
+export const RELAY_FLAGS: readonly string[] = FLAGS;
 /** Flags of 0.8.0/0.8.1-dev, refused so a launcher written for them does not silently log elsewhere. */
 const RENAMED: Record<string, Flag> = { '--log-file': '--relay-log-file', '--log-level': '--relay-log-level' };
 type Flag = (typeof FLAGS)[number];
