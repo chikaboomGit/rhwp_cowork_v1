@@ -215,8 +215,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   trust server's exe hash, save `rhwp-cowork-<version>.exe` next to the exe and offer [새 버전으로 열기]; an unconfirmed exe is
   never kept or started, and the running exe is never replaced.
 - Automatic updates (0.9.6, user decision 2026-12-30: fetch by itself, ask before using it, docs/relay-server.md 3.7): the portable
-  exe looks at the relay at start and every 4 h (`checkAuto`, `watchUpdates`), takes a newer **release** by itself (test builds only
-  with `"autoUpdate": "test"`), offers it on the start page only when idle, and at the next start hands over without a question
+  exe looks at the relay as soon as it starts and every 4 h (`checkAuto`, `watchUpdates`), takes a newer **release** by itself (test builds only
+  where a test build runs already, user decision 2026-12-30, or with `"autoUpdate": "test"`), asks right before editing starts (`updateGate`, user decision 2026-12-30: document, blank, form,
+  recovery, direct link; once per run, never while somebody edits; the new version opens the same document or link) or on the
+  idle start page, and at the next start hands over without a question
   (`handOver`, given up after two starts that never came up; not when the relay went back to an older version). The new version
   repoints this user's shortcuts (`shortcuts.ts`) and offers the old file for the recycle bin. What an
   update rests on (user decision 2026-12-30: no key, the server's certificate): only a hash list the trust server itself

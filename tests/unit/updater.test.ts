@@ -32,6 +32,7 @@ import {
   type SpawnedProcess,
   type UpdaterDeps,
   updatesByItself,
+  worthAsking,
 } from '../../packages/desktop/src/updater.ts';
 
 const NEW = '0.7.2';
@@ -286,7 +287,9 @@ const RELAY = 'http://relay:7800';
 test('automatic update: what is taken without asking', () => {
   assert.equal(takesByItself('0.9.6', '0.9.7'), true);
   assert.equal(takesByItself('0.9.6-dev-build20261230104549', '0.9.6'), true, 'a test build goes on to the release');
-  assert.equal(takesByItself('0.9.6', '0.9.7-dev-build20270105090000'), false, 'test builds are only offered');
+  assert.equal(takesByItself('0.9.6', '0.9.7-dev-build20270105090000'), false, 'a release only offers test builds');
+  assert.equal(takesByItself('0.9.6-dev-build20261230133339', '0.9.6-dev-build20261230150000'), true, 'a test build takes the next one, no settings file needed');
+  assert.equal(takesByItself('0.9.6-dev-build20261230133339', '0.9.6-dev-build20261230132702'), false);
   assert.equal(takesByItself('0.9.6', '0.9.7-dev-build20270105090000', true), true);
   assert.equal(takesByItself('0.9.6', '0.9.6'), false);
   assert.equal(takesByItself('0.9.7', '0.9.6'), false, 'never back to an older version');
@@ -438,6 +441,30 @@ test('automatic update: relay and folder states, when to look again', async () =
     w.relay.bytes = bytesOf(w.relay.version);
     assert.deepEqual(await checkAuto(w.deps, RELAY), { t: 'current' });
     assert.equal((await checkAuto(w.deps, RELAY, true)).t, 'ready');
+  } finally {
+    w.close();
+  }
+});
+
+test('automatic update: a newer version is known before its download, so that a person can be asked first', async () => {
+  const w = world();
+  try {
+    const heard: Array<[string, number]> = [];
+    const onFound = (v: string) => heard.push([v, w.asked.length]);
+    const r = await checkAuto(w.deps, RELAY, false, onFound);
+    assert.deepEqual(heard, [['0.7.2', 0]], 'before the exe is asked for');
+    assert.equal(worthAsking(r), true);
+    // nothing newer, not offered, or refused: nobody is asked
+    assert.equal(worthAsking(await checkAuto(w.restart('0.7.2'), RELAY, false, onFound)), false);
+    w.restart('0.7.1');
+    w.relay.exe = false;
+    assert.equal(worthAsking(await checkAuto(w.deps, RELAY, false, onFound)), false);
+    w.relay.version = '0.7.3-dev-build20270105090000';
+    w.relay.exe = true;
+    assert.equal(worthAsking(await checkAuto(w.deps, RELAY, false, onFound)), false, 'a test build');
+    assert.equal(heard.length, 1);
+    for (const error of ['busy', 'download'] as const) assert.equal(worthAsking({ t: 'failed', version: '0.7.2', error }), true, error);
+    for (const error of ['hash', 'signature', 'unverifiable', 'not-writable'] as const) assert.equal(worthAsking({ t: 'failed', version: '0.7.2', error }), false, error);
   } finally {
     w.close();
   }

@@ -81,6 +81,7 @@ import {
   skip,
   updatesByItself,
   waitForExit,
+  worthAsking,
   type AutoResult,
   type Prepared,
   type StreamResponse,
@@ -134,7 +135,7 @@ interface Settings {
   relayDefault: string;
   /**
    * Take new releases from the relay by themselves and offer the rest (docs/relay-server.md 3.7); false: only say
-   * that there is one; "test": test builds by themselves too (to try the automatic updates).
+   * that there is one; "test": a release takes test builds by itself too (a test build always does).
    */
   autoUpdate: boolean | 'test';
   /** Relay mode settings (--relay): port, sessionPort, maxSessions, bind, versionPolicy, allowHosts, ... (relay-config.ts). */
@@ -160,7 +161,8 @@ function settingsPath(): string {
 
 function loadSettings(): Settings {
   try {
-    const raw = JSON.parse(readFileSync(settingsPath(), 'utf8')) as Partial<Settings>;
+    // Notepad's "UTF-8 with BOM" (the only UTF-8 of Windows 10 LTSC 2019) puts a mark in front that JSON.parse refuses
+    const raw = JSON.parse(readFileSync(settingsPath(), 'utf8').replace(/^\uFEFF/, '')) as Partial<Settings>;
     const s = { ...DEFAULTS, ...raw };
     const num = (v: unknown, d: number, lo: number, hi: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d);
     s.port = num(s.port, DEFAULTS.port, 1024, 65535);
@@ -320,11 +322,17 @@ async function startNewVersion(path: string, args: string[]): Promise<boolean> {
 }
 
 // Automatic updates (user decision 2026-12-30, docs/relay-server.md 3.7): a newer release on the relay is fetched
-// and checked (the trust server's hash list) in the background. It is used when the user agrees on the start page, never
-// during a co-editing session, or without a question at the next start.
+// and checked (the trust server's hash list) in the background. It is used when the user agrees, on the start page or
+// right before editing starts (updateGate, user decision 2026-12-30), never during a co-editing session, or without a
+// question at the next start.
 
 /** A checked newer version next to this exe. */
 let ready: { version: string; path: string } | null = null;
+/** A newer version on the relay, known before (and while) it is downloaded. */
+let found: { version: string; origin: string } | null = null;
+/** Resolved once the first look at the relay has said whether there is a newer version. */
+let looked: () => void = () => undefined;
+const firstLook = new Promise<void>((done) => (looked = done));
 /** [다음에 켤 때] or [나중에] was chosen for this version. */
 let laterVersion: string | null = null;
 let askingUpdate = false;
@@ -358,7 +366,13 @@ function watchUpdates(delayMs: number): void {
   setTimeout(() => {
     void (async () => {
       const relay = formsRelay();
-      const r = await checkAuto(updaterDeps(), relay ? relayOriginOf(relay) : null, testUpdates());
+      const origin = relay ? relayOriginOf(relay) : null;
+      const r = await checkAuto(updaterDeps(), origin, testUpdates(), (version) => {
+        found = { version, origin: origin! };
+        looked();
+      });
+      if (r.t !== 'offline' && !worthAsking(r)) found = null;
+      looked();
       logUpdate(r);
       if (r.t === 'ready') {
         ready = { version: r.version, path: r.path };
@@ -369,7 +383,10 @@ function watchUpdates(delayMs: number): void {
         setUpdateNote(`새 버전(${r.version})이 있지만 프로그램 폴더에 쓸 수 없어 자동으로 받지 못했습니다.`);
       }
       watchUpdates(nextCheckMs(r));
-    })().catch(() => watchUpdates(60 * 60_000));
+    })().catch(() => {
+      looked();
+      watchUpdates(60 * 60_000);
+    });
   }, delayMs);
 }
 
@@ -402,6 +419,65 @@ async function offerReadyUpdate(): Promise<void> {
     setUpdateNote(`새 버전(${r.version})은 다음에 켤 때 열립니다.`);
   } finally {
     askingUpdate = false;
+  }
+}
+
+/** Longest wait for the first look at the relay when somebody starts editing right after the program came up. */
+const LOOK_WAIT_MS = 2000;
+let gating = false;
+/** Somebody is editing here already: nothing asks, and nothing closes this program for an update. */
+const editing = () => !!host || startingHost || importing || joinWins.size > 0;
+
+/**
+ * Right before editing starts (a document, a blank one, a form, a link): is there a newer version, and does the user
+ * want it first? `args` open the same thing in the new version ([]: its start page). False: this program does not go
+ * on, because the new version takes over or the question is on the screen already.
+ */
+async function updateGate(args: string[]): Promise<boolean> {
+  if (!autoUpdates() || editing()) return true;
+  if (gating) {
+    bringToFront(startWin);
+    return false; // e.g. a double click
+  }
+  gating = true;
+  try {
+    const slow = setTimeout(() => setBusy('새 버전이 있는지 확인하는 중입니다…'), 300);
+    await Promise.race([firstLook, new Promise((done) => setTimeout(done, LOOK_WAIT_MS))]);
+    clearTimeout(slow);
+    if (busyText && !editing()) setBusy(null);
+    const f = found;
+    if (!f || f.version === laterVersion || askingUpdate) return true;
+    askingUpdate = true;
+    const box = (o: Electron.MessageBoxOptions) => (startWin && !startWin.isDestroyed() ? dialog.showMessageBox(startWin, o) : dialog.showMessageBox(o));
+    const { response } = await box({
+      type: 'question',
+      title: 'rhwp 공동편집',
+      message: `새 버전(${f.version})이 있습니다. 편집을 시작하기 전에 업데이트할까요?`,
+      detail: [
+        `지금 버전은 ${app.getVersion()}입니다.`,
+        '',
+        `· 업데이트: 새 버전 파일을 받아 검증 서버의 ${CHECKED_WITH} 확인한 뒤 ${args.length ? '새 버전으로 이어서 엽니다' : '새 버전의 시작 화면을 엽니다. 거기서 다시 골라 주세요'}. 처음 한 번은 1분쯤 걸릴 수 있습니다.`,
+        '· 지금 버전으로 편집: 지금은 그대로 쓰고, 다음에 프로그램을 켤 때 새 버전으로 열립니다.',
+      ].join('\n'),
+      buttons: ['업데이트', '지금 버전으로 편집'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    laterVersion = f.version; // asked once in this run
+    if (response !== 0) {
+      setUpdateNote(`새 버전(${f.version})은 다음에 켤 때 열립니다.`);
+      return true;
+    }
+    showStart();
+    setBusy('새 버전을 받는 중입니다…\n받은 뒤 이 프로그램을 닫고 새 버전을 엽니다.');
+    const r = await prepareUpdate(updaterDeps(), f.origin, f.version).finally(() => setBusy(null));
+    if (r.ok) return editing() || !(await startNewVersion(r.path, args));
+    await box({ type: 'warning', title: 'rhwp 공동편집', message: '업데이트하지 못했습니다. 지금 버전으로 엽니다.', detail: prepareFailure(r) });
+    return true;
+  } finally {
+    askingUpdate = false;
+    gating = false;
   }
 }
 
@@ -782,6 +858,8 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
     bringToFront(startWin);
     return;
   }
+  // blank documents and forms were asked before their file was chosen (startBlank, startFromForm)
+  if (!opts.blankSavePath && !(await updateGate(opts.doc ? [opts.doc] : []))) return;
   startingHost = true;
   try {
     await openHost(opts);
@@ -1224,6 +1302,7 @@ async function chooseBlankSavePath(form?: string): Promise<string | null> {
 }
 
 async function startBlank(): Promise<boolean> {
+  if (!host && !(await updateGate(['--new']))) return true;
   const path = await chooseBlankSavePath();
   if (!path) return false;
   void startHosting({ blankSavePath: path });
@@ -1239,6 +1318,7 @@ async function startFromForm(id: unknown): Promise<boolean> {
     await dialog.showMessageBox({ type: 'warning', title: 'rhwp 공동편집', message: '양식을 읽지 못했습니다.', detail: '양식 파일이 없거나 손상되었습니다. 양식 목록을 다시 열어 보세요.' });
     return false;
   }
+  if (!host && !(await updateGate([]))) return true;
   const path = await chooseBlankSavePath(form.name);
   if (!path) return false;
   void startHosting({ blankSavePath: path, form: { name: form.name, bytes: form.bytes } });
@@ -1312,7 +1392,7 @@ async function relayGate(url: string): Promise<boolean> {
   if (approvedLinks.has(url)) return true;
   const origin = new URL(url).origin;
   const rv = await relayVersionOf(origin, (u, init) => electronFetch(u, init) as Promise<StreamResponse>);
-  if (!rv) return true;
+  if (!rv) return updateGate([url]); // a direct link: any version may join, but a newer one is offered first
   const current = app.getVersion();
   const cmp = compareWithRelay(current, rv.app);
   if (cmp === 'same') return true;
@@ -1879,7 +1959,7 @@ async function boot(): Promise<void> {
     electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'));
     registerIpc();
     void afterUpdate(oldPid !== null).catch(() => undefined);
-    watchUpdates(15_000 + Math.random() * 45_000);
+    watchUpdates(0); // at once: the question comes before editing starts (updateGate)
     if (launch.t === 'host') void startHosting({ doc: launch.doc });
     else if (launch.t === 'blank') void startBlank().then((ok) => ok || showStart());
     else if (launch.t === 'join') joinSession(launch.url);

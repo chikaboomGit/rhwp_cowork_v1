@@ -8,7 +8,7 @@
 //   - asked (since 0.7): this program is older than the relay a link or a host session needs -> [업데이트]
 //   - automatic (user decision 2026-12-30): checkAuto() looks at the relay at start and every few hours and fetches a
 //     newer release by itself; it is used when the user agrees on the start page, or at the next start (readyUpdate()).
-//     Test builds only with "autoUpdate": "test".
+//     Test builds only where a test build runs already (user decision 2026-12-30), or with "autoUpdate": "test".
 // Everything that touches the outside (fetch, spawn, process checks, folders) is injected for the tests.
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -241,6 +241,8 @@ export interface PrepareOptions {
 const AUTO_BYTES_PER_MS = 10_000; // 10 MB/s, the exe in about 15 s
 
 const running = new Map<string, Promise<Prepared>>();
+/** Automatic downloads somebody waits for by now: they go on at full speed. */
+const hurried = new Set<string>();
 
 /**
  * Download `version` from `relayOrigin`/relay/app and keep it as rhwp-cowork-<version>.exe once its hash
@@ -251,10 +253,14 @@ export async function prepareUpdate(deps: UpdaterDeps, relayOrigin: string, vers
   const key = `${deps.stateFile}|${version}`;
   const other = running.get(key);
   if (other) {
+    if (!opts.auto) hurried.add(key);
     const r = await other;
     if (r.ok || opts.auto) return r; // a person who asked gets a try of their own
   }
-  const mine = download(deps, relayOrigin, version, opts).finally(() => running.delete(key));
+  const mine = download(deps, relayOrigin, version, opts).finally(() => {
+    running.delete(key);
+    hurried.delete(key);
+  });
   running.set(key, mine);
   return mine;
 }
@@ -316,7 +322,7 @@ async function download(deps: UpdaterDeps, relayOrigin: string, version: string,
       const fd = parts.get(part);
       if (fd === undefined) throw new Error('cancelled'); // cancelDownloads()
       writeSync(fd, value);
-      const ahead = opts.auto ? t0 + size / AUTO_BYTES_PER_MS - Date.now() : 0;
+      const ahead = opts.auto && !hurried.has(`${deps.stateFile}|${version}`) ? t0 + size / AUTO_BYTES_PER_MS - Date.now() : 0;
       if (ahead > 5) await new Promise((r) => setTimeout(r, ahead));
     }
     close();
@@ -335,9 +341,12 @@ async function download(deps: UpdaterDeps, relayOrigin: string, version: string,
 
 // ----------------------------------------------------------- automatic
 
-/** Is `version` one this program takes by itself? Newer, and a release (test builds only when `test`). */
+/**
+ * Is `version` one this program takes by itself? Newer, and a release; a test build only when this program is one too
+ * (a tester's PC, user decision 2026-12-30: no settings file needed) or when `test`.
+ */
 export function takesByItself(current: string, version: string, test = false): boolean {
-  return APP_VERSION_RE.test(version) && compareVersions(version, current) > 0 && (test || !version.includes('-dev'));
+  return APP_VERSION_RE.test(version) && compareVersions(version, current) > 0 && (test || current.includes('-dev') || !version.includes('-dev'));
 }
 
 export type AutoResult =
@@ -352,8 +361,11 @@ export type AutoResult =
 
 const MISMATCH_MS = 24 * 60 * 60_000;
 
-/** One look at the relay: fetch and check a newer version when there is one. Never asks, never starts anything. */
-export async function checkAuto(deps: UpdaterDeps, relayOrigin: string | null, test = false): Promise<AutoResult> {
+/**
+ * One look at the relay: fetch and check a newer version when there is one. Never asks, never starts anything.
+ * `onFound` hears of that version before its download, so that a person about to edit can be asked right away.
+ */
+export async function checkAuto(deps: UpdaterDeps, relayOrigin: string | null, test = false, onFound?: (version: string) => void): Promise<AutoResult> {
   const rv = relayOrigin ? await relayVersionOf(relayOrigin, deps.fetch) : null;
   if (!rv || !relayOrigin) return { t: 'offline' };
   const version = rv.app;
@@ -362,6 +374,7 @@ export async function checkAuto(deps: UpdaterDeps, relayOrigin: string | null, t
   const now = (deps.now ?? Date.now)();
   const bad = readState(deps.stateFile).mismatched?.[version];
   if (bad !== undefined && now - bad < MISMATCH_MS) return { t: 'failed', version, error: 'hash' };
+  onFound?.(version);
   const r = await prepareUpdate(deps, relayOrigin, version, { auto: true });
   if (r.ok) return { t: 'ready', version, path: r.path };
   if (r.error === 'hash') {
@@ -372,6 +385,11 @@ export async function checkAuto(deps: UpdaterDeps, relayOrigin: string | null, t
 }
 
 const MIN = 60_000;
+
+/** After this look, is the version found worth asking about? Not when its file was refused or cannot be kept here. */
+export function worthAsking(r: AutoResult): boolean {
+  return r.t === 'ready' || (r.t === 'failed' && (r.error === 'busy' || r.error === 'download'));
+}
 
 /** When to look again (spread by `random`, so the PCs of a building do not ask together). */
 export function nextCheckMs(r: AutoResult, random: () => number = Math.random): number {
