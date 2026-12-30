@@ -30,6 +30,15 @@ vllm-key=
 ;suggest-min-prob=0.3
 ;suggest-floor-prob=0.1
 
+; Training record (optional, docs/autocomplete.md 10): which model suggestions people took or dropped,
+; with the text around the cursor, go into this SQLite file for retraining the model later. Needs vllm-url.
+; A relative path is taken from the exe folder. The file is not encrypted: protect its folder.
+; Hosts can turn it off per session (share panel); DRM documents are never recorded.
+;train-db=train\choices.sqlite
+; Days kept (1 to 3650) and the largest size in MB (10 to 100000): beyond either, the oldest rows go first.
+;train-retention-days=180
+;train-max-mb=2048
+
 ; Log: debug writes one line per request (sizes and times, never text).
 ;relay-log-level=debug
 ;relay-log-file=D:\logs\relay.log

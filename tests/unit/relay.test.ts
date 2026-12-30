@@ -238,6 +238,11 @@ test('relay settings: command line, settings file and the .bat launcher', () => 
     if (name === 'vllm-key' || name === 'manifest-dir') continue;
     assert.ok(Object.hasOwn(relayFlags([`--${name}=1`]).values, `--${name}`), name);
   }
+  // the training record (--train-db) is in the example too: switched on with a model server, it reaches the relay
+  const trainRun = runConfigArguments(iniText.replace(/^;(vllm-url|train-db|train-retention-days)=/gm, '$1='));
+  const tc = relayConfig(trainRun.args);
+  assert.ok(tc.ok && tc.config.train, 'train-db with vllm-url');
+  assert.deepEqual(tc.config.train, { path: 'train\\choices.sqlite', retentionDays: 180, maxMb: 2048 });
   assert.deepEqual(runConfigArguments('; c=1\r\n[relay]\r\nPort=7900\r\nempty=\r\nvllm-url=https://h:8000/v1?a=b\r\nvllm-key=k=1\r\nmanifest-dir=D:\\web\\manifests\r\n'), {
     args: ['--relay', '--port=7900', '--vllm-url=https://h:8000/v1?a=b'],
     key: 'k=1',
