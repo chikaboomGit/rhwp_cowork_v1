@@ -2,7 +2,8 @@
 // exe's own hash in the copy uploaded to the trust server (docs/relay-server.md).
 //
 //   { "app": "0.7.2", "files": { "edit/index.html": { "sha256": "…", "size": 123 }, "join/join.js": … },
-//     "exe": { "sha256": "…", "size": 147116539 } }      <- exe only in release/<version>.json
+//     "exe": { "sha256": "…", "size": 147116539 },       <- exe only in release/<version>.json
+//     "sig": "…" }                                       <- only with update keys (update-signature.ts)
 //
 // Built by scripts/build-manifest.mjs; read by the relay (relay-server.ts) and the updater (desktop).
 
@@ -20,6 +21,8 @@ export interface Manifest {
   app: string;
   files: Record<string, FileHash>;
   exe?: FileHash;
+  /** Ed25519 signature over all of the above (update-signature.ts), base64. */
+  sig?: string;
 }
 
 export interface ManifestRoots {
@@ -36,6 +39,7 @@ const JOIN_FILE = /\.(html|js|css)$/i;
 /** Keys are "edit/<path>" or "join/<path>" with plain path segments only. */
 const KEY_RE = /^(edit|join)\/(?:[A-Za-z0-9_@()+,=~-][A-Za-z0-9_.@()+,=~-]*\/)*[A-Za-z0-9_@()+,=~-][A-Za-z0-9_.@()+,=~-]*$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
+const SIG_RE = /^[A-Za-z0-9+/]{86}==$/;
 
 export function sha256Hex(data: Uint8Array): string {
   return createHash('sha256').update(data).digest('hex');
@@ -112,7 +116,13 @@ export function parseManifest(text: string, app?: string): Manifest | null {
   }
   if (!Object.keys(files).length) return null;
   if (m.exe !== undefined && !isHash(m.exe)) return null;
-  return { app: m.app, files, ...(m.exe ? { exe: { sha256: (m.exe as FileHash).sha256, size: (m.exe as FileHash).size } } : {}) };
+  return {
+    app: m.app,
+    files,
+    ...(m.exe ? { exe: { sha256: (m.exe as FileHash).sha256, size: (m.exe as FileHash).size } } : {}),
+    // anything else under "sig" counts as unsigned
+    ...(typeof m.sig === 'string' && SIG_RE.test(m.sig) ? { sig: m.sig } : {}),
+  };
 }
 
 /** Disk path of a manifest key ("edit/assets/x.js") under the roots. */

@@ -5,13 +5,13 @@
 
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
-import { siteDefaults } from './site-defaults.mjs';
+import { siteDefaults, trustConfig } from './site-defaults.mjs';
 
 const desktop = resolve(import.meta.dirname, '..', 'packages', 'desktop');
 // organisation defaults (site-defaults.json via scripts/site-defaults.mjs), read by packages/desktop/src/main.ts
-// as __RHWP_TRUST__ (trust server) and __RHWP_RELAY_DEFAULT__ (relay offered in the share panel)
+// as __RHWP_TRUST__ (trust server, update keys) and __RHWP_RELAY_DEFAULT__ (relay offered in the share panel)
 const site = siteDefaults();
-const trust = { manifestUrl: site.manifestUrl, allowHttp: site.allowHttp };
+const trust = trustConfig();
 const common = { define: { __RHWP_TRUST__: JSON.stringify(JSON.stringify(trust)), __RHWP_RELAY_DEFAULT__: JSON.stringify(site.relayDefault) }, loader: { '.hwp': 'binary' }, bundle: true, platform: 'node', format: 'cjs', target: 'node22', sourcemap: false, legalComments: 'none', external: ['electron'], logLevel: 'info' };
 
 await build({ ...common, entryPoints: [resolve(desktop, 'src/main.ts')], outfile: resolve(desktop, 'dist/main.cjs') });

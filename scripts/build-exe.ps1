@@ -144,6 +144,8 @@ if ($Dev -or $DevWasm) {
     if ($LASTEXITCODE -eq 3) { throw 'a release exe needs the release WASM: run with -Wasm (hours the first time), or build a test exe with -Dev' }
     if ($LASTEXITCODE -ne 0) { throw 'scripts\wasm-cache.mjs failed' }
 }
+# only with updateKeys in site-defaults.json: a release that cannot be signed stops here, not after the build
+Invoke-Checked 'update signature' { & node (Join-Path $root 'scripts\update-key.mjs') check --app $version }
 Invoke-Checked 'editor bundle' { & node (Join-Path $root 'scripts\build-client.mjs') }
 Invoke-Checked 'desktop bundle' { & node (Join-Path $root 'scripts\build-desktop.mjs') }
 Invoke-Checked 'hash list (manifest)' { & node (Join-Path $root 'scripts\build-manifest.mjs') --app $version }

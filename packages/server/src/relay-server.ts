@@ -119,6 +119,8 @@ export interface RelayServerOptions {
   source?: ManifestSource;
   /** How soon an exe that is not confirmed yet is checked again (default 5 minutes). */
   exeRecheckMs?: number;
+  /** Automatic exe downloads (/relay/app?auto=1) at one time (default 4); more are told to come back (503). */
+  maxAutoDownloads?: number;
   allowHosts?: Cidr[];
   allowClients?: Cidr[];
   maxSessionsPerHost?: number;
@@ -756,6 +758,7 @@ export class RelayServer {
   private bans = new Map<string, number>();
   private strikes = new Map<string, number[]>();
   private downloads = new Set<string>();
+  private autoDownloads = 0;
   private exeCheck: ReturnType<typeof setTimeout> | null = null;
   exeState: ExeState = 'none';
   private onChange = new Set<() => void>();
@@ -909,13 +912,19 @@ export class RelayServer {
     json(res, 200, { app: this.opts.app, exe: this.exeOffered });
   }
 
-  serveExe(req: IncomingMessage, res: ServerResponse): void {
+  /**
+   * `auto`: a program fetching a new version by itself (updater.ts). After a relay update every PC wants the exe,
+   * so only a few get it at one time; people who press a button are never held up by them.
+   */
+  serveExe(req: IncomingMessage, res: ServerResponse, auto = false): void {
     const ip = ipOf(req.socket);
     const exe = this.opts.exePath;
     if (!this.exeOffered || !exe) return send(res, 404, '전용 프로그램 파일이 없습니다.');
     if (this.downloads.has(ip)) return send(res, 429, '이미 내려받는 중입니다.');
-    this.downloads.add(ip);
+    if (auto && this.autoDownloads >= (this.opts.maxAutoDownloads ?? 4)) return send(res, 503, 'busy', undefined, { 'Retry-After': '300' });
     const st = statSync(exe);
+    this.downloads.add(ip);
+    if (auto) this.autoDownloads++;
     res.writeHead(200, {
       'Content-Type': 'application/octet-stream',
       'Content-Length': String(st.size),
@@ -926,9 +935,10 @@ export class RelayServer {
     const stream = createReadStream(exe);
     res.on('close', () => {
       this.downloads.delete(ip);
+      if (auto) this.autoDownloads--;
       stream.destroy();
     });
-    this.log(`download app ${ip} (${st.size} B)`);
+    this.log(`download app ${ip} (${st.size} B${auto ? ', automatic' : ''})`);
     stream.pipe(res);
   }
 
@@ -1040,7 +1050,7 @@ export class RelayServer {
     if (this.banned(ip) || !(ipAllowed(ip, o.allowClients ?? []) || ipAllowed(ip, o.allowHosts ?? []))) return send(res, 403, 'forbidden');
     switch (route.t) {
       case 'app':
-        return this.serveExe(req, res);
+        return this.serveExe(req, res, url.searchParams.get('auto') === '1');
       case 'download-page':
         return void this.serveOwn(res, 'join', 'download.html', JOIN_CSP, 'no-store');
       case 'join-file':

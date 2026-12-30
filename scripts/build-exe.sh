@@ -56,6 +56,9 @@ else
   [ "$rc" = 0 ] || exit "$rc"
 fi
 
+# only with updateKeys in site-defaults.json: a release that cannot be signed stops here, not after the build
+node scripts/update-key.mjs check --app "$version"
+
 node scripts/build-client.mjs
 node scripts/build-desktop.mjs
 node scripts/build-manifest.mjs --app "$version"

@@ -10,6 +10,9 @@
 ;   (--after-update) the old version is still closing, so that is waited for up to 30 s, else 3 s; while another
 ;   version still runs from it, this build uses a folder of its own, app-<version>-<package id> (as before 0.9.6;
 ;   Windows then asks about that exe once more);
+; - two starts at the same time (a second double-click while the first one unpacks, likely right after an automatic
+;   update) take turns: check and unpack run under a mutex, and the exe in the folder is held open from then until the
+;   app ends, so that the next launcher sees a folder in use and not one it may replace (2026-12-30);
 ; - app-* folders other than the one in use are removed when no program runs from them.
 ; scripts/build-exe.sh mounts this file over the template inside its container, scripts/build-exe.ps1 swaps it in
 ; for the build; cache-hashes.cjs refuses to build without it. After an electron-builder upgrade compare with the
@@ -38,6 +41,8 @@ Var rcBuf
 Var rcDigest
 Var rcArgs
 Var rcTries
+Var rcMutex
+Var rcHeld
 
 Function .onInit
   !ifndef SPLASH_IMAGE
@@ -194,6 +199,11 @@ Section
   ; the same folder for every version: Windows Firewall's allow rule for its exe holds for later versions
   StrCpy $INSTDIR "$rcRoot\app"
 
+  ; one launcher at a time from here to the unpacked app (at most 3 minutes, then on without the turn)
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\${UNPACK_DIR_NAME}-unpack") p .r0'
+  StrCpy $rcMutex $0
+  System::Call 'kernel32::WaitForSingleObject(p $rcMutex, i 180000) i .r0'
+
   Call rcOpenHasher
   Call rcCheckCache
   ${If} $rcOk != 1
@@ -270,6 +280,13 @@ Section
 
   Call rcRemoveOtherBuilds
 
+  ; GENERIC_READ, share read only: the exe cannot be deleted (rcFolderFree) while this launcher lives
+  StrCpy $R5 "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+  System::Call 'kernel32::CreateFileW(w R5, i 0x80000000, i 1, p 0, i 3, i 0, p 0) p .r0'
+  StrCpy $rcHeld $0
+  System::Call 'kernel32::ReleaseMutex(p $rcMutex)'
+  System::Call 'kernel32::CloseHandle(p $rcMutex)'
+
   System::Call 'Kernel32::SetEnvironmentVariable(t, t)i ("PORTABLE_EXECUTABLE_DIR", "$EXEDIR").r0'
   System::Call 'Kernel32::SetEnvironmentVariable(t, t)i ("PORTABLE_EXECUTABLE_FILE", "$EXEPATH").r0'
   System::Call 'Kernel32::SetEnvironmentVariable(t, t)i ("PORTABLE_EXECUTABLE_APP_FILENAME", "${APP_FILENAME}").r0'
@@ -280,6 +297,8 @@ Section
 
   ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" $rcArgs' $0
   SetErrorLevel $0
+
+  System::Call 'kernel32::CloseHandle(p $rcHeld)'
 
   ; the app stays for the next start
   SetOutPath $EXEDIR

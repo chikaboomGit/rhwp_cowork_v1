@@ -649,15 +649,17 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
   });
   const base = await freeRange(2);
   const relayLines: string[] = [];
-  const relay = new RelayServer({
+  const opts = {
     port: base,
     bind: '127.0.0.1',
     app: APP,
     roots: { edit: root, join: join(repo, 'packages/join-page') },
     exePath: exe,
     source,
-    log: (l) => relayLines.push(l),
-  });
+    maxAutoDownloads: 1,
+    log: (l: string) => void relayLines.push(l),
+  };
+  const relay = new RelayServer(opts);
   await relay.start();
   try {
     await waitFor('exe confirmed', () => relay.exeState === 'verified');
@@ -666,6 +668,22 @@ test('relay: a misbehaving host is cut off and blocked; the exe is offered only 
     const dl = await fetch(`http://127.0.0.1:${base}/relay/app`);
     assert.equal(await dl.text(), 'MZ fake exe');
     assert.ok(relayLines.some((l) => l === `download app 127.0.0.1 (${exeHash.size} B)`), 'downloads are logged');
+    // programs updating by themselves share a few slots; a person is not held up by them
+    const getApp = async (query: string): Promise<Response> => {
+      // the address is free for its next download a moment after the last byte
+      for (let i = 0; ; i++) {
+        const r = await fetch(`http://127.0.0.1:${base}/relay/app${query}`);
+        if (r.status !== 429 || i > 50) return r;
+        await new Promise((ok) => setTimeout(ok, 10));
+      }
+    };
+    for (let i = 0; i < 2; i++) assert.equal(await (await getApp('?auto=1')).text(), 'MZ fake exe', 'the slot is given back');
+    assert.ok(relayLines.some((l) => l.endsWith(' B, automatic)')));
+    opts.maxAutoDownloads = 0;
+    const full = await getApp('?auto=1');
+    assert.equal(full.status, 503);
+    assert.equal(full.headers.get('retry-after'), '300');
+    assert.equal(await (await getApp('')).text(), 'MZ fake exe');
 
     // a host of tunnel version 1 (plain registration) is told to update
     const old = new WebSocket(`ws://127.0.0.1:${base}/tunnel`);

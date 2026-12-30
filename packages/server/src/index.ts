@@ -27,6 +27,7 @@ export { TrainStore, type TrainRow } from './train-store.ts';
 export { electronRefusesArgs, relayConfig, urlLikeArg, type RelayConfig } from './relay-config.ts';
 export { ManifestSource, makeFetchText, manifestUrlOf, type TrustConfig } from './manifest-source.ts';
 export { parseManifest, buildManifest, type Manifest } from './asset-manifest.ts';
+export { manifestSigned } from './update-signature.ts';
 export { cleanFormName, encodeForm, listForms, parseForm, readForm, saveForm, MAX_FORM_BYTES, type Form, type FormInfo } from './forms.ts';
 
 export interface HostOptions {

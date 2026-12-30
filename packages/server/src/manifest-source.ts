@@ -15,6 +15,8 @@ export interface TrustConfig {
   manifestUrl: string;
   /** Accept an http:// base URL (off by default: a manifest swapped on the way defeats the hash check). */
   allowHttp: boolean;
+  /** Public keys (update-signature.ts) a manifest used for an update must be signed with; none = the certificate decides. */
+  updateKeys?: string[];
 }
 
 export interface FetchedText {
@@ -103,6 +105,11 @@ export class ManifestSource {
     return manifestUrlOf(this.opts.trust, '0.0.0') !== null;
   }
 
+  /** The trust server is asked over https: its certificate says who answers (not so with allowHttp and an http:// URL). */
+  get overHttps(): boolean {
+    return manifestUrlOf(this.opts.trust, '0.0.0')?.startsWith('https:') === true;
+  }
+
   private readFile(dir: string | undefined, version: string): Manifest | null {
     if (!dir) return null;
     const p = join(dir, `${version}.json`);
@@ -134,6 +141,7 @@ export class ManifestSource {
     const failed = this.failedAt.get(version);
     if (failed && now - failed.at < (this.opts.retryMs ?? 5 * 60_000)) return { ok: false, error: failed.error };
     let error: 'unreachable' | 'not-found' | 'invalid';
+    let why = '';
     try {
       const r = await this.opts.fetchText(url);
       if (r.status === 200) {
@@ -146,13 +154,20 @@ export class ManifestSource {
         error = 'invalid';
       } else {
         error = r.status === 404 || r.status === 410 ? 'not-found' : 'unreachable';
+        why = `status ${r.status}`;
       }
     } catch (err) {
+      why = (err as Error).message; // e.g. net::ERR_CERT_DATE_INVALID
       error = (err as Error).message === 'too large' ? 'invalid' : 'unreachable';
     }
     this.failedAt.set(version, { at: now, error });
-    this.opts.log?.(`manifest ${version} from the trust server: ${error}`);
+    this.opts.log?.(`manifest ${version} from the trust server: ${error}${why ? ` (${why})` : ''}`);
     return { ok: false, error };
+  }
+
+  /** What was already fetched for `version` (no network): lets a downloaded update be checked again offline. */
+  cached(version: string): Manifest | null {
+    return APP_VERSION_RE.test(version) ? (this.memory.get(version) ?? this.readFile(this.opts.cacheDir, version)) : null;
   }
 
   /** Cache, then the trust server, then the administrator's folder. */

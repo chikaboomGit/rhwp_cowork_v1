@@ -33,7 +33,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `node:crypto` on the server and `@noble/hashes` in the editor (no `crypto.subtle` on plain http). Unit tests and e2e run
   the host in plain Node, so `scripts/electron-crypto-check.sh` (run by `build-exe.sh`) checks it inside the packaged Electron. Never send the key to the server or log it,
   and keep `#k=` intact wherever links are built or parsed (`http.ts`, `join.js`, `links.ts`).
-- Organisation defaults live in `site-defaults.json` at the repository root (`relayDefault`, `manifestUrl`, `manifestAllowHttp`),
+- Organisation defaults live in `site-defaults.json` at the repository root (`relayDefault`, `manifestUrl`, `manifestAllowHttp`, `updateKeys`),
   read by `scripts/site-defaults.mjs` and baked in by `build-desktop.mjs` (`__RHWP_TRUST__`, `__RHWP_RELAY_DEFAULT__`); env
   `RHWP_RELAY_DEFAULT` / `RHWP_MANIFEST_URL` (build-exe `--relay-default` / `--manifest-url`, `-RelayDefault` / `-ManifestUrl`)
   override them for one build. Do not hard-code these values elsewhere.
@@ -199,12 +199,26 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   build too), but only once no program runs from the folder (its exe can be deleted; up to 30 s after `--after-update`, else
   3 s); while another version still runs from it, the build uses `app-<version>-<16 hex of APP_64_HASH>` of its own. Other
   `app-*` folders are removed only when their exe can be deleted (not running). Do not make the path depend on the version
-  again. `scripts/portable-cache-check.sh` (run by `build-exe.sh`) checks this under wine. Chromium locales are cut to `ko` and `en-US` (`electronLanguages`).
+  again. Two launchers take turns (mutex `Local\rhwp-cowork-unpack`) and each holds the exe in its folder open until its app ends.
+  `scripts/portable-cache-check.sh` (run by `build-exe.sh`) checks this under wine. Chromium locales are cut to `ko` and `en-US` (`electronLanguages`).
 - Trust server for hash lists (manifests): `https://otmgt.fss.or.kr/rhwp/manifests/<version>.json` (user decision 2026-12-15;
   default in `site-defaults.json`, baked into the desktop bundle; https only). The build writes `release/<version>.json` (with the
   exe hash) for the administrator to take in and upload. Desktop updates (`updater.ts`) download from the relay, check against the
   trust server's exe hash, save `rhwp-cowork-<version>.exe` next to the exe and offer [새 버전으로 열기]; an unconfirmed exe is
   never kept or started, and the running exe is never replaced.
+- Automatic updates (0.9.6, user decision 2026-12-30: fetch by itself, ask before using it, docs/relay-server.md 3.7): the portable
+  exe looks at the relay at start and every 4 h (`checkAuto`, `watchUpdates`), takes a newer **release** by itself (test builds only
+  with `"autoUpdate": "test"`), offers it on the start page only when idle, and at the next start hands over without a question
+  (`handOver`, given up after two starts that never came up; not when the relay went back to an older version). The new version
+  repoints this user's shortcuts (`shortcuts.ts`) and offers the old file for the recycle bin. What an
+  update rests on (user decision 2026-12-30: no key, the server's certificate): only a hash list the trust server itself
+  gave over https at that moment counts (`fromTrust`), when downloading and again before the hand-over at the next start;
+  never the list kept on the PC or the `manifests` folder, no automatic updates from an `http://` trust server
+  (`updatesByItself`) and none at all with `--ignore-certificate-errors`. Do not loosen that. An Ed25519 signature of
+  `<version>.json` is implemented but off (`sig`, `update-signature.ts`, `scripts/update-key.mjs`): it turns on with public keys in
+  `updateKeys` (`site-defaults.json`); then every update needs it, a release build stops without the key
+  (`~/.rhwp-cowork/update-key.pem`; never commit, print or upload it), and a change of what is signed needs a new version line
+  (`rhwp-cowork-manifest-v1`).
 
 ## Layout
 - `packages/protocol/` — paragraph addresses, structure deltas, transform, locks, authorship layer, sequencer, client sync.
@@ -217,7 +231,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,
-  Hangul import `hangul-import.ts`, Windows Firewall `firewall.ts`, relay mode `--relay`, updates `updater.ts`, `relay/rhwp-cowork-relay.bat`), bundled with esbuild
+  Hangul import `hangul-import.ts`, Windows Firewall `firewall.ts`, relay mode `--relay`, updates `updater.ts` + `shortcuts.ts`, `relay/rhwp-cowork-relay.bat`), bundled with esbuild
   (`scripts/build-desktop.mjs`) and packaged as a portable exe: on Linux `scripts/build-exe.sh` (Docker `electronuserland/builder:wine`),
   on Windows `scripts/build-exe.ps1` (native, no Docker; Korean guide `docs/윈도우-빌드.md`).
 - `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.

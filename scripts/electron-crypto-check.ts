@@ -6,6 +6,7 @@
 // (docs/autocomplete.md: SSE reading, AbortSignal.any / timeout, cancel) in Electron's Node.
 // Writes "OK ..." or "FAIL ..." to the file given as the first argument.
 
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -13,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { ClientChannel } from '../packages/client/src/secure-channel.ts';
+import { manifestSigned, signManifest, updateKeyOf } from '../packages/server/src/update-signature.ts';
 import { AUTH_TEXT, decodeFrame, fromBase64Url, helloText, KIND_BINARY, KIND_TEXT, parseHello } from '../packages/protocol/src/index.ts';
 import { buildManifest, LlmGateway, LocalSuggest, RelayServer, startHost, type HostSession, type LlmFetch } from '../packages/server/src/index.ts';
 
@@ -110,7 +112,20 @@ function checkDictionary(root: string): string | null {
   }
 }
 
+/** Ed25519 in Electron's node:crypto: the signature an update's hash list must carry (update-signature.ts). */
+function checkSignature(): string | null {
+  const pem = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }) as string;
+  const m = { app: APP, files: { 'edit/index.html': { sha256: 'a'.repeat(64), size: 1 } }, exe: { sha256: 'b'.repeat(64), size: 2 } };
+  const sig = signManifest(m, pem);
+  const keys = [updateKeyOf(pem)];
+  if (!manifestSigned({ ...m, sig }, keys)) return 'FAIL update signature: a good signature is refused';
+  if (manifestSigned({ ...m, exe: { sha256: 'c'.repeat(64), size: 2 }, sig }, keys)) return 'FAIL update signature: a changed list is accepted';
+  return null;
+}
+
 async function main(): Promise<string> {
+  const signature = checkSignature();
+  if (signature) return signature;
   const llm = await checkLlm();
   if (llm) return llm;
   const root = mkdtempSync(join(tmpdir(), 'cowork-echeck-'));
@@ -135,7 +150,7 @@ async function main(): Promise<string> {
     if (!st.port || !st.room) return 'FAIL the host did not register on the relay';
     const relayed = await joinAndReceive(host, `http://127.0.0.1:${st.port}`, `/s/${st.room}`);
     if (Buffer.compare(Buffer.from(relayed), Buffer.from(HWP)) !== 0) return 'FAIL document differs through the relay';
-    return `OK encrypted join works, directly and through the relay (encrypted tunnel); autocomplete stream and cancel work; word dictionary (node:sqlite) works (node ${process.versions.node}, openssl ${process.versions.openssl})`;
+    return `OK encrypted join works, directly and through the relay (encrypted tunnel); autocomplete stream and cancel work; word dictionary (node:sqlite) works; update signature (Ed25519) works (node ${process.versions.node}, openssl ${process.versions.openssl})`;
   } finally {
     await host.close();
     await relay.close();

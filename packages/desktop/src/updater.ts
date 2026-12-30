@@ -1,16 +1,23 @@
-// Updating the desktop app from a relay (docs/relay-server.md, "자동 업데이트" — the middle way):
-// when this program is older than the relay, ask; on yes download the relay's exe, check it against
-// the trust server's hash (exe.sha256, size), keep it next to the current exe as
-// rhwp-cowork-<version>.exe (so it reads the same rhwp-cowork.json), then [새 버전으로 열기] starts it
-// with the same arguments and this program quits. The running exe is never replaced.
+// Updating the desktop app from a relay (docs/relay-server.md 3.7). A new version's exe comes from the relay and
+// counts only when it matches the trust server's hash list (exe.sha256, size). That list must come straight from the
+// trust server over https, whose certificate is what the update rests on (user decision 2026-12-30: no key to keep);
+// a list kept on this PC or put into the manifests folder does not count. A build with update keys (site-defaults.json
+// "updateKeys", off by default) asks for the build PC's signature instead (update-signature.ts), wherever the list was.
+// The exe is kept next to the current one as rhwp-cowork-<version>.exe (so it reads the same rhwp-cowork.json) and
+// started with the same arguments; the running exe is never replaced.
+//   - asked (since 0.7): this program is older than the relay a link or a host session needs -> [업데이트]
+//   - automatic (user decision 2026-12-30): checkAuto() looks at the relay at start and every few hours and fetches a
+//     newer release by itself; it is used when the user agrees on the start page, or at the next start (readyUpdate()).
+//     Test builds only with "autoUpdate": "test".
 // Everything that touches the outside (fetch, spawn, process checks, folders) is injected for the tests.
 
-import { createHash } from 'node:crypto';
-import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync, createReadStream } from 'node:fs';
-import { basename, join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync, createReadStream } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { APP_VERSION_RE, compareVersions } from '../../protocol/src/index.ts';
 import type { ManifestSource } from '../../server/src/manifest-source.ts';
 import { urlLikeArg } from '../../server/src/relay-config.ts';
+import { manifestSigned } from '../../server/src/update-signature.ts';
 
 export interface StreamResponse {
   status: number;
@@ -40,6 +47,8 @@ export interface UpdaterDeps {
   stateFile: string;
   /** Trust server lookups; null = no trust server in this build (no updates). */
   source: ManifestSource | null;
+  /** Public keys a version's hash list must be signed with (site-defaults.json updateKeys); none = the trust server's certificate decides. */
+  updateKeys?: readonly string[];
   fetch: Fetch;
   spawn?: Spawn;
   now?: () => number;
@@ -53,8 +62,14 @@ export interface UpdateState {
   /** The exe that downloaded it (shown as "the old file" when the new version first starts). */
   from?: string;
   noticeShown?: boolean;
+  /** The downloaded version has run on this PC (confirmStart). */
+  started?: boolean;
+  /** Starts of the downloaded version since it last ran: an exe that never comes up is given up (MAX_TRIES). */
+  tries?: number;
   /** Version -> time [건너뛰기] was chosen. */
   skipped?: Record<string, number>;
+  /** Version -> time its download did not match the hash list (not fetched again by itself for a day). */
+  mismatched?: Record<string, number>;
 }
 
 export function readState(file: string): UpdateState {
@@ -120,7 +135,7 @@ export function skip(deps: Pick<UpdaterDeps, 'stateFile' | 'now'>, version: stri
 
 export type Prepared =
   | { ok: true; path: string; reused: boolean; inDownloads: boolean }
-  | { ok: false; error: 'unverifiable' | 'hash' | 'download' | 'not-writable' };
+  | { ok: false; error: 'unverifiable' | 'signature' | 'hash' | 'download' | 'busy' | 'not-writable' };
 
 function hashFile(path: string): Promise<{ sha256: string; size: number }> {
   return new Promise((done, fail) => {
@@ -158,41 +173,137 @@ function writable(dir: string | undefined): boolean {
 }
 
 /**
- * Download `version` from `relayOrigin`/relay/app and keep it as rhwp-cowork-<version>.exe once its hash
- * matches the trust server's. A file already downloaded (same version, matching hash) is reused.
+ * May this build take updates by itself? Its hash lists must prove where they come from: by a signature, or by the
+ * certificate of the trust server (not over plain http, which "manifestAllowHttp" permits for updates a person asks for).
  */
-export async function prepareUpdate(deps: UpdaterDeps, relayOrigin: string, version: string): Promise<Prepared> {
+export function updatesByItself(deps: Pick<UpdaterDeps, 'source' | 'updateKeys'>): boolean {
+  return !!deps.source && (!!deps.updateKeys?.length || deps.source.overHttps);
+}
+
+/** What an exe of `version` must be, from the trust server's list. */
+async function confirmed(deps: UpdaterDeps, version: string): Promise<{ ok: true; exe: { sha256: string; size: number } } | { ok: false; error: 'unverifiable' | 'signature' }> {
   if (!APP_VERSION_RE.test(version) || !deps.source) return { ok: false, error: 'unverifiable' };
-  const found = await deps.source.get(version);
+  // the trust server first: a list kept earlier may be from before a re-upload (not signed yet, another build).
+  // Only a signed list proves itself when it was kept; without keys nothing but the server's own answer counts
+  const fresh = await deps.source.fromTrust(version);
+  const found = fresh.ok || !deps.updateKeys?.length ? fresh : await deps.source.get(version);
   if (!found.ok || !found.manifest.exe) return { ok: false, error: 'unverifiable' };
-  const want = found.manifest.exe;
+  if (deps.updateKeys?.length && !manifestSigned(found.manifest, deps.updateKeys)) return { ok: false, error: 'signature' };
+  return { ok: true, exe: found.manifest.exe };
+}
+
+const PART_RE = /^rhwp-cowork-.+\.exe(\.[0-9a-f]{8})?\.part$/;
+/** Files being written right now. */
+const parts = new Map<string, number>();
+
+/** The program ends: no half-written download stays next to the exe. */
+export function cancelDownloads(): void {
+  for (const [part, fd] of parts) {
+    try {
+      closeSync(fd);
+    } catch {
+      /* closed already */
+    }
+    rmSync(part, { force: true });
+  }
+  parts.clear();
+}
+
+/** Downloads that were cut off (power loss, a killed program). */
+function removeStaleParts(dir: string, now: number): void {
+  try {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (PART_RE.test(name) && !parts.has(p) && now - statSync(p).mtimeMs > 60 * 60_000) rmSync(p, { force: true });
+    }
+  } catch {
+    /* not important */
+  }
+}
+
+/** A version that was downloaded but never started, and is not wanted any more now that a newer one is here. */
+async function dropSuperseded(deps: UpdaterDeps, state: UpdateState, version: string): Promise<void> {
+  if (!state.path || !state.sha256 || !state.version || state.version === version) return;
+  if (state.started || state.noticeShown || state.path === deps.exePath) return;
+  try {
+    if ((await hashFile(state.path)).sha256 === state.sha256) rmSync(state.path, { force: true });
+  } catch {
+    /* gone already */
+  }
+}
+
+export interface PrepareOptions {
+  /** By itself, nobody waits: only a few slots on the relay, and only into the exe's folder (its settings are there). */
+  auto?: boolean;
+}
+
+/** An automatic download goes slowly: the program may be hosting a session on this very thread. */
+const AUTO_BYTES_PER_MS = 10_000; // 10 MB/s, the exe in about 15 s
+
+const running = new Map<string, Promise<Prepared>>();
+
+/**
+ * Download `version` from `relayOrigin`/relay/app and keep it as rhwp-cowork-<version>.exe once its hash
+ * matches the list. A file already downloaded (same version, matching hash) is reused, and a download
+ * that is already running is shared.
+ */
+export async function prepareUpdate(deps: UpdaterDeps, relayOrigin: string, version: string, opts: PrepareOptions = {}): Promise<Prepared> {
+  const key = `${deps.stateFile}|${version}`;
+  const other = running.get(key);
+  if (other) {
+    const r = await other;
+    if (r.ok || opts.auto) return r; // a person who asked gets a try of their own
+  }
+  const mine = download(deps, relayOrigin, version, opts).finally(() => running.delete(key));
+  running.set(key, mine);
+  return mine;
+}
+
+async function download(deps: UpdaterDeps, relayOrigin: string, version: string, opts: PrepareOptions): Promise<Prepared> {
+  const list = await confirmed(deps, version);
+  if (!list.ok) return list;
+  const want = list.exe;
 
   const state = readState(deps.stateFile);
   if (state.version === version && state.path && (await matches(state.path, want))) {
-    return { ok: true, path: state.path, reused: true, inDownloads: !deps.exeDir || !state.path.startsWith(deps.exeDir) };
+    const inDownloads = !deps.exeDir || !state.path.startsWith(deps.exeDir);
+    if (!opts.auto || !inDownloads) return { ok: true, path: state.path, reused: true, inDownloads };
   }
 
   const inExeDir = writable(deps.exeDir);
+  if (opts.auto && !inExeDir) return { ok: false, error: 'not-writable' };
   const dir = inExeDir ? deps.exeDir! : deps.downloadsDir;
   if (!writable(dir)) return { ok: false, error: 'not-writable' };
+  removeStaleParts(dir, Date.now());
+  const keep = async (path: string, reused: boolean): Promise<Prepared> => {
+    const s = readState(deps.stateFile);
+    await dropSuperseded(deps, s, version);
+    const same = s.version === version;
+    writeState(deps.stateFile, { ...s, version, path, sha256: want.sha256, from: deps.exePath, noticeShown: false, started: same && s.started === true, tries: same ? (s.tries ?? 0) : 0 });
+    return { ok: true, path, reused, inDownloads: !inExeDir };
+  };
   let target = join(dir, `rhwp-cowork-${version}.exe`);
   for (let i = 2; existsSync(target); i++) {
-    if (await matches(target, want)) {
-      writeState(deps.stateFile, { ...state, version, path: target, sha256: want.sha256, from: deps.exePath, noticeShown: false });
-      return { ok: true, path: target, reused: true, inDownloads: !inExeDir };
-    }
+    if (await matches(target, want)) return keep(target, true);
     target = join(dir, `rhwp-cowork-${version} (${i}).exe`); // never overwrite a file that differs
   }
 
-  const part = `${target}.part`;
-  let fd: number | null = null;
+  const part = `${target}.${randomBytes(4).toString('hex')}.part`;
+  const close = () => {
+    const fd = parts.get(part);
+    if (fd === undefined) return;
+    parts.delete(part);
+    closeSync(fd);
+  };
   try {
-    const res = await deps.fetch(`${relayOrigin}/relay/app`, { signal: AbortSignal.timeout(30 * 60_000) });
+    const res = await deps.fetch(`${relayOrigin}/relay/app${opts.auto ? '?auto=1' : ''}`, { signal: AbortSignal.timeout(30 * 60_000) });
+    if (res.status === 503 || res.status === 429) return { ok: false, error: 'busy' };
     if (res.status !== 200 || !res.body) return { ok: false, error: 'download' };
-    fd = openSync(part, 'w');
+    parts.set(part, openSync(part, 'wx'));
     const h = createHash('sha256');
     let size = 0;
     const reader = res.body.getReader();
+    const t0 = Date.now();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -202,22 +313,109 @@ export async function prepareUpdate(deps: UpdaterDeps, relayOrigin: string, vers
         throw new Error('too large');
       }
       h.update(value);
+      const fd = parts.get(part);
+      if (fd === undefined) throw new Error('cancelled'); // cancelDownloads()
       writeSync(fd, value);
+      const ahead = opts.auto ? t0 + size / AUTO_BYTES_PER_MS - Date.now() : 0;
+      if (ahead > 5) await new Promise((r) => setTimeout(r, ahead));
     }
-    closeSync(fd);
-    fd = null;
+    close();
     if (size !== want.size || h.digest('hex') !== want.sha256) {
       rmSync(part, { force: true });
       return { ok: false, error: 'hash' };
     }
     renameSync(part, target);
   } catch (err) {
-    if (fd !== null) closeSync(fd);
+    close();
     rmSync(part, { force: true });
     return { ok: false, error: (err as Error).message === 'too large' ? 'hash' : 'download' };
   }
-  writeState(deps.stateFile, { ...state, version, path: target, sha256: want.sha256, from: deps.exePath, noticeShown: false });
-  return { ok: true, path: target, reused: false, inDownloads: !inExeDir };
+  return keep(target, false);
+}
+
+// ----------------------------------------------------------- automatic
+
+/** Is `version` one this program takes by itself? Newer, and a release (test builds only when `test`). */
+export function takesByItself(current: string, version: string, test = false): boolean {
+  return APP_VERSION_RE.test(version) && compareVersions(version, current) > 0 && (test || !version.includes('-dev'));
+}
+
+export type AutoResult =
+  | { t: 'ready'; version: string; path: string }
+  /** Nothing newer to take. */
+  | { t: 'current' }
+  /** No relay, or it does not answer. */
+  | { t: 'offline' }
+  /** The relay has a newer version but does not offer its exe (not confirmed by the trust server yet). */
+  | { t: 'not-offered'; version: string }
+  | { t: 'failed'; version: string; error: Extract<Prepared, { ok: false }>['error'] };
+
+const MISMATCH_MS = 24 * 60 * 60_000;
+
+/** One look at the relay: fetch and check a newer version when there is one. Never asks, never starts anything. */
+export async function checkAuto(deps: UpdaterDeps, relayOrigin: string | null, test = false): Promise<AutoResult> {
+  const rv = relayOrigin ? await relayVersionOf(relayOrigin, deps.fetch) : null;
+  if (!rv || !relayOrigin) return { t: 'offline' };
+  const version = rv.app;
+  if (!updatesByItself(deps) || !takesByItself(deps.current, version, test)) return { t: 'current' };
+  if (!rv.exe) return { t: 'not-offered', version };
+  const now = (deps.now ?? Date.now)();
+  const bad = readState(deps.stateFile).mismatched?.[version];
+  if (bad !== undefined && now - bad < MISMATCH_MS) return { t: 'failed', version, error: 'hash' };
+  const r = await prepareUpdate(deps, relayOrigin, version, { auto: true });
+  if (r.ok) return { t: 'ready', version, path: r.path };
+  if (r.error === 'hash') {
+    const s = readState(deps.stateFile);
+    writeState(deps.stateFile, { ...s, mismatched: { [version]: now } });
+  }
+  return { t: 'failed', version, error: r.error };
+}
+
+const MIN = 60_000;
+
+/** When to look again (spread by `random`, so the PCs of a building do not ask together). */
+export function nextCheckMs(r: AutoResult, random: () => number = Math.random): number {
+  const between = (lo: number, hi: number) => Math.round((lo + (hi - lo) * random()) * MIN);
+  if (r.t === 'failed' && r.error === 'busy') return between(3, 10);
+  if (r.t === 'not-offered' || r.t === 'offline') return between(20, 40);
+  if (r.t === 'failed' && (r.error === 'download' || r.error === 'unverifiable')) return between(30, 60);
+  return between(240, 270);
+}
+
+/** Starts of a downloaded version that never came up before it is given up (a security program may block it). */
+export const MAX_TRIES = 2;
+
+/**
+ * A newer version downloaded earlier that may be started now, checked again: the file's hash against the trust
+ * server's answer of this moment (no answer, or the list was taken back: not now), or with update keys against the
+ * kept list and its signature, without the network. `stuck`: it was started before and never came up.
+ */
+export async function readyUpdate(deps: UpdaterDeps, test = false): Promise<{ version: string; path: string; stuck: boolean } | null> {
+  const s = readState(deps.stateFile);
+  if (!s.version || !s.path || !deps.exeDir || s.path === deps.exePath || !updatesByItself(deps)) return null;
+  if (!takesByItself(deps.current, s.version, test) || dirname(s.path) !== deps.exeDir) return null;
+  let exe: { sha256: string; size: number } | undefined;
+  if (deps.updateKeys?.length) {
+    const list = deps.source?.cached(s.version);
+    if (list && manifestSigned(list, deps.updateKeys)) exe = list.exe;
+  } else {
+    const list = await confirmed(deps, s.version);
+    if (list.ok) exe = list.exe;
+  }
+  if (!exe || !(await matches(s.path, exe))) return null;
+  return { version: s.version, path: s.path, stuck: (s.tries ?? 0) >= MAX_TRIES };
+}
+
+/** The downloaded version is about to be started. */
+export function noteTry(stateFile: string): void {
+  const s = readState(stateFile);
+  writeState(stateFile, { ...s, tries: (s.tries ?? 0) + 1 });
+}
+
+/** This program is running: if it is the downloaded version, it works on this PC. */
+export function confirmStart(stateFile: string, current: string): void {
+  const s = readState(stateFile);
+  if (s.version === current && (!s.started || s.tries)) writeState(stateFile, { ...s, started: true, tries: 0 });
 }
 
 // ------------------------------------------------------------ starting

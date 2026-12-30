@@ -147,6 +147,12 @@
   }
   if (api.onBusy) api.onBusy(busy);
 
+  var version = '';
+  function footer(note) {
+    $('version').textContent = 'rhwp-cowork ' + version + (note ? ' · ' + note : '');
+  }
+  if (api.onNote) api.onNote(footer);
+
   var saved = null;
   try {
     saved = localStorage.getItem('rc_start_mode');
@@ -158,7 +164,8 @@
   api.state().then(function (s) {
     if (!s) return;
     if (s.busy) busy(s.busy);
-    $('version').textContent = 'rhwp-cowork ' + s.version;
+    version = s.version;
+    footer(s.note);
 
     var rec = $('recover');
     s.recover.forEach(function (r) {

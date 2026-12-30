@@ -3,7 +3,7 @@
 # %LOCALAPPDATA%\rhwp-cowork\app (the same folder for every version) and keeps it, the next start runs it without
 # unpacking, a changed or an added file makes it unpack again, another build's app-* folder is removed, a version still
 # running from the folder makes this one run from a folder of its own (and take the folder back later), and after an
-# update (--after-update) it waits for the old version to close.
+# update (--after-update) it waits for the old version to close, and two starts at once take turns.
 #   scripts/portable-cache-check.sh [<exe>]   default: packages/desktop/release/rhwp-cowork.exe (build-exe.sh runs it
 #                                             before renaming it), afterwards e.g. release/rhwp-cowork-<version>.exe
 # Needs the exe, packages/desktop/release/win-unpacked (scripts/build-exe.sh) and Docker
@@ -86,7 +86,20 @@ t=$(date +%s%N); upd=$(start --after-update 1); waited=$(secs "$t")
 same || fail "after an update the folder was not unpacked again"
 wait "$holder" || true
 
-echo "OK portable launcher keeps the app in one folder for every version and checks it (first start ${first} s, next ${next} s under wine); a changed and an added file were unpacked again, another build's folder was removed; a version still running from it made this one run from its own folder (${busy} s) and take the folder back later; after an update it waited for the old version (${waited} s)"
+# two starts at once on a folder that must be unpacked again (a second double-click): both run, the folder is whole
+printf 'x' >> "$page"
+rm -f /w/a.txt /w/b.txt
+t=$(date +%s%N)
+for n in a b; do
+  ELECTRON_RUN_AS_NODE=1 timeout -k 10 300 wine /launcher/rhwp-cowork.exe 'Z:\w\probe.cjs' "Z:\\w\\$n.txt" >/dev/null 2>&1 &
+done
+wait
+twice=$(secs "$t")
+[ -s /w/a.txt ] && [ -s /w/b.txt ] || fail "two starts at once: one did not run"
+same || fail "two starts at once left a changed file"
+[ "$(find "$app" -type f | wc -l)" = "$(find /rel/win-unpacked -type f | wc -l)" ] || fail "two starts at once left a broken folder"
+
+echo "OK portable launcher keeps the app in one folder for every version and checks it (first start ${first} s, next ${next} s under wine); a changed and an added file were unpacked again, another build's folder was removed; a version still running from it made this one run from its own folder (${busy} s) and take the folder back later; after an update it waited for the old version (${waited} s); two starts at once both ran (${twice} s)"
 EOF
 docker run --rm --network none -e WINEDEBUG=-all \
   -v "$repo/packages/desktop/release":/rel:ro -v "$exe":/launcher/rhwp-cowork.exe:ro -v "$work":/w \

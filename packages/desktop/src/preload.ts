@@ -59,6 +59,10 @@ contextBridge.exposeInMainWorld('rhwpCoworkShell', {
           host: (doc: string) => ipcRenderer.invoke('start:host', doc),
           resume: (id: string) => ipcRenderer.invoke('start:resume', id),
           join: (link: string) => ipcRenderer.invoke('start:join', link),
+          /** One line about updates for the footer ('' for none). */
+          onNote: (cb: (text: string) => void) => {
+            if (typeof cb === 'function') ipcRenderer.on('start:note', (_e, text: unknown) => cb(String(text ?? '')));
+          },
           /** A long step (taking a document from Hangul) started (text) or ended (null). */
           onBusy: (cb: (text: string | null) => void) => {
             if (typeof cb === 'function') ipcRenderer.on('start:busy', (_e, text: unknown) => cb(typeof text === 'string' ? text : null));

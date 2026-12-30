@@ -44,6 +44,7 @@ import {
   LlmGateway,
   LocalSuggest,
   makeFetchText,
+  manifestSigned,
   ManifestSource,
   manifestUrlOf,
   parseForm,
@@ -63,20 +64,31 @@ import {
 } from '../../server/src/index.ts';
 import {
   afterUpdatePid,
+  cancelDownloads,
+  checkAuto,
   compareWithRelay,
+  confirmStart,
   firstRunNotice,
   isSkipped,
   launchUpdate,
+  nextCheckMs,
+  noteTry,
   prepareUpdate,
   processAlive,
+  readState,
+  readyUpdate,
   relayVersionOf,
   skip,
+  updatesByItself,
   waitForExit,
+  type AutoResult,
   type Prepared,
   type StreamResponse,
   type UpdaterDeps,
 } from './updater.ts';
+import { compareVersions } from '../../protocol/src/index.ts';
 import { joinUrlOf, PROTOCOL } from './links.ts';
+import { repointShortcuts, shortcutFolders } from './shortcuts.ts';
 import { fontFile, fontNames, listFonts } from './fonts.ts';
 import { loadProfile, saveProfile } from './profile.ts';
 import { headKind, hexHead, importViaHangul, KNOWN_DRM_POPUP, leftOpenReason, needsHangulImport, readHead, stepReport, type HangulImportResult } from './hangul-import.ts';
@@ -120,8 +132,11 @@ interface Settings {
   relay?: string;
   /** Address put in the share panel's empty relay box ('' for none); connecting stays the host's choice. */
   relayDefault: string;
-  /** Offer updates from a relay that has a newer version (docs/relay-server.md). */
-  autoUpdate: boolean;
+  /**
+   * Take new releases from the relay by themselves and offer the rest (docs/relay-server.md 3.7); false: only say
+   * that there is one; "test": test builds by themselves too (to try the automatic updates).
+   */
+  autoUpdate: boolean | 'test';
   /** Relay mode settings (--relay): port, sessionPort, maxSessions, bind, versionPolicy, allowHosts, ... (relay-config.ts). */
   relayServer?: Record<string, unknown>;
   /** Hosts keep a word dictionary (userData/autocomplete-local.sqlite) and suggest from it when no model answers. */
@@ -154,7 +169,7 @@ function loadSettings(): Settings {
     s.maxHoldMinutes = num(s.maxHoldMinutes, DEFAULTS.maxHoldMinutes, 0, 60);
     s.hangulImport = s.hangulImport !== false;
     s.dismissDrmPopup = s.dismissDrmPopup !== false;
-    s.autoUpdate = s.autoUpdate !== false;
+    s.autoUpdate = s.autoUpdate === 'test' ? 'test' : s.autoUpdate !== false;
     s.localSuggest = s.localSuggest !== false;
     s.approveJoins = s.approveJoins !== false;
     s.rendererAccessibility = s.rendererAccessibility === true;
@@ -202,9 +217,10 @@ declare const __RHWP_TRUST__: string;
 const TRUST: TrustConfig = (() => {
   try {
     const t = JSON.parse(__RHWP_TRUST__) as TrustConfig;
-    return { manifestUrl: typeof t.manifestUrl === 'string' ? t.manifestUrl : '', allowHttp: t.allowHttp === true };
+    const updateKeys = Array.isArray(t.updateKeys) ? t.updateKeys.filter((k) => typeof k === 'string') : [];
+    return { manifestUrl: typeof t.manifestUrl === 'string' ? t.manifestUrl : '', allowHttp: t.allowHttp === true, updateKeys };
   } catch {
-    return { manifestUrl: '', allowHttp: false };
+    return { manifestUrl: '', allowHttp: false, updateKeys: [] };
   }
 })();
 
@@ -214,17 +230,23 @@ const electronFetch = (url: string, init: { signal: AbortSignal; redirect?: 'err
 /** The relay's model server requests (autocomplete, docs/autocomplete.md): POST with a streamed answer. */
 const llmFetch: LlmFetch = (url, init) => net.fetch(url, { method: init.method, headers: init.headers, body: init.body, signal: init.signal, redirect: 'error' });
 
-function manifestSource(trust: TrustConfig = TRUST): ManifestSource {
+function manifestSource(trust: TrustConfig = TRUST, timeoutMs?: number): ManifestSource {
   const exeDir = appExeDir();
   return new ManifestSource({
     trust,
-    fetchText: makeFetchText(electronFetch),
+    fetchText: makeFetchText(electronFetch, timeoutMs),
     cacheDir: join(app.getPath('userData'), 'relay-manifests'),
     folder: exeDir ? join(exeDir, 'manifests') : undefined,
     log: (line) => console.log(`[trust] ${line}`),
   });
 }
 
+/** What a new version is checked with (messages): the trust server's hash, plus a signature in builds with update keys. */
+const CHECKED_WITH = TRUST.updateKeys?.length ? '해시와 서명으로' : '해시로';
+/** Started with Chromium's --ignore-certificate-errors, anybody could answer as the trust server: no updates then. */
+const TRUST_USABLE = !!TRUST.updateKeys?.length || !app.commandLine.hasSwitch('ignore-certificate-errors');
+
+let updateSource: ManifestSource | null = null;
 function updaterDeps(): UpdaterDeps {
   return {
     current: app.getVersion(),
@@ -232,7 +254,8 @@ function updaterDeps(): UpdaterDeps {
     exeDir: appExeDir(),
     downloadsDir: app.getPath('downloads'),
     stateFile: updateStateFile(),
-    source: app.isPackaged && manifestUrlOf(TRUST, app.getVersion()) ? manifestSource() : null,
+    source: app.isPackaged && TRUST_USABLE && manifestUrlOf(TRUST, app.getVersion()) ? (updateSource ??= manifestSource()) : null,
+    updateKeys: TRUST.updateKeys,
     fetch: (url, init) => electronFetch(url, init) as Promise<StreamResponse>,
     spawn: (cmd, args, opts) => spawn(cmd, args, opts),
   };
@@ -248,6 +271,8 @@ function prepareFailure(r: Extract<Prepared, { ok: false }>): string {
   switch (r.error) {
     case 'unverifiable':
       return '검증 서버에 연결할 수 없어 새 버전 파일을 확인하지 못했습니다.';
+    case 'signature':
+      return '새 버전의 서명이 없거나 올바르지 않아 받지 않았습니다. 관리자에게 알려 주세요.';
     case 'hash':
       return '받은 파일이 검증 서버의 해시와 달라 지웠습니다. 관리자에게 알려 주세요.';
     case 'not-writable':
@@ -274,14 +299,198 @@ async function openNewVersion(r: Extract<Prepared, { ok: true }>, version: strin
     defaultId: 0,
     cancelId: 1,
   });
-  if (response !== 0) return false;
-  if (await launchUpdate(updaterDeps(), r.path, args, process.pid)) {
+  if (response !== 0) {
+    laterVersion = version; // not asked again by the automatic update in this run
+    return false;
+  }
+  return startNewVersion(r.path, args);
+}
+
+/** Start the downloaded exe and quit. False (after a message) when it did not start. */
+async function startNewVersion(path: string, args: string[]): Promise<boolean> {
+  noteTry(updateStateFile());
+  if (await launchUpdate(updaterDeps(), path, args, process.pid)) {
     quitting = true;
+    cancelDownloads();
     app.exit(0);
     return true;
   }
-  await dialog.showMessageBox({ type: 'error', title: 'rhwp 공동편집', message: '새 버전을 열지 못했습니다.', detail: r.path });
+  await dialog.showMessageBox({ type: 'error', title: 'rhwp 공동편집', message: '새 버전을 열지 못했습니다.', detail: path });
   return false;
+}
+
+// Automatic updates (user decision 2026-12-30, docs/relay-server.md 3.7): a newer release on the relay is fetched
+// and checked (the trust server's hash list) in the background. It is used when the user agrees on the start page, never
+// during a co-editing session, or without a question at the next start.
+
+/** A checked newer version next to this exe. */
+let ready: { version: string; path: string } | null = null;
+/** [다음에 켤 때] or [나중에] was chosen for this version. */
+let laterVersion: string | null = null;
+let askingUpdate = false;
+/** One line about updates in the start page's footer. */
+let updateNote = '';
+let lastAutoLog = '';
+
+/** The portable exe only: an unpacked exe started directly has no folder of its own to keep a new version in. */
+const autoUpdates = () => app.isPackaged && settings.autoUpdate !== false && !!process.env.PORTABLE_EXECUTABLE_FILE && updatesByItself(updaterDeps());
+const testUpdates = () => settings.autoUpdate === 'test';
+
+function setUpdateNote(text: string): void {
+  updateNote = text;
+  if (startWin && !startWin.isDestroyed()) startWin.webContents.send('start:note', text);
+}
+
+/** userData\update.log: what the automatic update found, when that changes (versions and reasons only). */
+function logUpdate(r: AutoResult): void {
+  const line = [r.t, 'version' in r ? r.version : '', 'error' in r ? r.error : ''].filter(Boolean).join(' ');
+  if (line === lastAutoLog) return;
+  lastAutoLog = line;
+  try {
+    appendFileSync(join(app.getPath('userData'), 'update.log'), `[${new Date().toISOString()}] ${app.getVersion()}: ${line}\n`);
+  } catch {
+    /* not important */
+  }
+}
+
+function watchUpdates(delayMs: number): void {
+  if (!autoUpdates()) return;
+  setTimeout(() => {
+    void (async () => {
+      const relay = formsRelay();
+      const r = await checkAuto(updaterDeps(), relay ? relayOriginOf(relay) : null, testUpdates());
+      logUpdate(r);
+      if (r.t === 'ready') {
+        ready = { version: r.version, path: r.path };
+        void offerReadyUpdate();
+      } else if (r.t === 'failed' && (r.error === 'signature' || r.error === 'hash')) {
+        setUpdateNote(`새 버전(${r.version})을 받지 않았습니다: ${r.error === 'signature' ? '서명을 확인하지 못함' : '파일이 해시와 다름'}. 관리자에게 알려 주세요.`);
+      } else if (r.t === 'failed' && r.error === 'not-writable') {
+        setUpdateNote(`새 버전(${r.version})이 있지만 프로그램 폴더에 쓸 수 없어 자동으로 받지 못했습니다.`);
+      }
+      watchUpdates(nextCheckMs(r));
+    })().catch(() => watchUpdates(60 * 60_000));
+  }, delayMs);
+}
+
+/** On the start page with nothing going on: no session, no document being opened, no participant window. */
+const idle = () => !quitting && !host && !startingHost && !importing && !joining && joinWins.size === 0;
+
+async function offerReadyUpdate(): Promise<void> {
+  const r = ready;
+  const win = startWin;
+  if (!r || r.version === laterVersion || askingUpdate || !win || win.isDestroyed() || !idle()) return;
+  askingUpdate = true;
+  try {
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'info',
+      title: 'rhwp 공동편집',
+      message: `새 버전(${r.version})이 준비됐습니다.`,
+      detail: [
+        `지금 버전은 ${app.getVersion()}입니다. 새 버전 파일은 받아서 검증 서버의 ${CHECKED_WITH} 확인했습니다.`,
+        '',
+        '· 지금 다시 열기: 이 프로그램을 닫고 새 버전을 엽니다. 처음 한 번은 준비에 1분쯤 걸릴 수 있으니 다시 실행하지 말고 기다려 주세요.',
+        '· 다음에 켤 때: 지금은 그대로 쓰고, 다음에 프로그램을 켤 때 새 버전으로 열립니다.',
+      ].join('\n'),
+      buttons: ['지금 다시 열기', '다음에 켤 때'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (response === 0 && idle() && (await startNewVersion(r.path, []))) return;
+    laterVersion = r.version;
+    setUpdateNote(`새 버전(${r.version})은 다음에 켤 때 열립니다.`);
+  } finally {
+    askingUpdate = false;
+  }
+}
+
+/** Starts that arrive while this one hands over to a new version: the last one's arguments win. */
+let handover: { args: string[] } | null = null;
+
+/** At start: a new version downloaded earlier takes over with this start's arguments. True when this program ends. */
+async function handOver(args: string[]): Promise<boolean> {
+  if (!autoUpdates()) return false;
+  // asked with a time limit of its own: a trust server that does not answer must not hold up the start
+  const r = await readyUpdate({ ...updaterDeps(), source: manifestSource(TRUST, 3000) }, testUpdates());
+  if (!r) return false;
+  if (r.stuck) {
+    laterVersion = r.version;
+    setUpdateNote(`새 버전(${r.version})이 열리지 않아 이 버전으로 열었습니다. 새 버전 파일: ${r.path}`);
+    return false;
+  }
+  // the administrator went back to an older version than the one downloaded: stay on this one
+  const relay = formsRelay();
+  const origin = relay ? relayOriginOf(relay) : null;
+  const rv = origin ? await relayVersionOf(origin, (u, init) => electronFetch(u, init) as Promise<StreamResponse>, 1500) : null;
+  if (rv && compareVersions(rv.app, r.version) < 0) return false;
+  handover = { args };
+  noteTry(updateStateFile());
+  // a second start during the notice only adds its arguments; the new version starts when this one is about to end
+  await Promise.race([
+    dialog.showMessageBox({
+      type: 'info',
+      title: 'rhwp 공동편집',
+      message: `새 버전(${r.version})으로 엽니다.`,
+      detail: '처음 한 번은 준비에 1분쯤 걸릴 수 있습니다. 다시 실행하지 않아도 곧 열립니다.',
+      buttons: ['확인'],
+    }),
+    new Promise((done) => setTimeout(done, 4000)),
+  ]);
+  const last = handover.args;
+  handover = null;
+  if (!(await launchUpdate(updaterDeps(), r.path, last, process.pid))) {
+    laterVersion = r.version;
+    setUpdateNote(`새 버전(${r.version})을 열지 못했습니다. 새 버전 파일: ${r.path}`);
+    return false;
+  }
+  quitting = true;
+  app.exit(0);
+  return true;
+}
+
+/** The first start of a version (or one that came from an older file): shortcuts and the file it replaced. */
+async function afterUpdate(fromOldVersion: boolean): Promise<void> {
+  const exe = appExe();
+  const file = updateStateFile();
+  const notice = firstRunNotice(file, app.getVersion(), exe);
+  confirmStart(file, app.getVersion());
+  const s = readState(file);
+  const from = s.version === app.getVersion() ? s.from : undefined;
+  if (!exe || (!notice && !fromOldVersion)) return;
+  let moved = 0;
+  if (process.platform === 'win32' && process.env.PORTABLE_EXECUTABLE_FILE) {
+    const r = repointShortcuts(shortcutFolders(app.getPath('desktop'), app.getPath('appData')), exe, app.getVersion(), from, {
+      read: (p) => shell.readShortcutLink(p),
+      update: (p, change) => shell.writeShortcutLink(p, 'update', change),
+    });
+    moved = r.changed.length;
+  }
+  if (!notice) return;
+  const old = existsSync(notice.previous);
+  const { response } = await dialog.showMessageBox({
+    type: 'info',
+    title: 'rhwp 공동편집',
+    message: `새 버전(${app.getVersion()})으로 시작했습니다.`,
+    detail: [
+      moved ? `바로 가기 ${moved}개를 새 파일로 바꿨습니다.` : '',
+      `새 파일: ${notice.newFile}`,
+      moved ? '' : '따로 만든 바로 가기가 있으면 새 파일로 바꾸세요.',
+      old ? `\n이전 버전 파일은 이제 필요 없습니다. 휴지통으로 보낼까요?\n${notice.previous}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    buttons: old ? ['휴지통으로 보내기', '그대로 두기'] : ['확인'],
+    defaultId: 0,
+    cancelId: old ? 1 : 0,
+    noLink: true,
+  });
+  if (!old || response !== 0) return;
+  try {
+    await shell.trashItem(notice.previous);
+  } catch {
+    await dialog.showMessageBox({ type: 'warning', title: 'rhwp 공동편집', message: '이전 버전 파일을 휴지통으로 보내지 못했습니다.', detail: `아직 실행 중일 수 있습니다. 나중에 직접 지워 주세요.\n${notice.previous}` });
+  }
 }
 
 // ---------------------------------------------------------------- recent
@@ -357,6 +566,10 @@ let host: HostSession | null = null;
 let tray: Tray | null = null;
 let quitting = false;
 let closeAsked = false;
+/** startHosting is on its way (reading the document, starting the server). */
+let startingHost = false;
+/** Links whose relay is being asked for its version (relayGate). */
+let joining = 0;
 
 function baseWebPreferences() {
   return {
@@ -551,6 +764,8 @@ function showStart(): void {
   startWin.on('closed', () => {
     startWin = null;
   });
+  // back on the start page after a session: a new version may be waiting
+  startWin.webContents.once('did-finish-load', () => void offerReadyUpdate());
   void startWin.loadFile(startPage());
 }
 
@@ -567,6 +782,15 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
     bringToFront(startWin);
     return;
   }
+  startingHost = true;
+  try {
+    await openHost(opts);
+  } finally {
+    startingHost = false;
+  }
+}
+
+async function openHost(opts: Parameters<typeof startHosting>[0]): Promise<void> {
   let docBytes: Uint8Array | undefined;
   if (opts.doc) {
     importing = true;
@@ -1105,26 +1329,30 @@ async function relayGate(url: string): Promise<boolean> {
     await dialog.showMessageBox({ type: 'info', title: 'rhwp 공동편집', message: `중계 서버와 버전이 다릅니다(이 PC ${current}, 중계 서버 ${rv.app}).`, detail: '관리자에게 새 버전을 받거나, 브라우저로 참여하세요.' });
     return false;
   }
-  const { response } = await dialog.showMessageBox({
-    type: 'question',
-    title: 'rhwp 공동편집',
-    message: `중계 서버와 버전이 다릅니다(이 PC ${current}, 중계 서버 ${rv.app}).`,
-    detail: '업데이트해야 참여할 수 있습니다. 지금 업데이트할까요?\n새 버전 파일을 받아 검증 서버의 해시로 확인한 뒤 새 버전으로 엽니다.',
-    buttons: ['업데이트', '취소'],
-    defaultId: 0,
-    cancelId: 1,
-  });
-  if (response !== 0) return false;
+  // fetched already by the automatic update: only [새 버전으로 열기] is left to ask
+  const have = await readyUpdate(updaterDeps(), true);
+  if (have?.version !== rv.app) {
+    const { response } = await dialog.showMessageBox({
+      type: 'question',
+      title: 'rhwp 공동편집',
+      message: `중계 서버와 버전이 다릅니다(이 PC ${current}, 중계 서버 ${rv.app}).`,
+      detail: `업데이트해야 참여할 수 있습니다. 지금 업데이트할까요?\n새 버전 파일을 받아 검증 서버의 ${CHECKED_WITH} 확인한 뒤 새 버전으로 엽니다.`,
+      buttons: ['업데이트', '취소'],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (response !== 0) return false;
+  }
   const r: Prepared = rv.exe ? await prepareUpdate(updaterDeps(), origin, rv.app) : { ok: false, error: 'unverifiable' };
   if (r.ok) {
     await openNewVersion(r, rv.app, [url]);
     return false;
   }
-  if (r.error === 'unverifiable') {
+  if (r.error === 'unverifiable' || r.error === 'signature') {
     const warn = await dialog.showMessageBox({
       type: 'warning',
       title: 'rhwp 공동편집',
-      message: '검증 서버에 연결할 수 없어 업데이트를 확인하지 못했습니다.',
+      message: r.error === 'signature' ? '새 버전의 서명을 확인하지 못해 업데이트하지 않았습니다. 관리자에게 알려 주세요.' : '검증 서버에 연결할 수 없어 업데이트를 확인하지 못했습니다.',
       detail: '지금 버전으로 그대로 접속할까요? 편집기는 중계 서버의 것을 쓰므로 편집은 그대로 됩니다. 확인하지 못한 새 버전 파일은 설치하지 않습니다.',
       buttons: ['그대로 접속', '취소'],
       defaultId: 1,
@@ -1139,10 +1367,13 @@ async function relayGate(url: string): Promise<boolean> {
 }
 
 function joinSession(url: string): void {
-  void relayGate(url).then((go) => {
-    if (go) openJoin(url);
-    else if (!BrowserWindow.getAllWindows().length) showStart();
-  });
+  joining++;
+  void relayGate(url)
+    .finally(() => joining--)
+    .then((go) => {
+      if (go) openJoin(url);
+      else if (!BrowserWindow.getAllWindows().length) showStart();
+    });
 }
 
 /** Participant editor windows (파일 > 문서 닫기 closes them). */
@@ -1289,6 +1520,7 @@ function registerIpc(): void {
     return {
       version: app.getVersion(),
       busy: busyText,
+      note: updateNote,
       // a document that is gone (moved, deleted) cannot be opened from the list
       recent: recentList().filter((r) => r.kind !== 'doc' || existsSync(r.target)),
       recover: DocStore.list(sessionsRoot())
@@ -1562,7 +1794,8 @@ async function checkTrust(): Promise<number> {
     lines.push('이 빌드에는 검증 서버가 없어 업데이트 확인을 하지 않습니다.');
   } else {
     lines.push(`받는 주소: ${url}`);
-    const r = await new ManifestSource({ trust: TRUST, fetchText: makeFetchText(electronFetch) }).fromTrust(version);
+    const reasons: string[] = [];
+    const r = await new ManifestSource({ trust: TRUST, fetchText: makeFetchText(electronFetch), log: (line) => reasons.push(line) }).fromTrust(version);
     if (!r.ok) {
       lines.push(
         r.error === 'not-found'
@@ -1570,18 +1803,22 @@ async function checkTrust(): Promise<number> {
           : r.error === 'invalid'
             ? '받지 못함: 받은 내용이 이 버전의 파일 목록 형식이 아닙니다.'
             : '받지 못함: 검증 서버에 연결할 수 없습니다. https 연결(방화벽, 프록시, 인증서)을 확인하세요.',
+        ...reasons,
       );
     } else {
       lines.push(`받음: 파일 ${Object.keys(r.manifest.files).length}개`);
+      const signed = !TRUST.updateKeys?.length || manifestSigned(r.manifest, TRUST.updateKeys);
+      if (TRUST.updateKeys?.length) lines.push(signed ? '서명: 올바름' : '서명: 없거나 올바르지 않음(다른 PC가 이 버전을 업데이트로 받지 않습니다). 빌드한 PC의 서명 키를 확인하세요.');
       const exe = appExe();
       if (!r.manifest.exe) lines.push('파일 목록에 exe 해시가 없습니다(업데이트에 쓸 수 없음).');
       else if (exe && existsSync(exe)) {
         const { createHash } = await import('node:crypto');
         const h = createHash('sha256').update(readFileSync(exe)).digest('hex');
-        ok = h === r.manifest.exe.sha256;
-        lines.push(ok ? '이 exe의 해시가 검증 서버와 같습니다.' : '이 exe의 해시가 검증 서버와 다릅니다!');
+        const equal = h === r.manifest.exe.sha256;
+        ok = equal && signed;
+        lines.push(equal ? '이 exe의 해시가 검증 서버와 같습니다.' : '이 exe의 해시가 검증 서버와 다릅니다!');
       } else {
-        ok = true;
+        ok = signed;
         lines.push('(개발 실행: exe 해시는 비교하지 않음)');
       }
     }
@@ -1621,6 +1858,10 @@ async function boot(): Promise<void> {
     return;
   }
   app.on('second-instance', (_e, argv) => {
+    if (handover) {
+      if (parseLaunch(argv).t !== 'start') handover.args = launchArgs(argv);
+      return;
+    }
     const l = parseLaunch(argv);
     if (l.t === 'join') joinSession(l.url);
     else if (l.t === 'host') void startHosting({ doc: l.doc });
@@ -1629,22 +1870,16 @@ async function boot(): Promise<void> {
     else showStart();
   });
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     Menu.setApplicationMenu(null); // no accelerators: Ctrl+N/T/W, F5, F7 ... reach the editor
+    if (!oldPid && (await handOver(launchArgs(process.argv)).catch(() => false))) return;
     // rhwp-cowork:// links (per user, no administrator rights needed); a new version registers itself
     if (app.isPackaged) app.setAsDefaultProtocolClient(PROTOCOL, process.env.PORTABLE_EXECUTABLE_FILE ?? process.execPath, []);
     // Installed fonts reach the editor through the preload (fonts.ts), not Chromium's 'local-fonts' permission.
     electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'));
     registerIpc();
-    const notice = firstRunNotice(updateStateFile(), app.getVersion(), appExe());
-    if (notice) {
-      void dialog.showMessageBox({
-        type: 'info',
-        title: 'rhwp 공동편집',
-        message: `새 버전(${app.getVersion()})으로 시작했습니다.`,
-        detail: `이전 버전 파일은 지워도 됩니다:\n${notice.previous}\n\n바탕 화면 바로 가기를 새 파일로 바꾸세요:\n${notice.newFile}`,
-      });
-    }
+    void afterUpdate(oldPid !== null).catch(() => undefined);
+    watchUpdates(15_000 + Math.random() * 45_000);
     if (launch.t === 'host') void startHosting({ doc: launch.doc });
     else if (launch.t === 'blank') void startBlank().then((ok) => ok || showStart());
     else if (launch.t === 'join') joinSession(launch.url);
@@ -1663,6 +1898,7 @@ async function boot(): Promise<void> {
     });
   });
   app.on('will-quit', (e) => {
+    cancelDownloads();
     if (host) {
       // closing the app while hosting: save first
       e.preventDefault();
