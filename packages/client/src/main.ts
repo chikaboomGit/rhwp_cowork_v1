@@ -53,6 +53,7 @@ import {
   restoreViewState,
   viewState,
   type ViewState,
+  bodyTables,
 } from './rhwp-adapter.ts';
 import { CoworkSession, type EditorPort } from './session.ts';
 import { takeSessionKey } from './secure-channel.ts';
@@ -224,6 +225,8 @@ const autocomplete = new Autocomplete({
   /** Tests: the document's phrases after `prefix` (docs/autocomplete.md 15). */
   phrases: (prefix: string) => phrases(prefix, ''),
   digestSource,
+  /** Tests: the body's tables (text, looks and place of every cell). */
+  tables: () => bodyTables(),
 };
 
 // edit:document-history keeps whole-document snapshots in this browser's IndexedDB: no local copies of

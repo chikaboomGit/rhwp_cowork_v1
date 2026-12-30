@@ -78,7 +78,7 @@
 | 항목 | 내용 | 대응 |
 |---|---|---|
 | 되돌리기 저널 핸들 | `saveSnapshot`, `captureDeleteRange`, `captureSectionRaw`, `capturePictureTransform`, `borderPaintUndoId`: 인스턴스마다 0부터 세는 id | `outHandle`/`inHandles`로 전파하고, 작성자별 "원래 id → 내 id" 표로 바꿔 끼웁니다(`ops.ts` `WireCall`). |
-| 내부 클립보드 | `copy*`가 인스턴스 안에 채우고 `pasteInternal*`·`pasteControl`이 읽음 | **공동편집 모드에서는 `hasInternalClipboard()`를 false로 감쌉니다.** 복사할 때 studio가 `text/html`(`exportSelectionHtml`, input-handler-keyboard.ts 1986행)을 시스템 클립보드에 넣으므로, 붙여넣기는 자체 완결형 `pasteHtml*`로 갑니다. **확인 필요**: HTML 왕복의 서식 보존 정도와 개체(`copyControl`) 붙여넣기. |
+| 내부 클립보드 | `copy*`가 인스턴스 안에 채우고 `pasteInternal*`·`pasteControl`이 읽음 | **공동편집 모드에서는 `hasInternalClipboard()`를 false로 감쌉니다.** 복사할 때 studio가 `text/html`(`exportSelectionHtml`, input-handler-keyboard.ts 1986행)을 시스템 클립보드에 넣으므로, 붙여넣기는 자체 완결형 `pasteHtml*`로 갑니다. 표와 셀 블록은 HTML에 모양이 다 담기지 않아 따로 싣습니다(12-8). |
 | `paste_cascade_count` | 반복 `pasteControl`의 위치 보정값 | 위와 같이 `pasteControl`을 쓰지 않습니다. |
 | 메모 시각 | `insertMemo*`가 `Utc::now()`를 기록 | 메모 날짜만 PC마다 몇 ms 다릅니다. digest는 텍스트·구조 기반이라 영향이 없습니다. 저장본은 스냅샷 제공자 한 곳의 값을 씁니다. |
 | 메모 번호 | 새 메모는 "모든 필드 번호 중 가장 큰 값 + 1"(`next_memo_identity`)을 받습니다. 두 사람이 동시에 메모를 넣으면 PC마다 적용 순서가 달라 번호가 엇갈립니다. | `insertMemoReply`·`setMemoText`·`removeMemo`의 메모 번호는 `{ $memo: k }`(그 문단 메모 중 문서 순서로 k번째)로 보내고, 받는 쪽이 자기 번호로 바꿉니다(`memo-ref.ts`, `remote-apply.ts`). 문단 주소는 step의 `addrs[0]`이라 변환을 따라갑니다. 같은 문단을 동시에 고친 편집은 서버가 거절하므로 k는 그대로입니다. 머리말·꼬리말·각주 안 메모는 주소가 없어 C 연산으로 둡니다. |
@@ -316,6 +316,29 @@
 - **줄 간격 단위**: 문서는 고정 값·여백만 지정·최소를 pt x 200으로 두는데(편집 엔진 주석 "HWP5 저장값 4000 → 20pt") 문단 모양 대화상자는 pt x 100으로 썼다(20 pt → 10 pt). `format:line-spacing-*`는 종류를 보지 않고 %로 바꿨다(20 pt → 23 %). 위로 올릴 때 다시 확인한다.
 - **IME 뒤의 단축키**: 한글 입력 상태에서는 keydown의 `key`가 "Process"이거나 조합 중(`isComposing`)이라 studio는 Ctrl 단축키 일부만 받는다. 머리말·꼬리말·각주와 F5 셀 블록에서는 되돌리기·모두 선택 등만 통과시킨다.
 - **남은 studio 쪽 한계**(고치지 않음): 쪽 테두리/배경 창은 두 탭의 "적용 쪽" 단추가 같은 이름을 써서 [테두리] 탭에 고른 것이 표시되지 않는다(적용은 됨). 글자 모양의 "글꼴에 어울리는 빈칸", 표 속성의 "자동으로 나뉜 표의 경계선 설정"은 저장되지 않는다. 각주 안의 글자 모양은 적용되지 않는다.
+
+## 12-7. 마우스로 표 크기 바꾸기 (2026-12-30)
+
+- **studio가 하던 것**: 칸 사이의 선 끌기(`startResizeDrag`/`finishResizeDrag`)와, 표를 선택했을 때 그려지는 점 8개. 점은 그리기만 하고 끌어도 아무 일이 없었다. 선 끌기도 아래에서 어긋났다.
+  - 한 쪽의 칸만 알아서, 여러 쪽에 걸친 표는 다른 쪽의 칸 너비가 그대로 남았다.
+  - 행 높이는 저장값에 더하기만 했다. 한글 파일은 높이를 0으로 적는 일이 많고 엔진은 내용에 필요한 높이로 그리므로, 화면만큼 움직이지 않았다.
+  - 왼쪽·위쪽 바깥 테두리에는 조정할 칸이 없어 누름만 받고 아무것도 하지 않았다(오른쪽·아래쪽은 누르면 표가 선택됨).
+- **우리 처리**(`rhwp-adapter.ts` `installTableMouse`, 계산은 `table-size.ts`): 표의 모든 쪽 칸을 읽고(`getTableCellBboxesByPath`), 그려진 높이를 기준으로 바꾸고, 다시 재서 모자란 만큼 고친다(최대 3번). 점 끌기는 `startTableHandleDrag`가 새로 한다. 바깥 테두리는 네 방향 모두 누르면 표가 선택된다.
+- **잠금**: 끄는 표가 커서가 있는 표와 다를 수 있어, 작업마다 대상 표를 적어 두고(`operationTable`) 그 표를 잠근다.
+- **한계**: 중첩된 표는 엔진이 바깥 칸보다 넓히지 않는다. 칸은 `MIN_CELL`(200 HWPUNIT) 아래로 줄지 않는다.
+
+## 12-8. 표와 셀 블록의 복사·잘라내기·붙여넣기 (2026-12-30)
+
+- **문제**: studio의 HTML에는 칸 크기가 없어 붙인 표가 쪽 너비로 펴졌다. F5/마우스 셀 블록의 `Ctrl+X`/`Ctrl+C`는 셀 블록의 키 처리에서 버려져 클립보드 이벤트까지 가지 않았다.
+- **싣는 것**(`table-clip.ts` `buildClip`): 엔진은 한글이 클립보드 HTML에 넣는 문서 모델(`[data-hwpjson]`, `src/document_core/hwpjson`, HWPX를 JSON으로 옮긴 것)을 한 번의 편집으로 붙일 수 있다. 우리 표도 이 모델로 써서 HTML 주석 `data-rhwp-model`에 싣는다. 이름을 바꾼 까닭은 studio가 `[data-hwpjson]`을 보면 우리보다 먼저 처리하기 때문이고, 본문에 붙일 때 원래 이름으로 되돌려 넘긴다. 셀 블록이면 `data-rhwp-cells`도 붙는다. 다른 프로그램에는 HTML과 탭으로 나눈 글이 간다.
+- **모델에 말이 없는 것**(그러데이션, 문단 번호, 캡션 …)은 모델 옆 `rhwp`에 적어 두고 붙인 뒤 같은 편집 안에서 되살린다(`restoreLooks`). 모양 번호를 그대로 쓰므로 같은 문서 핸들일 때만(`docName()`).
+- **칸 안에 붙일 때**: 엔진은 칸 안의 붙여넣기에서 표를 글로 편다. 그래서 표를 새로 만들어 칸마다 채운다(`buildTable`/`fillCell`, 작업 `pasteCellTable`). 셀 블록은 커서 칸부터 채운다(`pasteCellBlock`). 다른 문서에서 온 것은 칸마다 HTML로 넣는다(`putForeign`). 모두 `runInBatch` 안에서 하는 스냅샷 작업 하나다: 밖에서 하면 호출마다 쪽을 다시 나눠(무거운 문서는 0.7초씩) 멈춘 것처럼 된다.
+- **자리 세기**: `getControlCodes`의 `offset`은 글자 자리다. 단, 글자가 없는 문단에서는 개체 수를 센다. 커서 자리는 줄 안의 개체를 한 글자로 센다(`paraMarks`의 `offset`과 `at`).
+- **그림**: 잘림은 그림 속성에 "원래 크기에서 잘라 낸 양"으로 나오지만, 실제 기준은 따로 저장된 전체 크기(`imgDim`)이고 속성에는 없다(원래 크기는 픽셀당 100, 잘림은 75인 파일이 많음). 쪽 정보(`getPageFlowImageOps`, 없으면 `getPageLayerTree`)의 `crop` 옆 `originalSizeHu`에서 읽는다(`cropReferences`). `getPageLayerTreeWithProfile`은 화면 글꼴 폭을 쓰는 문서에서 거절되므로 쓰지 않는다. 회전한 그림의 `width`/`height`는 돌린 뒤의 바깥 상자라, 돌리기 전 크기를 되돌려 계산한다(`uprightSize`). 엔진은 저장 행렬이 있으면 대칭·회전을 행렬에서 읽으므로 행렬도 맞게 쓴다. 투명도는 모델에서 0~255다. 칸 안에는 `insertPictureInCell`로 넣는다(`insertPicture`에 칸 경로를 주면 바깥 표 옆에 들어감).
+- **엔진의 한계**: 중첩 표에는 캡션을 달 수 없다. `createTableInCellByPath`는 빈 문단이면 뒤에 빈 문단을 하나 더 만든다. 캡션 번호 바로 뒤의 빈칸을 지우면 번호가 사라진다.
+- **메뉴의 [붙이기]**는 `execCommand('paste')`라 브라우저가 막는다(rhwp도 같음). 잘라내기·복사 메뉴는 된다.
+- **하이라이트**: 글자마다 자리를 재는 하이라이트가 칸 200개짜리 표에서 입력마다 1.25초 걸렸다. 한 표에 30 ms(`TABLE_BUDGET_MS`)를 넘기면 칸 단위로 칠한다(`overlays.ts`, 0.02초).
+- 위로 올릴 때: 위 이름들과 `hwpjson`의 필드(`body.rs`)가 그대로인지, 엔진이 칸 안의 표 붙여넣기를 하게 됐는지 본다. 시험은 `tests/unit/table-size.test.ts`, `table-clip.test.ts`, e2e `--tables`.
 
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 

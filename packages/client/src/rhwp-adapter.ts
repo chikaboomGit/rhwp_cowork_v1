@@ -11,6 +11,7 @@ import { EventBus } from '@/core/event-bus';
 import { InputHandler } from '@/engine/input-handler';
 import { CommandHistory } from '@/engine/history';
 import { CommandDispatcher } from '@/command/dispatcher';
+import { editCommands } from '@/command/commands/edit';
 import { CanvasView } from '@/view/canvas-view';
 import { AutosaveManager } from '@/recovery/autosave-manager';
 import { LocalFontsModal } from '@/ui/local-fonts-modal';
@@ -36,6 +37,7 @@ import {
 import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
 import { cellPathForEdit } from '@/engine/command';
+import { findResizeCompensationNeighbors } from '@/engine/table-resize-updates';
 import { defaultShortcuts, matchShortcut } from '@/command/shortcut-map';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
@@ -53,6 +55,14 @@ import {
   type ParaAddr,
 } from '../../protocol/src/index.ts';
 import type { MemoEntry } from './memo-ref.ts';
+import {
+  buildClip, CAPTION, cellCss, cellsInRange, cellsText, CLIP_KINDS, cropShare, cutSizes, hasMore, modelComment, paraMarks, readClip, readComment, trackSizes, uprightSize,
+  type CellLook, type CellRange, type Clip, type ClipCell, type ClipField, type ClipMark, type ClipPlace, type ClipSource, type ClipTarget,
+  type ParaLook, type PathStep, type TableLook,
+} from './table-clip.ts';
+import {
+  columnLineCells, drawnHeights, moveRightEdge, moveRowBorder, scaleTable, tableSize, type CellBox, type CellPlace, type CellSizeUpdate, type SizedTable,
+} from './table-size.ts';
 
 export type { OperationDescriptor, DocumentPosition, SelectionRect };
 export { HwpDocument };
@@ -502,6 +512,9 @@ export function installStudioHooks(hooks: StudioHooks): void {
     return mods;
   };
 
+  installTableMouse();
+  installTableClipboard();
+
   const H = HwpDocument.prototype as Any;
   const origHasClip = H.hasInternalClipboard;
   if (typeof origHasClip === 'function') {
@@ -832,11 +845,967 @@ export function selectedObject(): { anchor: ParaAddr; ctrl: number } | null {
   const ih = studio.ih;
   const ref = (ih.isInTableObjectSelection?.() ? ih.getSelectedTableRef?.() : null) ?? (ih.isInPictureObjectSelection?.() ? ih.getSelectedPictureRef?.() : null);
   if (!ref || ref.headerFooter || ref.noteRef) return null;
+  if (ih.isInTableObjectSelection?.()) return regionOfTable(ref.sec, ref.ppi, ref.ci, ref.cellPath);
   if (ref.cellPath && ref.cellPath.length) {
     // the control lives inside a cell paragraph: the path leads to that paragraph
     return { anchor: fromRhwpPath(ref.sec, ref.ppi, ref.cellPath), ctrl: ref.ci };
   }
   return { anchor: { sec: ref.sec, path: [], para: ref.ppi }, ctrl: ref.ci };
+}
+
+// --------------------------------------------------------------- tables
+// Sizes with the mouse (user report 2026-12-30, docs/rhwp-internals.md 12-7). A table is named by its section, its
+// outermost paragraph and rhwp's cell path; the path's last step names the table itself (its cell does not matter).
+
+interface TableAt {
+  sec: number;
+  ppi: number;
+  path: PathStep[];
+}
+
+function tableAt(sec: number, ppi: number, ci: number, path?: readonly PathStep[] | null): TableAt {
+  const steps = path?.length ? path.map((s) => ({ controlIndex: s.controlIndex, cellIndex: s.cellIndex, cellParaIndex: s.cellParaIndex })) : [];
+  return { sec, ppi, path: steps.length ? steps : [{ controlIndex: ci, cellIndex: 0, cellParaIndex: 0 }] };
+}
+
+/** The table as a lock target: the paragraph holding it and its control index there. */
+function regionOfTable(sec: number, ppi: number, ci: number, path?: readonly PathStep[] | null): { anchor: ParaAddr; ctrl: number } {
+  const t = tableAt(sec, ppi, ci, path);
+  const own = t.path[t.path.length - 1]!;
+  const outer = t.path.slice(0, -1);
+  return { anchor: outer.length ? fromRhwpPath(sec, ppi, outer) : { sec, path: [], para: ppi }, ctrl: own.controlIndex };
+}
+
+/** Tables an operation changes when that is neither the selected one nor the one around the caret. */
+const operationTables = new WeakMap<object, { anchor: ParaAddr; ctrl: number }>();
+
+/** The table `desc` is about to change, when the operation itself knows (borders dragged with the mouse, a block pasted). */
+export function operationTable(desc: OperationDescriptor): { anchor: ParaAddr; ctrl: number } | null {
+  const known = operationTables.get(desc);
+  if (known) return known;
+  const drag = studio?.ih.isResizeDragging ? studio.ih.resizeDragState?.tableRef : null;
+  return drag ? regionOfTable(drag.sec, drag.ppi, drag.ci, drag.path) : null;
+}
+
+const HU_PER_PX = 75; // 7200 / 96
+
+/** Where the cells are drawn, on all pages of the table (px at zoom 1). */
+function cellBoxes(wasm: Any, t: TableAt): CellBox[] {
+  return t.path.length > 1
+    ? wasm.getTableCellBboxesByPath(t.sec, t.ppi, JSON.stringify(t.path))
+    : wasm.getTableCellBboxes(t.sec, t.ppi, t.path[0]!.controlIndex);
+}
+
+function sizedTable(wasm: Any, t: TableAt): SizedTable {
+  const path = JSON.stringify(t.path);
+  const boxes = cellBoxes(wasm, t);
+  const cells = new Map<number, CellPlace>();
+  for (const b of boxes) if (!cells.has(b.cellIdx)) cells.set(b.cellIdx, b);
+  return {
+    cells: [...cells.values()],
+    stored: (c) => {
+      const p = wasm.getCellPropertiesByPath(t.sec, t.ppi, path, c);
+      return { width: Number(p.width) || 0, height: Number(p.height) || 0 };
+    },
+    drawn: () => {
+      const out = drawnHeights(cellBoxes(wasm, t));
+      for (const [c, h] of out) out.set(c, h * HU_PER_PX);
+      return out;
+    },
+    wide: () => new Map(cellBoxes(wasm, t).map((b) => [b.cellIdx, b.w * HU_PER_PX] as const)),
+    height: () => Number(wasm.getTablePropertiesByPath(t.sec, t.ppi, t.path).tableHeight) || 0,
+    resize: (updates: CellSizeUpdate[]) => {
+      if (t.path.length > 1) wasm.resizeTableCellsByPath(t.sec, t.ppi, path, updates);
+      else wasm.resizeTableCells(t.sec, t.ppi, t.path[0]!.controlIndex, updates);
+    },
+  };
+}
+
+/** A mouse position in page coordinates (px at zoom 1). */
+function pagePoint(ih: Any, clientX: number, clientY: number, page: number): { x: number; y: number } | null {
+  const content = ih.container.querySelector('#scroll-content') as HTMLElement | null;
+  if (!content) return null;
+  const r = content.getBoundingClientRect();
+  const zoom = ih.viewportManager.getZoom();
+  return {
+    x: (clientX - r.left - ih.virtualScroll.getPageLeftResolved(page, content.clientWidth)) / zoom,
+    y: (clientY - r.top - ih.virtualScroll.getPageOffset(page)) / zoom,
+  };
+}
+
+/** One resize as one undo step; `change` works on the table, whose size may be asked for again after the lock came. */
+function resizeOperation(ih: Any, t: TableAt, ci: number, cellCount: number, change: (table: SizedTable, wasm: Any) => boolean): void {
+  const desc = {
+    kind: 'snapshot',
+    operationType: 'resizeTableCells',
+    operation: (wasm: Any) => {
+      const table = sizedTable(wasm, t);
+      if (table.cells.length !== cellCount) return null; // changed by someone else meanwhile
+      return change(table, wasm) ? ih.cursor.getPosition() : null;
+    },
+  } as unknown as OperationDescriptor;
+  operationTables.set(desc, regionOfTable(t.sec, t.ppi, ci, t.path));
+  ih.executeOperation(desc);
+}
+
+/**
+ * Table sizes with the mouse, where rhwp-studio does nothing or little:
+ *  - a line between rows: the studio worked with the stored heights and only moved what the row below could give, so
+ *    rows as high as their text (the usual case) did not move at all, nor could a line pass the next one;
+ *  - a line between columns of a table over several pages: only the cells of the page in view changed, so the column
+ *    kept its width and the table grew instead;
+ *  - the 8 handles of a selected table showed the resize pointers but dragging one moved the table.
+ */
+function installTableMouse(): void {
+  const I = InputHandler.prototype as Any;
+
+  const origStart = I.startResizeDrag;
+  I.startResizeDrag = function (this: Any, edge: Any, x: number, y: number, pageBboxes: Any[]) {
+    origStart.call(this, edge, x, y, pageBboxes);
+    if (this.isResizeDragging) {
+      if (this.resizeDragState?.edge.type === 'row') this.resizeDragState.maxResizePos = Infinity;
+      return;
+    }
+    // no cell ends at the left and the upper edge: the studio took the press and did nothing. A drag that cannot move
+    // selects the table when the button is released, as at the other two edges
+    if (!this.cachedTableRef || !this.cachedCellBboxes || !this.tableResizeRenderer) return;
+    const { rowLines, colLines } = this.tableResizeRenderer.computeBorderLines(pageBboxes);
+    const line = (edge.type === 'row' ? rowLines : colLines).find((l: Any) => l.index === edge.index);
+    if (!line) return;
+    const pos = edge.type === 'row' ? line.y : line.x;
+    this.isResizeDragging = true;
+    this.resizeDragState = {
+      edge, tableRef: { ...this.cachedTableRef }, bboxes: this.cachedCellBboxes, pageBboxes, affectedCellIndices: [],
+      borderOriginalPos: pos, minResizePos: pos, maxResizePos: pos,
+    };
+    document.addEventListener('mouseup', this.onMouseUpBound, { once: true });
+  };
+
+  const origFinish = I.finishResizeDrag;
+  I.finishResizeDrag = function (this: Any, e: MouseEvent) {
+    const s = this.resizeDragState;
+    if (!s) return origFinish.call(this, e);
+    const ref = s.tableRef;
+    const table = tableAt(ref.sec, ref.ppi, ref.ci, ref.path);
+    try {
+      // the studio knows the cells of one page only: a column of a table over several pages kept its old width there
+      const all = cellBoxes(this.wasm, table);
+      if (all.length) {
+        if (s.edge.type === 'col') s.affectedCellIndices = columnLineCells(s.affectedCellIndices, all);
+        s.bboxes = all;
+      }
+    } catch (err) {
+      console.warn('[cowork] table cells not read:', err);
+    }
+    const at = pagePoint(this, e.clientX, e.clientY, s.edge.pageIndex);
+    if (!at) return origFinish.call(this, e);
+    const pos = s.edge.type === 'row' ? at.y : at.x;
+    const delta = Math.round((Math.min(s.maxResizePos, Math.max(s.minResizePos, pos)) - s.borderOriginalPos) * HU_PER_PX);
+    if (Math.abs(delta) < HU_PER_PX) return origFinish.call(this, e); // a click: rhwp selects the table at its outer edge
+    const targets = s.affectedCellIndices as number[];
+    const beyond = new Set<number>();
+    for (const c of targets) {
+      const box = s.bboxes.find((b: Any) => b.cellIdx === c);
+      if (box) for (const n of findResizeCompensationNeighbors(s.edge, box, s.bboxes)) beyond.add(n.cellIdx);
+    }
+    const inBlock = this.cursor.isInCellSelectionMode();
+    // lines between columns, and a block's own cells at the right edge, are the studio's
+    if (s.edge.type === 'col' && (beyond.size || inBlock)) return origFinish.call(this, e);
+    try {
+      resizeOperation(this, table, ref.ci, new Set(s.bboxes.map((b: Any) => b.cellIdx)).size, (t) =>
+        s.edge.type === 'row' ? moveRowBorder(t, targets, [...beyond], delta) : moveRightEdge(t, targets, delta),
+      );
+      if (inBlock) this.updateCellSelection();
+    } catch (err) {
+      console.warn('[cowork] table not resized:', err);
+    }
+    this.cleanupResizeDrag();
+  };
+
+  const origClick = I.onClick;
+  I.onClick = function (this: Any, e: MouseEvent) {
+    if (this === studio?.ih && e.button === 0 && startTableHandleDrag(this, e)) return;
+    return origClick.call(this, e);
+  };
+}
+
+/** A press on a handle of the selected table: resize it until the button is released (Esc: leave it). */
+function startTableHandleDrag(ih: Any, e: MouseEvent): boolean {
+  if (!ih.cursor.isInTableObjectSelection() || ih.isFormMode?.() || !ih.tableObjectRenderer) return false;
+  const content = ih.container.querySelector('#scroll-content') as HTMLElement | null;
+  const ref = ih.cursor.getSelectedTableRef();
+  if (!content || !ref) return false;
+  const r = content.getBoundingClientRect();
+  const dir = ih.tableObjectRenderer.getHandleAtPoint(e.clientX - r.left, e.clientY - r.top) as string | null;
+  if (!dir || !/^[nsew]{1,2}$/.test(dir)) return false;
+  const t = tableAt(ref.sec, ref.ppi, ref.ci, ref.cellPath);
+  let boxes: CellBox[];
+  try {
+    boxes = cellBoxes(ih.wasm, t);
+  } catch {
+    return false;
+  }
+  // the part of the table on the page whose handle this is (a table may run over several pages)
+  const parts = new Map<number, { x: number; y: number; r: number; b: number }>();
+  for (const b of boxes) {
+    const p = parts.get(b.pageIndex) ?? { x: Infinity, y: Infinity, r: -Infinity, b: -Infinity };
+    parts.set(b.pageIndex, { x: Math.min(p.x, b.x), y: Math.min(p.y, b.y), r: Math.max(p.r, b.x + b.w), b: Math.max(p.b, b.y + b.h) });
+  }
+  let page = -1;
+  let best = Infinity;
+  for (const [i, p] of parts) {
+    const at = pagePoint(ih, e.clientX, e.clientY, i);
+    if (!at) continue;
+    const hx = dir.includes('w') ? p.x : dir.includes('e') ? p.r : (p.x + p.r) / 2;
+    const hy = dir.includes('n') ? p.y : dir.includes('s') ? p.b : (p.y + p.b) / 2;
+    const d = Math.hypot(at.x - hx, at.y - hy);
+    if (d < best) [best, page] = [d, i];
+  }
+  const box = parts.get(page);
+  if (!box) return false;
+
+  e.preventDefault();
+  ih.textarea.focus();
+  const pointer = getComputedStyle(ih.container).cursor;
+  const grown = (ev: MouseEvent) => {
+    const zoom = ih.viewportManager.getZoom();
+    const dx = (ev.clientX - e.clientX) / zoom;
+    const dy = (ev.clientY - e.clientY) / zoom;
+    const w = dir.includes('e') ? dx : dir.includes('w') ? -dx : 0;
+    const h = dir.includes('s') ? dy : dir.includes('n') ? -dy : 0;
+    return { w: Math.max(w, 8 - (box.r - box.x)), h: Math.max(h, 8 - (box.b - box.y)) };
+  };
+  const stop = () => {
+    document.removeEventListener('mousemove', move, true);
+    document.removeEventListener('mouseup', up, true);
+    document.removeEventListener('keydown', key, true);
+    ih.container.style.cursor = '';
+    if (ih.cursor.isInTableObjectSelection()) ih.renderTableObjectSelection();
+  };
+  const move = (ev: MouseEvent) => {
+    ev.stopPropagation();
+    if (!(ev.buttons & 1)) return stop(); // released outside the window
+    const g = grown(ev);
+    ih.container.style.cursor = pointer;
+    ih.tableObjectRenderer.renderDragPreview(
+      {
+        pageIndex: page,
+        x: dir.includes('w') ? box.x - g.w : box.x,
+        y: dir.includes('n') ? box.y - g.h : box.y,
+        width: box.r - box.x + g.w,
+        height: box.b - box.y + g.h,
+      },
+      ih.viewportManager.getZoom(),
+    );
+  };
+  const up = (ev: MouseEvent) => {
+    ev.stopPropagation();
+    const g = grown(ev);
+    stop();
+    const dw = Math.round(g.w * HU_PER_PX);
+    const dh = Math.round(g.h * HU_PER_PX);
+    if (Math.abs(dw) < HU_PER_PX && Math.abs(dh) < HU_PER_PX) return;
+    try {
+      resizeOperation(ih, t, ref.ci, new Set(boxes.map((b) => b.cellIdx)).size, (table, wasm) => {
+        const before = tableSize(table);
+        const changed = scaleTable(table, Math.abs(dw) < HU_PER_PX ? 0 : dw, Math.abs(dh) < HU_PER_PX ? 0 : dh);
+        const after = tableSize(table);
+        return shiftFloatingTable(wasm, t, dir.includes('w') ? before.width - after.width : 0, dir.includes('n') ? before.height - after.height : 0) || changed;
+      });
+    } catch (err) {
+      console.warn('[cowork] table not resized:', err);
+    }
+  };
+  const key = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Escape') return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    stop();
+  };
+  document.addEventListener('mousemove', move, true);
+  document.addEventListener('mouseup', up, true);
+  document.addEventListener('keydown', key, true);
+  return true;
+}
+
+/** Dragged at its left / upper side, a floating table keeps the opposite side where it was (as far as its offsets allow). */
+function shiftFloatingTable(wasm: Any, t: TableAt, dx: number, dy: number): boolean {
+  if (!dx && !dy) return false;
+  const p = wasm.getTablePropertiesByPath(t.sec, t.ppi, t.path);
+  if (p.treatAsChar) return false;
+  const next: Record<string, number> = {};
+  if (dx && p.horzAlign === 'Left') next.horzOffset = Math.max(0, Math.round((p.horzOffset ?? 0) + dx));
+  if (dy && p.vertAlign === 'Top') next.vertOffset = Math.max(0, Math.round((p.vertOffset ?? 0) + dy));
+  if ((next.horzOffset ?? p.horzOffset) === p.horzOffset && (next.vertOffset ?? p.vertOffset) === p.vertOffset) return false;
+  wasm.setTablePropertiesByPath(t.sec, t.ppi, t.path, next);
+  return true;
+}
+
+// ------------------------------------------------------- tables on the clipboard
+// Copy, cut and paste of tables and blocks of cells (user report 2026-12-30, docs/rhwp-internals.md 12-8).
+
+/** Our own model (table-clip.ts). Not Hangul's marker: other programs should keep reading our HTML. */
+const MODEL_MARK = 'data-rhwp-model';
+/** The clip is a block of cells: pasted into a table it fills cells. */
+const CELLS_MARK = 'data-rhwp-cells';
+
+const cellPlace = (p: ClipPlace, control: number, cell: number, para = 0): ClipPlace => ({
+  ...p, path: [...p.path, { controlIndex: control, cellIndex: cell, cellParaIndex: para }],
+});
+const placeKey = (sec: number, para: number, path: readonly PathStep[]) => `${sec}:${para}:${path.map((s) => `${s.controlIndex}/${s.cellIndex}/${s.cellParaIndex}`).join(':')}`;
+
+/** Reads the open document for the clipboard. One per copy: the lists of objects and fields are taken once. */
+/**
+ * The size a picture's cut is counted in ([width, height]), which the picture's properties do not tell: the pages say it
+ * next to the cut. Null when they do not, the engine then guesses it from the picture itself.
+ */
+function cropReferences(wasm: Any): (p: ClipPlace, props: Any) => [number, number] | null {
+  const doc = mainDoc();
+  const found = new Map<string, [number, number] | null>();
+  const read = new Set<string>();
+  return (p, q) => {
+    const [w, h] = [q.originalWidth || q.width, q.originalHeight || q.height];
+    const key = [q.cropLeft, q.cropTop, w - q.cropRight, h - q.cropBottom].join();
+    try {
+      const last = p.ppi + 1 < Number(doc.getParagraphCount(p.sec)) ? Number(wasm.getPageOfPosition(p.sec, p.ppi + 1).page) : Number(doc.pageCount()) - 1;
+      const first = Number(wasm.getPageOfPosition(p.sec, p.ppi).page);
+      // the short list first: it leaves out some pictures (behind the text, for one)
+      for (const list of ['getPageFlowImageOps', 'getPageLayerTree']) {
+        for (let page = first; !found.has(key) && page <= last; page++) {
+          if (read.has(list + page)) continue;
+          read.add(list + page);
+          for (const m of String(wasm[list](page)).matchAll(/"crop":\{"left":(-?\d+),"top":(-?\d+),"right":(-?\d+),"bottom":(-?\d+)\}(?:,"originalSizeHu":\[(\d+),(\d+)\])?/g)) {
+            found.set(m.slice(1, 5).join(), m[5] ? [Number(m[5]), Number(m[6])] : null);
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[cowork] size of a cut picture not read:', e);
+    }
+    return found.get(key) ?? null;
+  };
+}
+
+function clipSource(wasm: Any): ClipSource {
+  const doc = mainDoc();
+  const cropReference = cropReferences(wasm);
+  const raw = new Map<string, Any[]>();
+  for (const m of JSON.parse(doc.getControlCodes(JSON.stringify(CLIP_KINDS))) as Any[]) {
+    const key = placeKey(m.section, m.para, m.path);
+    if (!raw.has(key)) raw.set(key, []);
+    raw.get(key)!.push(m);
+  }
+  const marks = new Map<string, ClipMark[]>();
+  const fields = new Map<string, ClipField[]>();
+  for (const f of wasm.getFieldList() as Any[]) {
+    if (f.cellField || f.fieldType !== 'clickhere' && f.fieldType !== 'ClickHere' || f.controlIndex === undefined) continue;
+    const steps = (f.location?.path ?? []) as Any[];
+    if (steps.some((s) => s.type !== 'cell')) continue;
+    const key = placeKey(f.location.sectionIndex, f.location.paraIndex, steps.map((s) => ({ controlIndex: s.controlIndex, cellIndex: s.cellIndex, cellParaIndex: s.paraIndex })));
+    if (!fields.has(key)) fields.set(key, []);
+    fields.get(key)!.push({ control: f.controlIndex, start: f.startCharIdx, end: f.endCharIdx, name: f.name ?? '', command: f.command ?? '', editable: Boolean(f.editableInForm) });
+  }
+  const styles = new Map<number, ReturnType<ClipSource['style']>>();
+  let names: Any[] | null = null;
+  const pathOf = (p: ClipPlace) => JSON.stringify(p.path);
+  const inTable = (p: ClipPlace, control: number, cell = 0) => cellPlace(p, control, cell).path as PathStep[];
+  const length = (p: ClipPlace) => (p.path.length ? Number(doc.getCellParagraphLengthByPath(p.sec, p.ppi, pathOf(p))) : Number(doc.getParagraphLength(p.sec, p.ppi)));
+  return {
+    text: (p) => {
+      const n = length(p);
+      if (n <= 0) return '';
+      return p.path.length ? wasm.getTextInCellByPath(p.sec, p.ppi, pathOf(p), 0, n) : wasm.getTextRange(p.sec, p.ppi, 0, n);
+    },
+    runs: (p) => {
+      const n = length(p);
+      if (n <= 0) return [];
+      return p.path.length ? wasm.getCharShapeRunsInCellByPath(p.sec, p.ppi, pathOf(p), 0, n) : wasm.getCharShapeRuns(p.sec, p.ppi, 0, n);
+    },
+    charProps: (p, o) => (p.path.length ? wasm.getCellCharPropertiesAtByPath(p.sec, p.ppi, pathOf(p), o) : wasm.getCharPropertiesAt(p.sec, p.ppi, o)),
+    paraProps: (p) => (p.path.length ? wasm.getCellParaPropertiesAtByPath(p.sec, p.ppi, pathOf(p), 'spacing') : wasm.getParaPropertiesAt(p.sec, p.ppi, 'spacing')),
+    style: (p) => {
+      if (p.path.length > 1) return null; // the engine tells styles of outer tables only
+      const s = p.path[0];
+      const id = Number((s ? wasm.getCellStyleAt(p.sec, p.ppi, s.controlIndex, s.cellIndex, s.cellParaIndex) : wasm.getStyleAt(p.sec, p.ppi)).id);
+      if (!styles.has(id)) {
+        names ??= wasm.getStyleList() as Any[];
+        const n = names.find((x) => x.id === id);
+        styles.set(id, n ? { id, name: n.name, englishName: n.englishName, ...wasm.getStyleDetail(id) } : null);
+      }
+      return styles.get(id)!;
+    },
+    marks: (p) => {
+      const key = placeKey(p.sec, p.ppi, p.path);
+      const list = raw.get(key);
+      if (!list) return [];
+      if (!marks.has(key)) marks.set(key, paraMarks(list, length(p)));
+      return marks.get(key)!;
+    },
+    fields: (p) => fields.get(placeKey(p.sec, p.ppi, p.path)) ?? [],
+    tableProps: (p, c) => wasm.getTablePropertiesByPath(p.sec, p.ppi, inTable(p, c)),
+    cells: (p, c) => {
+      const n = wasm.getTableDimensionsByPath(p.sec, p.ppi, JSON.stringify(inTable(p, c))).cellCount as number;
+      return Array.from({ length: n }, (_, i) => ({ cellIdx: i, ...wasm.getCellInfoByPath(p.sec, p.ppi, JSON.stringify(inTable(p, c, i))) }) as ClipCell);
+    },
+    cellProps: (p, c, i) => wasm.getCellOwnPropertiesByPath(p.sec, p.ppi, inTable(p, c), i),
+    paraCount: (p, c, i) => Number(doc.getCellParagraphCountByPath(p.sec, p.ppi, JSON.stringify(inTable(p, c, i)))),
+    page: (sec) => wasm.getPageDef(sec),
+    numbering: (id) => (wasm.getNumberingList() as Any[]).find((n) => n.id === id) ?? null,
+    bullet: (id) => {
+      const b = (wasm.getBulletList() as Any[]).find((n) => n.id === id);
+      return b ? String.fromCodePoint(b.rawCode) : null;
+    },
+    picture: (p, c) => {
+      const props = p.path.length ? wasm.getCellPicturePropertiesByPath(p.sec, p.ppi, p.path, c) : wasm.getPictureProperties(p.sec, p.ppi, c);
+      const path = p.path.length ? pathOf(p) : '';
+      const data = props.externalPath ? null : (wasm.getControlImageData(p.sec, p.ppi, c, path) as Uint8Array);
+      if (!data?.length) return null;
+      if (props.cropLeft || props.cropTop || props.cropRight || props.cropBottom) [props.fullWidth, props.fullHeight] = cropReference(p, props) ?? [0, 0];
+      return { props, mime: wasm.getControlImageMime(p.sec, p.ppi, c, path), base64: base64(data) };
+    },
+  };
+}
+
+function base64(bytes: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+/** A name for the loaded document: ids of its shapes mean nothing in another one, or after it was loaded again. */
+const docNames = new WeakMap<object, string>();
+function docName(): string {
+  const doc = mainDoc();
+  if (!docNames.has(doc)) docNames.set(doc, `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`);
+  return docNames.get(doc)!;
+}
+
+/** What a paste takes from the clipboard of this program (table-clip.ts). `same`: its ids mean something here. */
+interface Pasted {
+  clip: Clip;
+  files: Record<string, string>;
+  same: boolean;
+  /** Its HTML: the cells' contents when the ids mean nothing. */
+  html: string;
+}
+
+const steps = (at: ClipPlace) => JSON.stringify(at.path);
+const cellsByPlace = (cells: readonly ClipCell[]) => new Map(cells.map((c) => [`${c.row},${c.col}`, c.cellIdx]));
+
+/** Give the tables just pasted into the body what the engine's model could not carry. */
+function restoreLooks(wasm: Any, sec: number, para: number, offset: number, pasted: Pasted): void {
+  const src = clipSource(wasm);
+  const put = (at: ClipPlace, from: number, look: ParaLook) => {
+    const tables = src.marks(at).filter((m) => m.kind === '표' && m.control !== null && m.at >= from);
+    look.inner.filter((x) => x.table).forEach((x, i) => {
+      const control = tables[i]?.control;
+      if (control === null || control === undefined) return;
+      const t = x.table!;
+      const own = cellsByPlace(src.cells(at, control));
+      if (own.size !== t.cells.length) return; // not the one that was pasted
+      const fills: Array<{ cellIdx: number; id: number }> = [];
+      for (const c of t.cells) {
+        const cell = own.get(`${c.row},${c.col}`);
+        if (cell === undefined) return;
+        if (c.rich && pasted.same) fills.push({ cellIdx: cell, id: c.border });
+        c.paras.forEach((p, k) => {
+          const inside = cellPlace(at, control, cell, k);
+          if (p.head && pasted.same) wasm.setCellParaShapeIdByPath(sec, at.ppi, steps(inside), p.shape);
+          if (p.inner.length) put(inside, 0, p);
+        });
+      }
+      if (fills.length) wasm.applyCellBorderFillIdsByPath(sec, at.ppi, cellPlace(at, control, 0).path, { cells: fills, zones: [] });
+      if (t.caption && !at.path.length) putCaption(wasm, at, control, t, pasted.same);
+    });
+  };
+  pasted.clip.paras.forEach((look, i) => { if (hasMore([look])) put({ sec, ppi: para + i, path: [] }, i ? 0 : offset, look); });
+}
+
+function putCaption(wasm: Any, at: ClipPlace, control: number, t: TableLook, same: boolean): void {
+  const { captionDirection, captionVertAlign, captionWidth, captionSpacing } = t.props;
+  wasm.setTablePropertiesByPath(at.sec, at.ppi, cellPlace(at, control, 0).path, { hasCaption: true, captionDirection, captionVertAlign, captionWidth, captionSpacing });
+  // the engine starts it as "표 N ", and deleting what is right behind the number takes the number along: that blank stays
+  const where = cellPlace(at, control, CAPTION);
+  const path = steps(where);
+  const number = clipSource(wasm).marks(where).find((m) => m.kind.endsWith(' 번호'))?.offset ?? 0;
+  const { before, after, shape, chars } = t.caption!;
+  const behind = after.startsWith(' ') ? after.slice(1) : after;
+  if (behind) wasm.insertTextInCellByPath(at.sec, at.ppi, path, number + 1, behind);
+  if (before !== wasm.getTextInCellByPath(at.sec, at.ppi, path, 0, number)) {
+    wasm.deleteTextInCellByPath(at.sec, at.ppi, path, 0, number);
+    if (before) wasm.insertTextInCellByPath(at.sec, at.ppi, path, 0, before);
+  }
+  if (!same) return;
+  wasm.setCellParaShapeIdByPath(at.sec, at.ppi, path, shape);
+  wasm.setCharShapeIdInCellByPath(at.sec, at.ppi, path, 0, Number(mainDoc().getCellParagraphLengthByPath(at.sec, at.ppi, path)), chars);
+}
+
+/**
+ * Write `paras` into a cell from its empty paragraph `at` on. The engine flattens a table pasted into a cell to text, so
+ * tables are made anew; one in the middle of a line gets a paragraph of its own. Returns the last paragraph written.
+ */
+function putParas(wasm: Any, at: ClipPlace, paras: readonly ParaLook[], pasted: Pasted): ClipPlace {
+  const { sec, ppi } = at;
+  const doc = mainDoc();
+  const own = at.path[at.path.length - 1]!;
+  const first = own.cellParaIndex;
+  const place = (k: number): ClipPlace => ({ sec, ppi, path: [...at.path.slice(0, -1), { ...own, cellParaIndex: k }] });
+  let k = first;
+  let free = true; // paragraph k has nothing in it yet
+  const next = () => {
+    if (!free) wasm.splitParagraphInCellByPath(sec, ppi, steps(place(k)), Number(doc.getCellParagraphLengthByPath(sec, ppi, steps(place(k++)))));
+    free = false;
+  };
+  const text = (p: ParaLook, from: number, to: number) => {
+    next();
+    const path = steps(place(k));
+    const part = [...p.text].slice(from, to).join('');
+    if (part) wasm.insertTextInCellByPath(sec, ppi, path, 0, part);
+    if (!pasted.same) return;
+    wasm.setCellParaShapeIdByPath(sec, ppi, path, p.shape);
+    const runs = p.chars.map(([a, b, id]) => [Math.max(a, from) - from, Math.min(b, to) - from, id] as const).filter(([a, b]) => b > a);
+    if (part && runs.length) wasm.setCharShapeRunsInCellByPath(sec, ppi, path, 0, to - from, runs.map(([startOffset, endOffset, charShapeId]) => ({ startOffset, endOffset, charShapeId })));
+    else if (p.chars[0]) wasm.setCharShapeIdInCellByPath(sec, ppi, path, 0, 0, p.chars[0][2]);
+  };
+  for (const p of paras) {
+    const length = [...p.text].length;
+    let from = 0;
+    for (const x of p.inner) {
+      if (!x.table) continue;
+      if (x.offset > from) text(p, from, (from = x.offset));
+      next();
+      const { cols, rows } = trackSizes(x.table.cells);
+      const made = wasm.createTableInCellByPath(sec, ppi, place(k).path, 0, { rowCount: rows.length, colCount: cols.length, colWidths: cols, rowHeights: rows });
+      k = made.cellParaIdx;
+      if (pasted.same) wasm.setCellParaShapeIdByPath(sec, ppi, steps(place(k)), p.shape);
+      buildTable(wasm, place(k), made.controlIdx, x.table, pasted);
+      k++; // the engine puts an empty paragraph behind a table
+      free = true;
+    }
+    const last = k;
+    if (from < length || !p.inner.some((x) => x.table)) text(p, from, length);
+    for (const x of p.inner) {
+      if (!x.picture || k < last) continue;
+      const { props, file } = x.picture;
+      const data = pasted.files[file];
+      if (!data) continue;
+      const { width, height, hasCaption: _c, externalPath: _e, originalWidth, originalHeight, cropLeft: _l, cropTop: _t, cropRight: _r, cropBottom: _b, fullWidth: _w, fullHeight: _h, ...looks } = props;
+      // a new picture's original size is the one it has: what is cut off is given in its terms
+      const cut = cropShare(props);
+      const [w, h] = uprightSize(props);
+      if (cut) {
+        Object.assign(looks, { cropLeft: Math.round(cut.left * w), cropRight: Math.round(cut.right * w), cropTop: Math.round(cut.top * h), cropBottom: Math.round(cut.bottom * h) });
+      }
+      const px = (own: number, original: number) => Math.max(1, Math.round((cut ? own : original || own) / HU_PER_PX));
+      // insertPicture would put it beside the outer table, not into the cell
+      const made = JSON.parse(doc.insertPictureInCell(
+        sec, ppi, Math.max(0, x.offset - from), steps(place(k)), Uint8Array.from(atob(data), (c) => c.charCodeAt(0)), w, h,
+        px(w, originalWidth), px(h, originalHeight), file.split('.').pop()!, props.description ?? '', props.horzOffset, props.vertOffset));
+      const set = (values: Any) => wasm.setCellPicturePropertiesByPath(sec, ppi, place(k).path, made.controlIdx, values);
+      if (props.rotationAngle) set({ rotationAngle: props.rotationAngle }); // moves and widens its box
+      set({ ...looks, width, height });
+    }
+  }
+  if (free && k > first) wasm.mergeParagraphInCellByPath(sec, ppi, steps(place(k--)));
+  return place(k);
+}
+
+/** Make the plain table `control` of paragraph `at` look like `t`, contents too. */
+function buildTable(wasm: Any, at: ClipPlace, control: number, t: TableLook, pasted: Pasted, html?: Element[]): void {
+  const { sec, ppi } = at;
+  const path = (cell: number) => cellPlace(at, control, cell).path;
+  for (const c of t.cells) if (c.rowSpan > 1 || c.colSpan > 1) wasm.mergeTableCellsByPath(sec, ppi, path(0), c.row, c.col, c.row + c.rowSpan - 1, c.col + c.colSpan - 1);
+  const { borderFillId: _b, tableWidth: _w, tableHeight: _h, hasCaption: _c, captionDirection: _d, captionVertAlign: _v, captionWidth: _x, captionSpacing: _s, ...props } = t.props;
+  wasm.setTablePropertiesByPath(sec, ppi, path(0), props);
+  const n = wasm.getTableDimensionsByPath(sec, ppi, JSON.stringify(path(0))).cellCount as number;
+  const own = cellsByPlace(Array.from({ length: n }, (_, i) => ({ cellIdx: i, ...wasm.getCellInfoByPath(sec, ppi, JSON.stringify(path(i))) })));
+  const fills: Array<{ cellIdx: number; id: number }> = [];
+  t.cells.forEach((c, i) => {
+    const cell = own.get(`${c.row},${c.col}`);
+    if (cell === undefined) return;
+    wasm.setCellPropertiesByPath(sec, ppi, path(cell), cell, { ...pasted.clip.pool[c.props], width: c.width, height: c.height, ...(c.field ? { fieldName: c.field } : {}) });
+    if (pasted.same) fills.push({ cellIdx: cell, id: c.border });
+    fillCell(wasm, cellPlace(at, control, cell), c, pasted, html?.[i]);
+  });
+  if (fills.length) wasm.applyCellBorderFillIdsByPath(sec, ppi, path(0), { cells: fills, zones: [] });
+  // the engine has no captions for tables inside cells
+}
+
+const hasCaptions = (paras: readonly ParaLook[]): boolean =>
+  paras.some((p) => p.inner.some(({ table: t }) => t && (t.caption !== undefined || t.cells.some((c) => hasCaptions(c.paras)))));
+
+/** The contents of an empty cell. From another document only the HTML knows the characters' looks. */
+function fillCell(wasm: Any, at: ClipPlace, c: CellLook, pasted: Pasted, td?: Element): void {
+  if (pasted.same || !td || c.paras.some((p) => p.inner.length)) return void putParas(wasm, at, c.paras, pasted);
+  if (!td.innerHTML.trim()) return;
+  wasm.pasteHtmlInCellByPath(at.sec, at.ppi, steps(at), 0, td.innerHTML);
+  if (Number(mainDoc().getCellParagraphCountByPath(at.sec, at.ppi, steps(at))) !== c.paras.length) return;
+  const own = at.path[at.path.length - 1]!;
+  c.paras.forEach((p, i) => wasm.applyParaFormatInCellByPath(at.sec, at.ppi, JSON.stringify([...at.path.slice(0, -1), { ...own, cellParaIndex: i }]), JSON.stringify(p.format)));
+}
+
+/** The cells of the copied table in its HTML, in the order of TableLook.cells. */
+const htmlCells = (html: string) => [...(fragment(html).querySelector('table')?.rows ?? [])].flatMap((tr) => [...tr.cells]);
+
+/** Give a copied HTML table the sizes, margins and lines of the document's, and keep only the cells of `range`. */
+function dressTable(el: HTMLTableElement, src: ClipSource, at: ClipPlace, control: number, range?: CellRange): void {
+  const all = src.cells(at, control);
+  const table = src.tableProps(at, control);
+  const byCell = new Map<number, HTMLTableCellElement>();
+  [...el.rows].forEach((tr, r) => {
+    const row = all.filter((c) => c.row === r).sort((a, b) => a.col - b.col);
+    [...tr.cells].forEach((td, i) => { if (row[i]) byCell.set(row[i]!.cellIdx, td); });
+  });
+  const part = cellsInRange(all, range);
+  const props = new Map(all.map((c) => [c.cellIdx, src.cellProps(at, control, c.cellIdx)]));
+  const sizes = cutSizes(all, part, (i) => ({ width: Number(props.get(i).width) || 0, height: Number(props.get(i).height) || 0 }));
+  const rows: HTMLTableRowElement[] = [];
+  for (const c of part) {
+    const td = byCell.get(c.cellIdx);
+    if (!td) continue;
+    while (rows.length <= c.row) rows.push(el.ownerDocument.createElement('tr'));
+    for (const [name, span] of [['colspan', c.colSpan], ['rowspan', c.rowSpan]] as const) {
+      if (span > 1) td.setAttribute(name, String(span));
+      else td.removeAttribute(name);
+    }
+    for (const [name, value] of Object.entries(cellCss(props.get(c.cellIdx), table, sizes.get(c.cellIdx)!))) td.style.setProperty(name, value);
+    if (range?.without?.has(c.cellIdx)) td.textContent = '';
+    const inner = td.querySelectorAll<HTMLTableElement>(':scope > table');
+    let k = 0;
+    for (let para = 0; inner.length && para < src.paraCount(at, control, c.cellIdx); para++) {
+      const p = cellPlace(at, control, c.cellIdx, para);
+      for (const m of src.marks(p)) if (m.kind === '표' && m.control !== null && inner[k]) dressTable(inner[k++]!, src, p, m.control);
+    }
+    rows[c.row]!.append(td);
+  }
+  el.replaceChildren(...rows);
+}
+
+const fragment = (html: string) => new DOMParser().parseFromString(html, 'text/html').body;
+
+function tableHtml(wasm: Any, src: ClipSource, at: ClipPlace, control: number, range?: CellRange): string {
+  const body = fragment(wasm.exportControlHtml(at.sec, at.ppi, control, at.path.length ? JSON.stringify(at.path) : ''));
+  const el = body.querySelector('table');
+  if (el) dressTable(el, src, at, control, range);
+  return el?.outerHTML ?? '';
+}
+
+/** The table (object selected) or the block of cells a copy is about, with the paragraph holding the table. */
+function copiedTable(ih: Any): { at: ClipPlace; control: number; range?: CellRange } | null {
+  const c = ih.cursor;
+  const place = (sec: number, ppi: number, ci: number, path?: readonly PathStep[] | null) => {
+    const t = tableAt(sec, ppi, ci, path);
+    return { at: { sec, ppi, path: t.path.slice(0, -1) }, control: t.path[t.path.length - 1]!.controlIndex };
+  };
+  if (c.isInTableObjectSelection()) {
+    const ref = c.getSelectedTableRef();
+    return ref ? place(ref.sec, ref.ppi, ref.ci, ref.cellPath) : null;
+  }
+  if (!c.isInCellSelectionMode()) return null;
+  const ctx = c.getCellTableContext();
+  const r = c.getSelectedCellRange();
+  if (!ctx || !r) return null;
+  const excluded = c.getExcludedCells() as Set<string>;
+  const t = place(ctx.sec, ctx.ppi, ctx.ci, ctx.cellPath);
+  const without = excluded.size
+    ? new Set(clipSource(ih.wasm).cells(t.at, t.control).filter((x) => excluded.has(`${x.row},${x.col}`)).map((x) => x.cellIdx))
+    : undefined;
+  return { ...t, range: { startRow: r.startRow, startCol: r.startCol, endRow: r.endRow, endCol: r.endCol, ...(without ? { without } : {}) } };
+}
+
+/** Tests: the body's tables, each cell with its text, looks and place on the screen. */
+export function bodyTables() {
+  const wasm = studio!.wasm;
+  const src = clipSource(wasm);
+  const marks = JSON.parse(mainDoc().getControlCodes('["표"]')) as Any[];
+  return marks.filter((m) => !m.path.length).map((m) => {
+    const at: ClipPlace = { sec: m.section, ppi: m.para, path: [] };
+    const clip = JSON.parse(buildClip(src, { kind: 'table', at, control: m.control }).json).rhwp as Clip;
+    const boxes = cellBoxes(wasm, { sec: at.sec, ppi: at.ppi, path: cellPlace(at, m.control, 0).path as PathStep[] });
+    return clip.paras[0]!.inner[0]!.table!.cells.map((c, i) => {
+      const b = boxes.find((x) => x.row === c.row && x.col === c.col);
+      const { borderFillId: _b, ...props } = clip.pool[c.props] as Any;
+      const { fontSize, bold, textColor } = src.charProps(cellPlace(at, m.control, src.cells(at, m.control)[i]!.cellIdx), 0) as Any;
+      return {
+        row: c.row, col: c.col, text: c.paras.map((p) => p.text).join('\n'), box: b && pageRectToScreen({ pageIndex: b.pageIndex, x: b.x, y: b.y, width: b.w, height: b.h }),
+        look: { rowSpan: c.rowSpan, colSpan: c.colSpan, width: c.width, height: c.height, props, format: c.paras[0]!.format, font: { fontSize, bold, textColor } },
+      };
+    });
+  });
+}
+
+function writeClip(e: ClipboardEvent, text: string, html: string, clip: ReturnType<typeof buildClip>, cells = false): void {
+  const marks = (cells ? `<!--[${CELLS_MARK}]-->` : '') + modelComment(MODEL_MARK, clip.json);
+  e.clipboardData!.setData('text/plain', text);
+  e.clipboardData!.setData('text/html', `<html><body>\n${marks}<!--StartFragment-->\n${html}\n<!--EndFragment-->\n</body></html>`);
+  if (clip.dropped.length) toast(`복사할 수 없는 개체가 빠졌습니다: ${clip.dropped.join(', ')}`);
+}
+
+function copyTable(ih: Any, e: ClipboardEvent, t: NonNullable<ReturnType<typeof copiedTable>>): boolean {
+  if (!e.clipboardData) return false;
+  const src = clipSource(ih.wasm);
+  const text = cellsText(cellsInRange(src.cells(t.at, t.control), t.range), (cell) =>
+    t.range?.without?.has(cell) ? '' : Array.from({ length: src.paraCount(t.at, t.control, cell) }, (_, i) => src.text(cellPlace(t.at, t.control, cell, i))).join('\n'));
+  writeClip(e, text, tableHtml(ih.wasm, src, t.at, t.control, t.range), buildClip(src, { kind: 'table', at: t.at, control: t.control, ...(t.range ? { range: t.range } : {}) }, docName()), Boolean(t.range));
+  return true;
+}
+
+/** A selection of body text with tables in it: rhwp copied the text only, without a word about the tables. */
+function addSelectedTables(ih: Any, e: ClipboardEvent): void {
+  const sel = ih.cursor.getSelectionOrdered?.();
+  if (!sel || sel.start.parentParaIndex !== undefined || !e.clipboardData) return;
+  const { start, end } = sel;
+  const src = clipSource(ih.wasm);
+  const last = end.paragraphIndex as number;
+  const inside = (para: number, caret: number) => (para > start.paragraphIndex || caret >= start.charOffset) && (para < last || caret < end.charOffset);
+  const place = (para: number): ClipPlace => ({ sec: start.sectionIndex, ppi: para, path: [] });
+  let html = '';
+  let tables = 0;
+  for (let para = start.paragraphIndex as number; para <= last; para++) {
+    const p = place(para);
+    const to = para === last ? end.charOffset : Number(mainDoc().getLogicalLength(start.sectionIndex, para));
+    const from = para === start.paragraphIndex ? start.charOffset : 0;
+    if (to > from || para !== last) html += fragment(ih.wasm.exportSelectionHtml(start.sectionIndex, para, from, para, to)).innerHTML.replace(/<!--\w+Fragment-->/g, '');
+    for (const m of src.marks(p)) {
+      if (m.control === null || (m.kind !== '표' && m.kind !== '그림') || !inside(para, m.at)) continue;
+      if (m.kind === '표') tables++;
+      html += m.kind === '표' ? tableHtml(ih.wasm, src, p, m.control)
+        : fragment(ih.wasm.exportControlHtml(p.sec, p.ppi, m.control)).innerHTML.replace(/<!--\w+Fragment-->/g, '');
+    }
+  }
+  if (!tables) return;
+  const target: ClipTarget = {
+    kind: 'body', sec: start.sectionIndex,
+    from: { para: start.paragraphIndex, offset: start.charOffset }, to: { para: last, offset: end.charOffset },
+  };
+  writeClip(e, e.clipboardData.getData('text/plain'), html, buildClip(src, target, docName()));
+}
+
+/** The caret's table (or the block's), as a paragraph and control, and the cell. Null outside tables. */
+function caretTable(ih: Any): { at: ClipPlace; control: number; cell: number; para: number; region: ReturnType<typeof regionOfTable>; block: Any } | null {
+  const pos = ih.cursor.getPosition();
+  const block = ih.cursor.isInCellSelectionMode() ? ih.cursor.getSelectedCellRange() : null;
+  const ctx = block ? ih.cursor.getCellTableContext() : pos.parentParaIndex === undefined ? null
+    : { sec: pos.sectionIndex, ppi: pos.parentParaIndex, ci: pos.controlIndex, cellPath: pos.cellPath };
+  if (!ctx || pos.isTextBox) return null;
+  const t = tableAt(ctx.sec, ctx.ppi, ctx.ci, ctx.cellPath);
+  const own = t.path[t.path.length - 1]!;
+  const nested = Boolean(ctx.cellPath?.length);
+  return {
+    at: { sec: t.sec, ppi: t.ppi, path: t.path.slice(0, -1) }, control: own.controlIndex, block,
+    cell: nested ? own.cellIndex : pos.cellIndex, para: (nested ? own.cellParaIndex : pos.cellParaIndex) ?? 0,
+    region: regionOfTable(t.sec, t.ppi, ctx.ci, t.path),
+  };
+}
+
+const caretIn = (pos: Any, at: ClipPlace, charOffset: number) => {
+  const own = at.path[at.path.length - 1]!;
+  return { ...pos, charOffset, cellIndex: pos.cellPath?.length ? pos.cellIndex : own.cellIndex, cellParaIndex: pos.cellPath?.length ? pos.cellParaIndex : own.cellParaIndex, ...(pos.cellPath?.length ? { cellPath: at.path } : {}) };
+};
+
+/** Fill the cells from the caret's cell (or the block's first) on with a copied block. False: not in a table. */
+function pasteCells(ih: Any, pasted: Pasted): boolean {
+  const t = caretTable(ih);
+  const from = pasted.clip.paras[0]?.inner[0]?.table;
+  if (!t || !from) return false;
+  const src = clipSource(ih.wasm);
+  const cells = src.cells(t.at, t.control);
+  const here = cells.find((c) => c.cellIdx === t.cell);
+  const row0 = t.block?.startRow ?? here?.row;
+  const col0 = t.block?.startCol ?? here?.col;
+  if (row0 === undefined || col0 === undefined) return false;
+  const html = pasted.same ? [] : htmlCells(pasted.html);
+  const jobs: Array<{ cell: number; look: CellLook; td?: Element }> = [];
+  from.cells.forEach((look, i) => {
+    const to = cells.find((q) => q.row === row0 + look.row && q.col === col0 + look.col);
+    if (to && !src.cellProps(t.at, t.control, to.cellIdx).cellProtect) jobs.push({ cell: to.cellIdx, look, ...(html[i] ? { td: html[i]! } : {}) });
+  });
+  const left = from.cells.length - jobs.length;
+  if (left) toast(jobs.length ? `칸 ${left}개는 붙여 넣을 자리가 없어 빠졌습니다.` : '붙여 넣을 칸이 없습니다.');
+  if (!jobs.length) return true;
+  const pos = ih.cursor.getPosition();
+  runOnTable(ih, 'pasteCellBlock', t.region, (wasm) => {
+    for (const job of jobs) {
+      const last = src.paraCount(t.at, t.control, job.cell) - 1;
+      const end = Number(mainDoc().getCellParagraphLengthByPath(t.at.sec, t.at.ppi, steps(cellPlace(t.at, t.control, job.cell, last))));
+      const cell = cellPlace(t.at, t.control, job.cell);
+      wasm.deleteRangeInCellByPath(t.at.sec, t.at.ppi, steps(cell), 0, 0, last, end);
+      fillCell(wasm, cell, job.look, pasted, job.td);
+    }
+    return t.block ? pos : caretIn(pos, cellPlace(t.at, t.control, t.cell), 0);
+  });
+  if (t.block) ih.updateCellSelection();
+  return true;
+}
+
+/** Paste copied tables at a caret inside a cell. False: nothing of ours to do there. */
+function pasteIntoCell(ih: Any, pasted: Pasted): boolean {
+  const t = caretTable(ih);
+  const { paras } = pasted.clip;
+  const only = paras.length === 1 && paras[0]!.inner.length === 1 ? paras[0]!.inner[0]!.table : undefined;
+  if (!t || !paras.some((p) => p.inner.some((x) => x.table)) || (!pasted.same && !only)) return false;
+  const pos = ih.cursor.getPosition();
+  const { sec, ppi } = t.at;
+  runOnTable(ih, 'pasteCellTable', t.region, (wasm) => {
+    if (ih.cursor.hasSelection()) ih.deleteSelection({ deferRecord: true });
+    const now = ih.cursor.getPosition();
+    const path = now.cellPath as PathStep[] | undefined;
+    let k = path?.length ? path[path.length - 1]!.cellParaIndex : now.cellParaIndex;
+    const at = (para: number) => cellPlace(t.at, t.control, t.cell, para);
+    const length = Number(mainDoc().getCellParagraphLengthByPath(sec, ppi, steps(at(k))));
+    const rest = length > now.charOffset; // text behind the caret goes below
+    const apart = now.charOffset > 0 || clipSource(wasm).marks(at(k)).length > 0;
+    if (rest) wasm.splitParagraphInCellByPath(sec, ppi, steps(at(k)), now.charOffset);
+    if (apart) wasm.splitParagraphInCellByPath(sec, ppi, steps(at(k)), now.charOffset), k++;
+    const end = pasted.same ? putParas(wasm, at(k), paras, pasted) : putForeign(wasm, at(k), only!, pasted);
+    const last = paras[paras.length - 1]!;
+    const table = !pasted.same || (last.inner.some((x) => x.table) && last.inner[last.inner.length - 1]!.offset >= [...last.text].length);
+    return caretIn(pos, end, Number(mainDoc().getCellParagraphLengthByPath(sec, ppi, steps(end))) + (table ? 1 : 0)); // behind it: an object counts as one
+  });
+  if (hasCaptions(paras)) toast('칸 안의 표에는 캡션을 넣을 수 없어 캡션이 빠졌습니다.');
+  return true;
+}
+
+function putForeign(wasm: Any, at: ClipPlace, t: TableLook, pasted: Pasted): ClipPlace {
+  const { cols, rows } = trackSizes(t.cells);
+  const made = wasm.createTableInCellByPath(at.sec, at.ppi, at.path, 0, { rowCount: rows.length, colCount: cols.length, colWidths: cols, rowHeights: rows });
+  const own = at.path[at.path.length - 1]!;
+  const place = (k: number): ClipPlace => ({ ...at, path: [...at.path.slice(0, -1), { ...own, cellParaIndex: k }] });
+  buildTable(wasm, place(made.cellParaIdx), made.controlIdx, t, pasted, htmlCells(pasted.html));
+  wasm.mergeParagraphInCellByPath(at.sec, at.ppi, steps(place(made.cellParaIdx + 1)));
+  return place(made.cellParaIdx);
+}
+
+/** One edit of a table: one undo step, locked as that table. */
+function runOnTable(ih: Any, operationType: string, region: ReturnType<typeof regionOfTable>, operation: (wasm: Any) => Any): void {
+  // in one batch: else the pages are laid out again after every single call
+  const desc = { kind: 'snapshot', operationType, operation: (wasm: Any) => wasm.runInBatch(() => operation(wasm)) } as unknown as OperationDescriptor;
+  operationTables.set(desc, region);
+  ih.executeOperation(desc);
+}
+
+/** The paste under way, when it has more to it than the engine's model (restoreLooks). */
+let pasting: Pasted | null = null;
+
+function installTableClipboard(): void {
+  const I = InputHandler.prototype as Any;
+
+  // The browser's own copy, cut and paste events carry the clipboard: it needs no secure page, unlike navigator.clipboard,
+  // which participants on http do not have. The studio left the block at these keys, so nothing was copied or cut.
+  const origKeyDown = I.onKeyDown;
+  I.onKeyDown = function (this: Any, e: KeyboardEvent) {
+    const chord = this._pendingChordK || this._pendingChordM || this._pendingChordV || this._pendingChordG;
+    if (this === studio?.ih && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !chord && /^Key[CXV]$/.test(e.code) && this.cursor.isInCellSelectionMode()) return;
+    return origKeyDown.call(this, e);
+  };
+
+  const origCopy = I.onCopy;
+  I.onCopy = function (this: Any, e: ClipboardEvent) {
+    if (this !== studio?.ih || !this.active) return origCopy.call(this, e);
+    try {
+      const table = copiedTable(this);
+      if (table) {
+        e.preventDefault();
+        return copyTable(this, e, table);
+      }
+    } catch (err) {
+      console.warn('[cowork] table not copied:', err);
+      return false;
+    }
+    const done = origCopy.call(this, e);
+    if (done && !this.cursor.isInHeaderFooter() && !this.cursor.isInPictureObjectSelection()) {
+      try {
+        addSelectedTables(this, e);
+      } catch (err) {
+        console.warn('[cowork] tables in the selection not copied:', err);
+      }
+    }
+    return done;
+  };
+
+  const origCut = I.onCut;
+  I.onCut = function (this: Any, e: ClipboardEvent) {
+    if (this !== studio?.ih || !this.active || !this.cursor.isInCellSelectionMode()) return origCut.call(this, e);
+    e.preventDefault();
+    if (this.isFormMode?.() || this.cursor.isProtectedCellSelectionMode()) return;
+    if (!this.onCopy(e)) return;
+    this.deleteSelectedCellBlock().catch((err: unknown) => console.warn('[cowork] cells not cut:', err));
+  };
+
+  const origPaste = I.onPaste;
+  I.onPaste = function (this: Any, e: ClipboardEvent) {
+    if (this !== studio?.ih || !this.active || this.isFormMode?.() || this.cursor.isInHeaderFooter()) return origPaste.call(this, e);
+    const html = e.clipboardData?.getData('text/html') ?? '';
+    const own = readComment(MODEL_MARK, html);
+    const { cursor } = this;
+    if (own && !cursor.isInTableObjectSelection() && !cursor.isInPictureObjectSelection()) {
+      const { model, clip, files } = readClip(own, this.wasm.getPageDef(cursor.getPosition().sectionIndex));
+      const pasted: Pasted = { clip, files, same: clip.doc === docName(), html };
+      try {
+        const filled = html.includes(`<!--[${CELLS_MARK}]`) && !cursor.hasSelection() && pasteCells(this, pasted);
+        if (cursor.isInCellSelectionMode() && !filled) this.exitCellSelectionMode();
+        if (filled || pasteIntoCell(this, pasted)) return e.preventDefault();
+      } catch (err) {
+        console.warn('[cowork] table not pasted:', err);
+        return e.preventDefault();
+      }
+      if (!cursor.isInCell()) {
+        // the studio pastes Hangul's model under Hangul's name for it
+        const text = e.clipboardData!.getData('text/plain');
+        if (hasMore(clip.paras)) pasting = pasted;
+        try {
+          return origPaste.call(this, {
+            preventDefault: () => e.preventDefault(),
+            clipboardData: { items: [], types: ['text/plain', 'text/html'], getData: (type: string) => (type === 'text/html' ? `${html}<!--[data-hwpjson]${model}-->` : type === 'text/plain' ? text : '') },
+          });
+        } finally {
+          pasting = null;
+        }
+      }
+    }
+    if (cursor.isInCellSelectionMode()) this.exitCellSelectionMode();
+    return origPaste.call(this, e);
+  };
+
+  // within the paste's own edit: one undo step, one change for the others
+  const W = WasmBridge.prototype as Any;
+  const origModel = W.pasteHwpJson;
+  W.pasteHwpJson = function (this: Any, sec: number, para: number, offset: number, json: string) {
+    const result = origModel.call(this, sec, para, offset, json);
+    if (pasting && JSON.parse(result).ok) {
+      try {
+        const now = pasting;
+        this.runInBatch(() => restoreLooks(this, sec, para, offset, now));
+      } catch (err) {
+        console.warn('[cowork] pasted table without its patterns and numbers:', err);
+      }
+    }
+    return result;
+  };
+
+  // Copy and cut of a selected object went to navigator.clipboard at once; the table now goes through onCopy.
+  const origObject = I.copySelectedObject;
+  I.copySelectedObject = function (this: Any, isCurrent: () => boolean = () => true) {
+    const byEvent = this.cursor.isInTableObjectSelection() || (this.cursor.isInPictureObjectSelection() && !navigator.clipboard?.write);
+    if (this !== studio?.ih || !byEvent) return origObject.call(this, isCurrent);
+    this.focusTextarea();
+    return Promise.resolve(document.execCommand('copy') && isCurrent());
+  };
+
+  // a table inside a cell could be copied and deleted, but not cut
+  const origCutObject = I.cutSelectedObject;
+  I.cutSelectedObject = async function (this: Any) {
+    const table = this.cursor.isInTableObjectSelection() ? this.cursor.getSelectedTableRef() : null;
+    if (this !== studio?.ih || !this.active || this.isFormMode() || this.isComposing || !(table?.cellPath?.length > 1)) return origCutObject.call(this);
+    if (await this.copySelectedObject()) this.performDelete();
+  };
+
+  // the menu offered neither for a block of cells
+  for (const cmd of editCommands) {
+    if (cmd.id !== 'edit:cut' && cmd.id !== 'edit:copy') continue;
+    const can = cmd.canExecute;
+    cmd.canExecute = (ctx) => Boolean(can?.(ctx)) || (ctx.hasDocument && ctx.inCellSelectionMode && (cmd.id === 'edit:copy' || !ctx.isFormMode));
+  }
 }
 
 // -------------------------------------------------------------- queries
@@ -1413,6 +2382,22 @@ export function selectionRects(a: ParaAddr, from: number, to: number): Selection
   } catch {
     return [];
   }
+}
+
+/** Where the cells of the table around `a` are (a cell split between pages has a piece on each). */
+export function cellRects(a: ParaAddr): Map<number, SelectionRect[]> {
+  const out = new Map<number, SelectionRect[]>();
+  if (!studio || a.path.length === 0 || isHfAddr(a)) return out;
+  try {
+    const { ppi, steps: path } = toRhwpPath(a);
+    for (const b of cellBoxes(studio.wasm, { sec: a.sec, ppi, path })) {
+      if (!out.has(b.cellIdx)) out.set(b.cellIdx, []);
+      out.get(b.cellIdx)!.push({ pageIndex: b.pageIndex, x: b.x, y: b.y, width: b.w, height: b.h });
+    }
+  } catch {
+    // a text box has paragraphs but no cells
+  }
+  return out;
 }
 
 export function scrollContent(): HTMLElement | null {

@@ -1,12 +1,14 @@
 // End-to-end co-editing check with real browsers (rhwp WASM + studio + cowork client).
 //
-//   node tests/e2e/coedit.e2e.ts [--headful] [--doc path.hwp] [--blank] [--relay] [--locks]
+//   node tests/e2e/coedit.e2e.ts [--headful] [--doc path.hwp] [--blank] [--relay] [--locks] [--tables]
 //   --relay: a relay server in the middle (docs/relay-server.md); 김민수 and 박지훈 join through it,
 //            이영희 directly (P2P), all in one session. The relay gets a stand-in model server, so
 //            autocomplete also runs the real way (editor -> host -> relay -> model).
 //   --locks: only the checks that editing never stops for good (0.9.6): alone, handing a paragraph over
-//            after the longest hold, an edit failing half way, shortcuts and dialog keys. The runs are
-//            independent of each other: start them at the same time.
+//            after the longest hold, an edit failing half way, shortcuts and dialog keys.
+//   --tables: only the checks of tables (0.9.6): sizes by the mouse, cutting and pasting blocks of cells, a
+//            pasted table that looks like the copied one. The runs are independent of each other: start
+//            them at the same time.
 //
 // Needs: packages/client/dist (npm run build:client) and a Chrome binary:
 //   CHROME=/path/to/chrome, or the chrome-headless-shell installed under .tools/browsers.
@@ -34,6 +36,8 @@ const { values } = parseArgs({
     relay: { type: 'boolean', default: false },
     // only the checks of locks, recovery, shortcuts and dialog keys (a session of its own)
     locks: { type: 'boolean', default: false },
+    // only the checks of tables (a session of its own)
+    tables: { type: 'boolean', default: false },
   },
 });
 
@@ -1827,11 +1831,10 @@ async function chord(p: Peer, mods: string[], key: string): Promise<void> {
   for (const m of [...mods].reverse()) await p.page.keyboard.up(m);
 }
 
-/**
- * Editing never stops for good (user report 2026-12-30: "혼자 편집 중인데도 더 이상 편집이 안 됨"), a paragraph somebody waits
- * for changes hands after the longest hold, and shortcuts / dialog keys reach their setting in any IME state.
- */
-async function locksMain(): Promise<void> {
+type OwnSession = { host: HostSession; browser: Any; base: string; peers: Peer[] };
+
+/** A short run with a session of its own: `run` opens its editors and puts them into `peers`. */
+async function ownSession(hub: Any, run: (s: OwnSession) => Promise<void>): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
   const docPath = join(root, '공동문서.hwp');
   copyFileSync(values.doc!, docPath);
@@ -1844,7 +1847,7 @@ async function locksMain(): Promise<void> {
     bind: '127.0.0.1',
     hostName: '호스트',
     lanAddress: '127.0.0.1',
-    hub: { maxHoldMs: 3_000, yieldMs: 1_500 },
+    hub,
     appVersion: '0.7.1',
     approval: false,
   });
@@ -1853,207 +1856,7 @@ async function locksMain(): Promise<void> {
   const peers: Peer[] = [];
   let failed = false;
   try {
-    const h = await open(browser, host.hostUrl.replace(/^http:\/\/[^/]+/, base), '호스트', breakableEngine);
-    peers.push(h);
-    await ready(h);
-    const kb = h.page.keyboard;
-    const ask = (p: Peer, name: string, ...a: unknown[]) => p.page.evaluate((n: string, b: unknown[]) => (window as Any).__rhwpCowork[n](...b), name, a);
-    const texts = async (p: Peer = h) => (await ask(p, 'documentTexts')) as string[];
-    const readOnly = (p: Peer) => p.page.evaluate(() => (document.activeElement as HTMLTextAreaElement | null)?.readOnly === true) as Promise<boolean>;
-    /** Messages shown since the last call that found one (a repeated message only refreshes its box). */
-    const listen = (p: Peer) =>
-      p.page.evaluate(() => {
-        (window as Any).__toasts = [];
-        window.addEventListener('cowork-toast', (e: Any) => (window as Any).__toasts.push(String(e.detail)));
-      });
-    const toasted = (p: Peer, part: string) =>
-      p.page.evaluate((t: string) => {
-        const w = window as Any;
-        const hit = w.__toasts.some((m: string) => m.includes(t));
-        if (hit) w.__toasts = [];
-        return hit;
-      }, part) as Promise<boolean>;
-    await listen(h);
-    const lineIs = (what: string, line: number, want: string) => waitFor(`${what}: line ${line + 1} is ${want}`, async () => (await texts())[line] === want);
-    const dialog = () => h.page.evaluate(() => document.querySelectorAll('.modal-overlay').length) as Promise<number>;
-    const cdp = await h.page.createCDPSession();
-    /** A key as the Korean IME reports it. */
-    const imeKey = async (code: string, modifiers: number) => {
-      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code, windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229, modifiers });
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Process', code, windowsVirtualKeyCode: 229, modifiers });
-    };
-    await h.page.evaluate(() => localStorage.setItem('rc_autocomplete_off', '1'));
-
-    // alone: undo of overtyping (수정 mode) was refused for want of a document lock and stopped the editor for good
-    await focusDoc(h);
-    await kb.type('abcdef');
-    await kb.press('Home');
-    await kb.press('Insert');
-    await kb.type('XY');
-    await lineIs('overtyped', 0, 'XYcdef');
-    await kb.press('Insert');
-    await chord(h, ['Control'], 'KeyZ');
-    await lineIs('undone', 0, 'abcdef');
-    await kb.press('End');
-    await kb.type('g');
-    await kb.press('Enter');
-    await kb.type('line two');
-    await lineIs('typing goes on', 0, 'abcdefg');
-    await lineIs('typing goes on', 1, 'line two');
-    assert.equal((await state(h)).locks.filter((l: Any) => l.t === 'doc').length, 0, 'no document lock while alone');
-    console.log('✔ alone: overtyping undone with Ctrl+Z, editing goes on (no document lock asked for)');
-
-    // an edit that fails inside the engine after it changed the document: loaded again from the host, caret kept
-    for (const [fn, key, trap] of [['splitParagraph', 'Enter', false], ['replaceBodyTextLocal', 'q', false], ['splitParagraph', 'Enter', true]] as const) {
-      await chord(h, ['Control'], 'Home');
-      for (let i = 0; i < 3; i++) await kb.press('ArrowRight');
-      await converge(peers);
-      const before = (await texts())[0]!;
-      await h.page.evaluate((b: Any) => ((window as Any).__break = b), { fn, trap });
-      await kb.press(key);
-      await waitFor(`${fn}: told`, () => toasted(h, '호스트에서 다시 불러왔습니다'), 10_000);
-      await waitFor(`${fn}: recovered`, async () => (await state(h)).online && (await ask(h, 'editorState')) === 'ready' && !(await readOnly(h)), 10_000);
-      assert.equal(await h.page.evaluate(() => (window as Any).__break), null, `${fn} was called`);
-      await kb.type('+');
-      await lineIs(`after a failed ${fn}`, 0, `${before.slice(0, 3)}+${before.slice(3)}`);
-      await kb.press('Backspace');
-      await lineIs('taken back', 0, before);
-    }
-    console.log('✔ an edit failing half way: the document comes back from the host and typing goes on at the caret');
-
-    // 줄 간격 Alt+Shift+Z / Alt+Shift+A: plain, as "Process", in the middle of a syllable, in points, in a header
-    const spacing = async () => (await ask(h, 'lineSpacing')) as { type: string; value: number };
-    const spacingIs = (what: string, want: number) => waitFor(`${what}: line spacing ${want}`, async () => Math.abs((await spacing()).value - want) < 0.06);
-    await chord(h, ['Control'], 'End');
-    const ls = (await spacing()).value;
-    await chord(h, ['Alt', 'Shift'], 'KeyZ');
-    await spacingIs('Alt+Shift+Z', ls + 10);
-    await chord(h, ['Alt', 'Shift'], 'KeyA');
-    await spacingIs('Alt+Shift+A', ls);
-    await imeKey('KeyZ', 1 | 8);
-    await spacingIs('Alt+Shift+Z with the IME on', ls + 10);
-    await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
-    await imeKey('KeyA', 1 | 8);
-    await spacingIs('Alt+Shift+A in the middle of a syllable', ls);
-    await lineIs('the syllable stays', 1, 'line two한');
-    // 문단 모양: the dialog has the keyboard, letters alone find their item, points are kept as typed
-    await chord(h, ['Alt'], 'KeyT');
-    await waitFor('문단 모양', async () => (await dialog()) === 1);
-    await kb.type('7');
-    await kb.press('Escape');
-    await waitFor('Esc closes 문단 모양', async () => (await dialog()) === 0);
-    await kb.type('.');
-    await lineIs('nothing typed into the text behind the dialog', 1, 'line two한.');
-    await chord(h, ['Alt'], 'KeyT');
-    await waitFor('문단 모양', async () => (await dialog()) === 1);
-    await kb.press('KeyA'); // 들여쓰기(A): its radio button, then its number
-    await kb.type('15');
-    await kb.press('KeyS'); // 줄 간격(S)
-    await h.page.evaluate(() => {
-      const list = document.activeElement as HTMLSelectElement;
-      list.value = 'Fixed';
-      list.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await kb.type('20'); // a digit on the list goes to the number after it
-    await kb.press('Enter');
-    await waitFor('[설정]', async () => (await dialog()) === 0);
-    const PX = 96 / 72;
-    await spacingIs('고정 값 20 pt', 20 * PX);
-    await chord(h, ['Alt', 'Shift'], 'KeyZ');
-    await spacingIs('one step in points', 21 * PX);
-    assert.equal((await spacing()).type, 'Fixed');
-    await chord(h, ['Alt'], 'KeyT');
-    await waitFor('문단 모양', async () => (await dialog()) === 1);
-    const shown = (await h.page.evaluate(() => [...document.querySelectorAll('.modal-overlay .dialog-tab-panel.active input')].map((i) => ((i as HTMLInputElement).type === 'radio' ? String((i as HTMLInputElement).checked) : (i as HTMLInputElement).value)))) as string[];
-    assert.ok(shown[3] === 'true' && Number(shown[4]) === 15 && shown.some((v) => Number(v) === 21), `the dialog shows what was set: ${JSON.stringify(shown)}`);
-    await kb.press('Escape');
-    // 글자 모양: Alt+L, then P alone and a number (the report), also right after the dialog opened
-    await chord(h, ['Shift'], 'Home');
-    await chord(h, ['Alt'], 'KeyL');
-    await kb.press('KeyP');
-    await sleep(120); // rhwp puts the focus on 기준 크기 50 ms after opening
-    await kb.type('20');
-    await kb.press('Enter');
-    await waitFor('자간 20', async () => (await ask(h, 'spacingAt', 1, 2)) === 20);
-    await ask(h, 'command', 'page:header-create');
-    await kb.type('head');
-    await sleep(200);
-    const hls = (await spacing()).value;
-    await chord(h, ['Alt', 'Shift'], 'KeyZ');
-    await spacingIs('Alt+Shift+Z in a header', hls + 10);
-    await ask(h, 'command', 'page:headerfooter-close');
-    console.log('✔ Alt+Shift+Z / A with the IME on, in a syllable, in points and in a header; Alt+T and Alt+L take letters and numbers, and keep them');
-
-    // two people: a paragraph someone waits for changes hands after the longest hold (3 s here), nothing is lost
-    const kim = await joinPeer(browser, host, base, '김민수');
-    peers.push(kim);
-    await ready(kim);
-    await listen(kim);
-    await focusDoc(h);
-    await sleep(300);
-    await focusDoc(kim);
-    await sleep(300);
-    await kim.page.keyboard.type('N');
-    await waitFor('kim is told when', () => toasted(kim, '3초가 지나면 차례가 넘어옵니다'));
-    let typed = 0;
-    await waitFor(
-      'handed to kim while the host keeps typing',
-      async () => {
-        await kb.type('h');
-        typed++;
-        return !(await readOnly(kim));
-      },
-      10_000,
-    );
-    assert.ok(await readOnly(h), 'the host waits now');
-    await kim.page.keyboard.type('KIM');
-    let text = await converge(peers);
-    const line = (await texts(kim))[0]!;
-    assert.ok(line.startsWith('KIM') && !line.includes('N') && (line.match(/h/g) ?? []).length >= typed - 2, `typing before the hand-over is kept: ${text}`);
-    // ... and back, taken from an editor that does not answer any more
-    const dbg = await kim.page.createCDPSession();
-    await dbg.send('Debugger.enable');
-    const paused = new Promise((r) => dbg.once('Debugger.paused', r));
-    await dbg.send('Debugger.pause');
-    await paused;
-    await kb.type('w');
-    await waitFor('taken back from a hung editor', async () => !(await readOnly(h)), 10_000);
-    await kb.type('HOST');
-    await dbg.send('Debugger.resume');
-    await dbg.detach();
-    text = await converge(peers);
-    assert.ok((await texts(kim))[0]!.includes('HOST'), text);
-    console.log(`✔ a paragraph someone waits for changes hands after ${3} s without losing typing, also from an editor that hangs`);
-
-    // the same undo with somebody connected goes through the document lock
-    await chord(kim, ['Control'], 'End');
-    await sleep(300);
-    await chord(h, ['Control'], 'Home');
-    await converge(peers);
-    const l0 = (await texts())[0]!;
-    await kb.press('Insert');
-    await kb.type('??');
-    await kb.press('Insert');
-    await lineIs('overtyped', 0, `??${l0.slice(2)}`);
-    await chord(h, ['Control'], 'KeyZ');
-    await lineIs('undone', 0, l0);
-    await kb.type('!');
-    await waitFor('typing after it reaches kim', async () => (await texts(kim))[0] === `!${l0}`);
-    // undo at a place someone else edits: refused, kept, and possible again once they left
-    await chord(h, ['Control'], 'End');
-    await sleep(300);
-    await focusDoc(kim);
-    await sleep(500);
-    await chord(h, ['Control'], 'KeyZ');
-    await sleep(500);
-    assert.equal((await texts())[0], `!${l0}`, 'undo in a paragraph of someone else is refused');
-    assert.equal(await ask(h, 'editorState'), 'ready');
-    await chord(kim, ['Control'], 'End');
-    await sleep(500);
-    await chord(h, ['Control'], 'KeyZ');
-    await lineIs('undone once kim left', 0, l0);
-    await converge(peers);
-    console.log('✔ with somebody connected: overtyping undone, a refused undo stays and works later');
+    await run({ host, browser, base, peers });
 
     const errors = peers.flatMap((p) => p.errors).filter((e) => !/favicon|DevTools/.test(e));
     if (errors.length) console.log('browser errors:\n  ' + errors.join('\n  '));
@@ -2077,4 +1880,405 @@ async function locksMain(): Promise<void> {
   process.exit(failed ? 1 : 0);
 }
 
-await (values.locks ? locksMain() : main());
+/**
+ * Editing never stops for good (user report 2026-12-30: "혼자 편집 중인데도 더 이상 편집이 안 됨"), a paragraph somebody waits
+ * for changes hands after the longest hold, and shortcuts / dialog keys reach their setting in any IME state.
+ */
+async function locksChecks({ host, browser, base, peers }: OwnSession): Promise<void> {
+  const h = await open(browser, host.hostUrl.replace(/^http:\/\/[^/]+/, base), '호스트', breakableEngine);
+  peers.push(h);
+  await ready(h);
+  const kb = h.page.keyboard;
+  const ask = (p: Peer, name: string, ...a: unknown[]) => p.page.evaluate((n: string, b: unknown[]) => (window as Any).__rhwpCowork[n](...b), name, a);
+  const texts = async (p: Peer = h) => (await ask(p, 'documentTexts')) as string[];
+  const readOnly = (p: Peer) => p.page.evaluate(() => (document.activeElement as HTMLTextAreaElement | null)?.readOnly === true) as Promise<boolean>;
+  /** Messages shown since the last call that found one (a repeated message only refreshes its box). */
+  const listen = (p: Peer) =>
+    p.page.evaluate(() => {
+      (window as Any).__toasts = [];
+      window.addEventListener('cowork-toast', (e: Any) => (window as Any).__toasts.push(String(e.detail)));
+    });
+  const toasted = (p: Peer, part: string) =>
+    p.page.evaluate((t: string) => {
+      const w = window as Any;
+      const hit = w.__toasts.some((m: string) => m.includes(t));
+      if (hit) w.__toasts = [];
+      return hit;
+    }, part) as Promise<boolean>;
+  await listen(h);
+  const lineIs = (what: string, line: number, want: string) => waitFor(`${what}: line ${line + 1} is ${want}`, async () => (await texts())[line] === want);
+  const dialog = () => h.page.evaluate(() => document.querySelectorAll('.modal-overlay').length) as Promise<number>;
+  const cdp = await h.page.createCDPSession();
+  /** A key as the Korean IME reports it. */
+  const imeKey = async (code: string, modifiers: number) => {
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code, windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229, modifiers });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Process', code, windowsVirtualKeyCode: 229, modifiers });
+  };
+  await h.page.evaluate(() => localStorage.setItem('rc_autocomplete_off', '1'));
+
+  // alone: undo of overtyping (수정 mode) was refused for want of a document lock and stopped the editor for good
+  await focusDoc(h);
+  await kb.type('abcdef');
+  await kb.press('Home');
+  await kb.press('Insert');
+  await kb.type('XY');
+  await lineIs('overtyped', 0, 'XYcdef');
+  await kb.press('Insert');
+  await chord(h, ['Control'], 'KeyZ');
+  await lineIs('undone', 0, 'abcdef');
+  await kb.press('End');
+  await kb.type('g');
+  await kb.press('Enter');
+  await kb.type('line two');
+  await lineIs('typing goes on', 0, 'abcdefg');
+  await lineIs('typing goes on', 1, 'line two');
+  assert.equal((await state(h)).locks.filter((l: Any) => l.t === 'doc').length, 0, 'no document lock while alone');
+  console.log('✔ alone: overtyping undone with Ctrl+Z, editing goes on (no document lock asked for)');
+
+  // an edit that fails inside the engine after it changed the document: loaded again from the host, caret kept
+  for (const [fn, key, trap] of [['splitParagraph', 'Enter', false], ['replaceBodyTextLocal', 'q', false], ['splitParagraph', 'Enter', true]] as const) {
+    await chord(h, ['Control'], 'Home');
+    for (let i = 0; i < 3; i++) await kb.press('ArrowRight');
+    await converge(peers);
+    const before = (await texts())[0]!;
+    await h.page.evaluate((b: Any) => ((window as Any).__break = b), { fn, trap });
+    await kb.press(key);
+    await waitFor(`${fn}: told`, () => toasted(h, '호스트에서 다시 불러왔습니다'), 10_000);
+    await waitFor(`${fn}: recovered`, async () => (await state(h)).online && (await ask(h, 'editorState')) === 'ready' && !(await readOnly(h)), 10_000);
+    assert.equal(await h.page.evaluate(() => (window as Any).__break), null, `${fn} was called`);
+    await kb.type('+');
+    await lineIs(`after a failed ${fn}`, 0, `${before.slice(0, 3)}+${before.slice(3)}`);
+    await kb.press('Backspace');
+    await lineIs('taken back', 0, before);
+  }
+  console.log('✔ an edit failing half way: the document comes back from the host and typing goes on at the caret');
+
+  // 줄 간격 Alt+Shift+Z / Alt+Shift+A: plain, as "Process", in the middle of a syllable, in points, in a header
+  const spacing = async () => (await ask(h, 'lineSpacing')) as { type: string; value: number };
+  const spacingIs = (what: string, want: number) => waitFor(`${what}: line spacing ${want}`, async () => Math.abs((await spacing()).value - want) < 0.06);
+  await chord(h, ['Control'], 'End');
+  const ls = (await spacing()).value;
+  await chord(h, ['Alt', 'Shift'], 'KeyZ');
+  await spacingIs('Alt+Shift+Z', ls + 10);
+  await chord(h, ['Alt', 'Shift'], 'KeyA');
+  await spacingIs('Alt+Shift+A', ls);
+  await imeKey('KeyZ', 1 | 8);
+  await spacingIs('Alt+Shift+Z with the IME on', ls + 10);
+  await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+  await imeKey('KeyA', 1 | 8);
+  await spacingIs('Alt+Shift+A in the middle of a syllable', ls);
+  await lineIs('the syllable stays', 1, 'line two한');
+  // 문단 모양: the dialog has the keyboard, letters alone find their item, points are kept as typed
+  await chord(h, ['Alt'], 'KeyT');
+  await waitFor('문단 모양', async () => (await dialog()) === 1);
+  await kb.type('7');
+  await kb.press('Escape');
+  await waitFor('Esc closes 문단 모양', async () => (await dialog()) === 0);
+  await kb.type('.');
+  await lineIs('nothing typed into the text behind the dialog', 1, 'line two한.');
+  await chord(h, ['Alt'], 'KeyT');
+  await waitFor('문단 모양', async () => (await dialog()) === 1);
+  await kb.press('KeyA'); // 들여쓰기(A): its radio button, then its number
+  await kb.type('15');
+  await kb.press('KeyS'); // 줄 간격(S)
+  await h.page.evaluate(() => {
+    const list = document.activeElement as HTMLSelectElement;
+    list.value = 'Fixed';
+    list.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await kb.type('20'); // a digit on the list goes to the number after it
+  await kb.press('Enter');
+  await waitFor('[설정]', async () => (await dialog()) === 0);
+  const PX = 96 / 72;
+  await spacingIs('고정 값 20 pt', 20 * PX);
+  await chord(h, ['Alt', 'Shift'], 'KeyZ');
+  await spacingIs('one step in points', 21 * PX);
+  assert.equal((await spacing()).type, 'Fixed');
+  await chord(h, ['Alt'], 'KeyT');
+  await waitFor('문단 모양', async () => (await dialog()) === 1);
+  const shown = (await h.page.evaluate(() => [...document.querySelectorAll('.modal-overlay .dialog-tab-panel.active input')].map((i) => ((i as HTMLInputElement).type === 'radio' ? String((i as HTMLInputElement).checked) : (i as HTMLInputElement).value)))) as string[];
+  assert.ok(shown[3] === 'true' && Number(shown[4]) === 15 && shown.some((v) => Number(v) === 21), `the dialog shows what was set: ${JSON.stringify(shown)}`);
+  await kb.press('Escape');
+  // 글자 모양: Alt+L, then P alone and a number (the report), also right after the dialog opened
+  await chord(h, ['Shift'], 'Home');
+  await chord(h, ['Alt'], 'KeyL');
+  await kb.press('KeyP');
+  await sleep(120); // rhwp puts the focus on 기준 크기 50 ms after opening
+  await kb.type('20');
+  await kb.press('Enter');
+  await waitFor('자간 20', async () => (await ask(h, 'spacingAt', 1, 2)) === 20);
+  await ask(h, 'command', 'page:header-create');
+  await kb.type('head');
+  await sleep(200);
+  const hls = (await spacing()).value;
+  await chord(h, ['Alt', 'Shift'], 'KeyZ');
+  await spacingIs('Alt+Shift+Z in a header', hls + 10);
+  await ask(h, 'command', 'page:headerfooter-close');
+  console.log('✔ Alt+Shift+Z / A with the IME on, in a syllable, in points and in a header; Alt+T and Alt+L take letters and numbers, and keep them');
+
+  // two people: a paragraph someone waits for changes hands after the longest hold (3 s here), nothing is lost
+  const kim = await joinPeer(browser, host, base, '김민수');
+  peers.push(kim);
+  await ready(kim);
+  await listen(kim);
+  await focusDoc(h);
+  await sleep(300);
+  await focusDoc(kim);
+  await sleep(300);
+  await kim.page.keyboard.type('N');
+  await waitFor('kim is told when', () => toasted(kim, '3초가 지나면 차례가 넘어옵니다'));
+  let typed = 0;
+  await waitFor(
+    'handed to kim while the host keeps typing',
+    async () => {
+      await kb.type('h');
+      typed++;
+      return !(await readOnly(kim));
+    },
+    10_000,
+  );
+  assert.ok(await readOnly(h), 'the host waits now');
+  await kim.page.keyboard.type('KIM');
+  let text = await converge(peers);
+  const line = (await texts(kim))[0]!;
+  assert.ok(line.startsWith('KIM') && !line.includes('N') && (line.match(/h/g) ?? []).length >= typed - 2, `typing before the hand-over is kept: ${text}`);
+  // ... and back, taken from an editor that does not answer any more
+  const dbg = await kim.page.createCDPSession();
+  await dbg.send('Debugger.enable');
+  const paused = new Promise((r) => dbg.once('Debugger.paused', r));
+  await dbg.send('Debugger.pause');
+  await paused;
+  await kb.type('w');
+  await waitFor('taken back from a hung editor', async () => !(await readOnly(h)), 10_000);
+  await kb.type('HOST');
+  await dbg.send('Debugger.resume');
+  await dbg.detach();
+  text = await converge(peers);
+  assert.ok((await texts(kim))[0]!.includes('HOST'), text);
+  console.log(`✔ a paragraph someone waits for changes hands after ${3} s without losing typing, also from an editor that hangs`);
+
+  // the same undo with somebody connected goes through the document lock
+  await chord(kim, ['Control'], 'End');
+  await sleep(300);
+  await chord(h, ['Control'], 'Home');
+  await converge(peers);
+  const l0 = (await texts())[0]!;
+  await kb.press('Insert');
+  await kb.type('??');
+  await kb.press('Insert');
+  await lineIs('overtyped', 0, `??${l0.slice(2)}`);
+  await chord(h, ['Control'], 'KeyZ');
+  await lineIs('undone', 0, l0);
+  await kb.type('!');
+  await waitFor('typing after it reaches kim', async () => (await texts(kim))[0] === `!${l0}`);
+  // undo at a place someone else edits: refused, kept, and possible again once they left
+  await chord(h, ['Control'], 'End');
+  await sleep(300);
+  await focusDoc(kim);
+  await sleep(500);
+  await chord(h, ['Control'], 'KeyZ');
+  await sleep(500);
+  assert.equal((await texts())[0], `!${l0}`, 'undo in a paragraph of someone else is refused');
+  assert.equal(await ask(h, 'editorState'), 'ready');
+  await chord(kim, ['Control'], 'End');
+  await sleep(500);
+  await chord(h, ['Control'], 'KeyZ');
+  await lineIs('undone once kim left', 0, l0);
+  await converge(peers);
+  console.log('✔ with somebody connected: overtyping undone, a refused undo stays and works later');
+}
+
+type TestCell = { row: number; col: number; text: string; box: { left: number; top: number; width: number; height: number }; look: Any };
+
+/** Tables (user reports 2026-12-30): sizes by the mouse, blocks of cells on the clipboard, a pasted table like its original. */
+async function tablesChecks({ host, browser, base, peers }: OwnSession): Promise<void> {
+  const h = await open(browser, host.hostUrl.replace(/^http:\/\/[^/]+/, base), '호스트');
+  peers.push(h);
+  await ready(h);
+  const kim = await joinPeer(browser, host, base, '김민수');
+  peers.push(kim);
+  await ready(kim);
+  const kb = h.page.keyboard;
+  const { mouse } = h.page;
+  await h.page.evaluate(() => {
+    localStorage.setItem('rc_autocomplete_off', '1');
+    (window as Any).__toasts = [];
+    window.addEventListener('cowork-toast', (e: Any) => (window as Any).__toasts.push(String(e.detail)));
+  });
+  const tables = (p: Peer = h) => p.page.evaluate(() => (window as Any).__rhwpCowork.tables()) as Promise<TestCell[][]>;
+  const grid = (t: TestCell[] | undefined) => {
+    const rows: string[][] = [];
+    for (const c of t ?? []) (rows[c.row] ??= [])[c.col] = c.text;
+    return rows.map((r) => r.join('|')).join(' / ');
+  };
+  /** Everybody's table `n` reads `want` ('' = there is none). */
+  const gridIs = async (what: string, want: string, n = 0) => {
+    let got: string[] = [];
+    await waitFor(`${what}: ${want || 'no table'}`, async () => {
+      got = await Promise.all(peers.map(async (p) => grid((await tables(p))[n])));
+      return got.every((g) => g === want);
+    }, 8_000).catch((e) => {
+      throw new Error(`${e.message}\n  got ${got.join('\n      ')}`);
+    });
+  };
+  /** The table's boxes and looks are the same for everybody. */
+  const sameTables = (what: string) =>
+    waitFor(`${what}: the same for everybody`, async () => {
+      const [a, b] = (await Promise.all(peers.map(tables))).map((l) => JSON.stringify(l.map((t) => t.map((c) => [c.text, c.look, Math.round(c.box.width), Math.round(c.box.height)]))));
+      return a === b;
+    }, 8_000);
+  const widths = async (n = 0) => (await tables())[n]!.filter((c) => c.row === 0).map((c) => c.look.width as number);
+  const heights = async (n = 0) => (await tables())[n]!.filter((c) => c.col === 0).map((c) => Math.round(c.box.height));
+  const origin = () => h.page.evaluate(() => { const r = document.getElementById('scroll-content')!.getBoundingClientRect(); return { x: r.left, y: r.top }; }) as Promise<{ x: number; y: number }>;
+  /** A point of cell row,col on the screen: 0.5,0.5 is its middle, 1,0.5 its right line. */
+  const spot = async (row: number, col: number, fx = 0.5, fy = 0.5, n = 0) => {
+    const { box } = (await tables())[n]!.find((c) => c.row === row && c.col === col)!;
+    const o = await origin();
+    return { x: o.x + box.left + box.width * fx, y: o.y + box.top + box.height * fy };
+  };
+  const drag = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
+    await mouse.move(from.x - 5, from.y - 5);
+    await sleep(60);
+    await mouse.move(from.x, from.y, { steps: 3 });
+    await sleep(120);
+    await mouse.down();
+    await mouse.move(to.x, to.y, { steps: 6 });
+    await sleep(60);
+    await mouse.up();
+    await sleep(200);
+  };
+  const click = async (row: number, col: number, n = 0) => {
+    const p = await spot(row, col, 0.5, 0.5, n);
+    await kb.press('Escape');
+    await mouse.click(p.x, p.y);
+    await sleep(100);
+    await kb.press('End');
+  };
+  const block = async (a: [number, number], b: [number, number]) => {
+    await click(...a);
+    await drag(await spot(...a), await spot(...b));
+  };
+
+  // a 3 x 4 table of its own widths, made and filled by hand
+  await focusDoc(h);
+  await kb.type('front');
+  await kb.press('Enter');
+  await kb.type('behind');
+  await kb.press('Home');
+  assert.ok(await h.page.evaluate(() => (window as Any).__rhwpCowork.command('table:create')));
+  // the grid of the 표 만들기 box: 3 rows, 4 columns
+  const cell = (await h.page.waitForSelector('[data-row="2"][data-col="3"]', { timeout: 5_000 }))!;
+  await cell.hover();
+  await cell.click();
+  await waitFor('table made', async () => (await tables())[0]?.length === 12, 5_000);
+  await click(0, 0);
+  for (let i = 0; i < 12; i++) {
+    await kb.type(`${'abc'[Math.floor(i / 4)]}${i % 4}`);
+    if (i < 11) await kb.press('Tab');
+  }
+  const full = 'a0|a1|a2|a3 / b0|b1|b2|b3 / c0|c1|c2|c3';
+  await gridIs('filled', full);
+
+  // lines of the table drawn with the mouse
+  const w0 = await widths();
+  let p = await spot(1, 0, 1, 0.5);
+  await drag(p, { x: p.x - 40, y: p.y });
+  const w1 = await widths();
+  assert.ok(Math.abs(w0[0]! - w1[0]! - 40 * 75) < 200 && w1[2] === w0[2] && w1[3] === w0[3], `a column line moved 40 px to the left: ${w0} -> ${w1}`);
+  assert.ok(Math.abs(w0[0]! + w0[1]! - w1[0]! - w1[1]!) < 10, 'the neighbour took the width');
+  const h0 = await heights();
+  p = await spot(0, 1, 0.5, 1);
+  await drag(p, { x: p.x, y: p.y + 24 });
+  const h1 = await heights();
+  assert.ok(Math.abs(h1[0]! - h0[0]! - 24) <= 1, `a row line moved 24 px down: ${h0} -> ${h1}`);
+  await sameTables('lines moved');
+  await gridIs('lines moved', full);
+  // ... and by the handles of the selected table (a click on its outer line selects it)
+  const pick = async (n = 0) => {
+    const at = await spot(0, 0, 0, 0.5, n);
+    await kb.press('Escape');
+    await mouse.move(at.x + 5, at.y);
+    await sleep(60);
+    await mouse.move(at.x, at.y, { steps: 3 });
+    await sleep(120);
+    await mouse.click(at.x, at.y);
+    await sleep(150);
+  };
+  await pick();
+  const last = await spot(2, 3, 1, 1);
+  await drag(last, { x: last.x - 60, y: last.y + 30 });
+  const [w2, h2] = [await widths(), await heights()];
+  const sum = (l: number[]) => l.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(sum(w1) - sum(w2) - 60 * 75) < 300 && w2.every((w, i) => w < w1[i]!), `the corner made the table 60 px narrower: ${w1} -> ${w2}`);
+  assert.ok(Math.abs(sum(h2) - sum(h1) - 30) <= 3, `and 30 px higher: ${h1} -> ${h2}`);
+  await sameTables('corner moved');
+  await chord(h, ['Control'], 'KeyZ');
+  await waitFor('sizes undone', async () => String(await widths()) === String(w1));
+  await sameTables('sizes undone');
+  console.log('✔ tables: column and row lines and the corner handle follow the mouse, one undo step, the same for everybody');
+
+  // a block of cells: cut, paste from the caret on, undo
+  await block([0, 1], [1, 2]);
+  await chord(h, ['Control'], 'KeyX');
+  await gridIs('block cut', 'a0|||a3 / b0|||b3 / c0|c1|c2|c3');
+  await click(1, 0);
+  await chord(h, ['Control'], 'KeyV');
+  await gridIs('block pasted', 'a0|||a3 / a1|a2||b3 / b1|b2|c2|c3');
+  await chord(h, ['Control'], 'KeyZ');
+  await gridIs('paste undone', 'a0|||a3 / b0|||b3 / c0|c1|c2|c3');
+  await chord(h, ['Control'], 'KeyZ');
+  await gridIs('cut undone', full);
+  await click(2, 0);
+  await kb.press('F5');
+  await sleep(100);
+  await chord(h, ['Control'], 'KeyX');
+  await gridIs('F5 cell cut', 'a0|a1|a2|a3 / b0|b1|b2|b3 / |c1|c2|c3');
+  await click(2, 3);
+  await kb.type('!');
+  await gridIs('typing goes on', 'a0|a1|a2|a3 / b0|b1|b2|b3 / |c1|c2|c3!');
+  await sameTables('cells');
+  console.log('✔ tables: a block of cells cut (Ctrl+X, mouse block and F5), pasted from the caret on, undone');
+
+  // the whole table copied: the pasted one has the same widths, looks and texts
+  await pick();
+  await chord(h, ['Control'], 'KeyC');
+  await sleep(200);
+  await kb.press('Escape');
+  await chord(h, ['Control'], 'End');
+  await kb.press('Enter');
+  await chord(h, ['Control'], 'KeyV');
+  await gridIs('table pasted', 'a0|a1|a2|a3 / b0|b1|b2|b3 / |c1|c2|c3!', 1);
+  const [first, second] = await tables();
+  assert.deepEqual(second!.map((c) => [c.row, c.col, c.text, c.look]), first!.map((c) => [c.row, c.col, c.text, c.look]), 'the pasted table looks like the copied one');
+  assert.deepEqual(second!.map((c) => [Math.round(c.box.left), Math.round(c.box.width), Math.round(c.box.height)]), first!.map((c) => [Math.round(c.box.left), Math.round(c.box.width), Math.round(c.box.height)]), 'and is drawn like it');
+  await sameTables('pasted');
+  // ... cut away and put back, before the host has answered for the table just selected (a slow network)
+  await h.page.evaluate(() => {
+    const { session } = (window as Any).__rhwpCowork;
+    session.requestLock = async (t: unknown) => {
+      await new Promise((r) => setTimeout(r, 500));
+      return Object.getPrototypeOf(session).requestLock.call(session, t);
+    };
+  });
+  await pick(1);
+  await chord(h, ['Control'], 'KeyX');
+  await gridIs('table cut', '', 1);
+  await h.page.evaluate(() => delete (window as Any).__rhwpCowork.session.requestLock);
+  await chord(h, ['Control'], 'KeyZ');
+  await gridIs('table back', 'a0|a1|a2|a3 / b0|b1|b2|b3 / |c1|c2|c3!', 1);
+  // a block of cells pasted outside a table becomes one of the same widths
+  await block([0, 2], [1, 3]);
+  await chord(h, ['Control'], 'KeyC');
+  await sleep(200);
+  await kb.press('Escape');
+  await chord(h, ['Control'], 'End');
+  await kb.press('Enter');
+  await chord(h, ['Control'], 'KeyV');
+  await gridIs('block as a table', 'a2|a3 / b2|b3', 2);
+  assert.deepEqual(await widths(2), (await widths()).slice(2), 'with the widths of its cells');
+  await sameTables('all');
+  assert.deepEqual(await h.page.evaluate(() => (window as Any).__toasts), [], 'no complaints');
+  console.log('✔ tables: a pasted table has the widths, heights and looks of the copied one; cut and undone; a block becomes a table');
+}
+
+await (values.locks ? ownSession({ maxHoldMs: 3_000, yieldMs: 1_500 }, locksChecks) : values.tables ? ownSession({}, tablesChecks) : main());

@@ -73,6 +73,14 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   text can be typed, digits on a list or radio button go to its number field, and a dialog that opens takes the focus
   (`installDialogFocus`; 문자표 keeps it in the document on purpose). Line spacing in points is pt x 200 in the document
   (`LINE_SPACING_RAW_PER_PT`; rhwp's 문단 모양 wrote x 100), Alt+Shift+Z / A step it by 1 pt, percentages by 10 %.
+- Tables (user reports 2026-12-30, docs/rhwp-internals.md 12-7, 12-8): sizes by the mouse (lines between cells, the eight
+  handles of a selected table, a press on any outer edge selects it) are worked out from what is drawn, not from what the
+  cells store (`table-size.ts`); the operation names its table for the region lock (`operationTable`). Copied tables and
+  cell blocks travel as Hangul's clipboard model plus our notes (`table-clip.ts`, `data-rhwp-model` / `data-rhwp-cells`
+  comments beside the HTML): pasted in the body by the engine, built again cell by cell inside cells, always one snapshot
+  op in a batch. Shape ids in the notes count only in the same loaded document (`docName`). Objects left out are named in a
+  message, never dropped silently. A command given while the lock of a just selected object is still asked for waits for
+  the answer (`Gates.early`). Author highlights of a table that take over 30 ms to measure are drawn by cells.
 - Presenter mode (0.9.5, user decisions 2026-12-22, `presenter.ts`): a button above the [공동편집] chip. Anyone takes the
   presenter role (`present`), pressing again or leaving ends it (`hub.setPresenter`); the presenter's screen centre goes out
   as a `ViewSpot` (page index + position in the page at zoom 1; `viewSpot`/`scrollForSpot` in the adapter), at most every
@@ -227,7 +235,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   model server `llm-gateway.ts`, relay log `log-file.ts`, tunnel encryption `tunnel-cipher.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
-  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (one card per section; + `qr-dialog.ts`, invite link QR codes), `form-dialog.ts` (양식 > 양식으로 저장…), `page-margins.ts` (F7 편집 용지 margins around a page preview, as in Hangul; rhwp's own boxes moved, Tab in reading order), `symbol-favorites.ts` (문자표 자주 쓰는 문자: kept per PC in the profile, `favoriteSymbols` in protocol; `profile.json` `symbols`), `zoom-buttons.ts` (zoom − % + left of the chip), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
+  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (one card per section; + `qr-dialog.ts`, invite link QR codes), `form-dialog.ts` (양식 > 양식으로 저장…), `page-margins.ts` (F7 편집 용지 margins around a page preview, as in Hangul; rhwp's own boxes moved, Tab in reading order), `symbol-favorites.ts` (문자표 자주 쓰는 문자: kept per PC in the profile, `favoriteSymbols` in protocol; `profile.json` `symbols`), `zoom-buttons.ts` (zoom − % + left of the chip), `table-size.ts` / `table-clip.ts` (pure: table sizes by the mouse, tables on the clipboard), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
   `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,
@@ -235,8 +243,8 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   (`scripts/build-desktop.mjs`) and packaged as a portable exe: on Linux `scripts/build-exe.sh` (Docker `electronuserland/builder:wine`),
   on Windows `scripts/build-exe.ps1` (native, no Docker; Korean guide `docs/윈도우-빌드.md`).
 - `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.
-- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful] [--blank] [--relay] [--locks]` (needs the client build;
-  `--locks` runs only the checks of locks, recovery, shortcuts and dialog keys in 20 s; the four runs are independent, start them together;
+- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful] [--blank] [--relay] [--locks] [--tables]` (needs the client build;
+  `--locks` runs only the checks of locks, recovery, shortcuts and dialog keys in 20 s, `--tables` those of tables in 15 s; the five runs are independent, start them together;
   Chrome from `$CHROME` or `.tools/browsers/chrome-headless-shell`; puppeteer-core from rhwp-studio's node_modules). Run it after
   any change to capture, catalog, gates, remote apply or the adapter; failures leave screenshots and print each client's state.
 - `docs/사용설명서.md` — Korean end-user manual; keep it in sync with UI texts and behaviour.

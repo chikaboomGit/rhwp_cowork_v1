@@ -96,7 +96,8 @@ export function installPasteProgress(deps: PasteProgressDeps): void {
       if ([...dt.items].some((i) => i.kind === 'file')) return; // pictures: unchanged
       const html = dt.getData('text/html');
       const text = dt.getData('text/plain');
-      const size = Math.max(html.length, text.length);
+      // our own copies carry a table's looks in a comment: that is no text to paste
+      const size = Math.max(html.replace(/<!--[\s\S]*?-->/g, '').length, text.length);
       if (size < BIG_PASTE) return;
       e.preventDefault();
       e.stopImmediatePropagation();

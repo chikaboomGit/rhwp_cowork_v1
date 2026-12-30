@@ -3,9 +3,9 @@
 // next to the scroll bar. Nothing here touches the document; positions come from
 // rhwp's selection geometry.
 
-import type { LockEntry, ParaAddr } from '../../protocol/src/index.ts';
+import type { LockEntry, ParaAddr, Run } from '../../protocol/src/index.ts';
 import type { CoworkSession } from './session.ts';
-import { bodyKeyOf, bodyParaOffsets, isHfAddr, mainDoc, pageRectToScreen, paraLength, scrollContent, selectionRects, visibleBodyWindow } from './rhwp-adapter.ts';
+import { bodyKeyOf, bodyParaOffsets, cellRects, isHfAddr, mainDoc, pageRectToScreen, paraLength, scrollContent, selectionRects, visibleBodyWindow } from './rhwp-adapter.ts';
 
 interface Box {
   left: number;
@@ -15,6 +15,12 @@ interface Box {
 }
 
 const MAX_HIGHLIGHT_RUNS = 4000;
+/**
+ * Asking where a cell's text is takes the engine 5 - 20 ms in a table of hundreds of cells, for every cell at every
+ * redraw: each key stopped the editor for a second and more. A table whose text took longer than this is marked cell
+ * by cell from then on (all of its cells come from one quick call).
+ */
+const TABLE_BUDGET_MS = 30;
 
 /** Dark text on light author colours, white on dark ones (colours can be mixed freely). */
 function textOn(color: string): string {
@@ -150,6 +156,8 @@ export class HighlightOverlay {
   private session: CoworkSession;
   private frame = 0;
   private hits: HitBox[] = [];
+  /** Tables marked by cells, and how many runs they had when that began. */
+  private byCell = new Map<string, number>();
   private tip: HTMLDivElement;
   enabled = localStorage.getItem('rc-highlight') !== '0';
   /** Called after the switch changes (the change strip follows it). */
@@ -189,24 +197,69 @@ export class HighlightOverlay {
     // thousands of paragraphs, and measuring each one froze the editor for tens of seconds
     const win = visibleBodyWindow();
     const frag = document.createDocumentFragment();
+    const mark = (b: Box, run: Run) => {
+      if (b.top + b.height < vp.top || b.top > vp.bottom) return;
+      const d = document.createElement('div');
+      d.className = 'rc-hl';
+      d.style.cssText = `left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;background:${this.session.userColor(run.author)}`;
+      frag.appendChild(d);
+      this.hits.push({ ...b, author: run.author, ts: run.ts });
+    };
     let n = 0;
+    const tables = new Map<string, Array<{ addr: ParaAddr; run: Run }>>();
     for (const { addr, runs } of attr.entries()) {
       const key = bodyKeyOf(addr);
       if (win && key !== null && (key < win.from - 1 || key > win.to)) continue;
       for (const run of runs) {
         if (++n > MAX_HIGHLIGHT_RUNS) break;
-        const color = this.session.userColor(run.author);
-        for (const b of paraBoxes(addr, run.start, run.end)) {
-          if (b.top + b.height < vp.top || b.top > vp.bottom) continue;
-          const d = document.createElement('div');
-          d.className = 'rc-hl';
-          d.style.cssText = `left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;background:${color}`;
-          frag.appendChild(d);
-          this.hits.push({ ...b, author: run.author, ts: run.ts });
+        if (addr.path.length === 0) for (const b of paraBoxes(addr, run.start, run.end)) mark(b, run);
+        else {
+          const last = addr.path[addr.path.length - 1]!;
+          const table = JSON.stringify([addr.sec, addr.path.slice(0, -1), last.para, last.ctrl]);
+          if (!tables.has(table)) tables.set(table, []);
+          tables.get(table)!.push({ addr, run });
         }
       }
     }
+    for (const [table, list] of tables) {
+      if (list.length * 2 < (this.byCell.get(table) ?? 0)) this.byCell.delete(table);
+      if (this.byCell.has(table) && this.markCells(list, mark)) continue;
+      const boxes: Array<[Box, Run]> = [];
+      const until = performance.now() + TABLE_BUDGET_MS;
+      let slow = false;
+      for (const { addr, run } of list) {
+        for (const b of paraBoxes(addr, run.start, run.end)) boxes.push([b, run]);
+        if (!slow && performance.now() > until) {
+          slow = true;
+          if (this.markCells(list, mark)) {
+            this.byCell.set(table, list.length);
+            boxes.length = 0;
+            break;
+          }
+        }
+      }
+      for (const [b, run] of boxes) mark(b, run);
+    }
+    for (const table of this.byCell.keys()) if (!tables.has(table)) this.byCell.delete(table);
     el.appendChild(frag);
+  }
+
+  /** Mark whole cells, each in the colour of its latest author. False: no table there (a text box). */
+  private markCells(list: ReadonlyArray<{ addr: ParaAddr; run: Run }>, mark: (b: Box, run: Run) => void): boolean {
+    const rects = cellRects(list[0]!.addr);
+    if (!rects.size) return false;
+    const latest = new Map<number, Run>();
+    for (const { addr, run } of list) {
+      const { cell } = addr.path[addr.path.length - 1]!;
+      if (run.ts >= (latest.get(cell)?.ts ?? 0)) latest.set(cell, run);
+    }
+    for (const [cell, run] of latest) {
+      for (const r of rects.get(cell) ?? []) {
+        const b = pageRectToScreen(r);
+        if (b) mark(b, run);
+      }
+    }
+    return true;
   }
 
   private hover(ev: MouseEvent): void {

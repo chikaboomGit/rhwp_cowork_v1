@@ -31,6 +31,7 @@ import {
   historyTopType,
   inOperation,
   isHfAddr,
+  operationTable,
   selectedObject,
   selectionRange,
   toast,
@@ -97,6 +98,8 @@ const REGION_SNAPSHOTS = new Set([
   'insertTableRow',
   'mergeTableCells',
   'objectProps',
+  'pasteCellBlock',
+  'pasteCellTable',
   'resizeTableCells',
   'resizeTableProportional',
   'splitTableCell',
@@ -173,10 +176,16 @@ function holdText(ms: number): string {
   return ms % 60_000 === 0 ? `${ms / 60_000}분이` : `${Math.round(ms / 1000)}초가`;
 }
 
+const STALE_TEXT = '다른 사용자의 편집이 반영되어 명령을 취소했습니다. 다시 실행해 주세요.';
+
 export class Gates {
   private session: CoworkSession;
   private applier: RemoteApplier;
   private pending: LockTarget['t'] | null = null;
+  /** The lock of a selected object, asked for before anything is done with it. */
+  private early: Promise<void> | null = null;
+  /** An operation waits for `early`. */
+  private waiting = false;
   private paraPending = false;
   private lastUse: Record<'region' | 'range' | 'doc', number> = { region: 0, range: 0, doc: 0 };
   private caretTimer = 0;
@@ -260,7 +269,10 @@ export class Gates {
     }
     const op = desc.operationType;
     if (DOC_SNAPSHOTS.test(op)) return { k: 'doc' };
-    if (REGION_SNAPSHOTS.has(op)) return { k: 'region', target: regionTarget };
+    if (REGION_SNAPSHOTS.has(op)) {
+      const own = operationTable(desc); // a border dragged with the mouse: not always the table around the caret
+      return { k: 'region', target: own ? () => ({ t: 'region', ...own }) : regionTarget };
+    }
     if (rangeTarget()) return { k: 'range', target: rangeTarget };
     return { k: 'para' };
   }
@@ -284,6 +296,17 @@ export class Gates {
       this.lastUse[target.t as 'region' | 'range' | 'doc'] = Date.now();
       return true;
     }
+    if (this.pending && this.early && !this.waiting) {
+      // Ctrl+X right after a click on a table: goes on when the answer is there (every request gets one)
+      const gen = this.applier.structGen;
+      this.waiting = true;
+      void this.early.then(() => {
+        this.waiting = false;
+        if (this.applier.structGen !== gen) toast(STALE_TEXT);
+        else if (this.ensure(need, rerun)) rerun();
+      });
+      return false;
+    }
     if (this.pending) {
       toast('편집 권한을 받는 중입니다. 잠시 후 다시 시도해 주세요.');
       return false;
@@ -301,7 +324,7 @@ export class Gates {
       }
       if (this.applier.structGen !== gen) {
         // positions inside the held operation may be stale now
-        toast('다른 사용자의 편집이 반영되어 명령을 취소했습니다. 다시 실행해 주세요.');
+        toast(STALE_TEXT);
         return;
       }
       rerun();
@@ -386,8 +409,9 @@ export class Gates {
         const t: LockTarget = { t: 'region', anchor: o.anchor, ctrl: o.ctrl };
         if (!this.holds(t)) {
           this.pending = 'region';
-          void this.session.requestLock(() => regionTarget()).then(() => {
+          this.early = this.session.requestLock(() => regionTarget()).then(() => {
             this.pending = null;
+            this.early = null;
             this.lastUse.region = Date.now();
           });
         }
