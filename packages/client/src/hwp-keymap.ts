@@ -9,7 +9,27 @@
 // focus rests on a non-editable element: the Korean IME does not compose that key (a jamo in the
 // document, or a key event the browser reports only as "Process").
 
-import { confirmDialogOnEnter, dialogMnemonic, dispatchCommand, relabelShortcut, textarea, toast, toggleCharShapeAttr } from './rhwp-adapter.ts';
+import {
+  commitComposition,
+  confirmDialogOnEnter,
+  dialogDigit,
+  dialogMnemonic,
+  dialogPlainLetter,
+  dispatchCommand,
+  formatShortcutsHeldBack,
+  relabelShortcut,
+  shortcutCommand,
+  textarea,
+  toast,
+  toggleCharShapeAttr,
+} from './rhwp-adapter.ts';
+import { hiddenShortcutKey, physicalKey } from './shortcut-keys.ts';
+
+/** Run `fn` with the syllable being composed committed first (its text is recorded before the command). */
+function afterComposition(fn: () => void): void {
+  commitComposition();
+  window.setTimeout(fn, 0);
+}
 
 /** Hangul's space shortcuts: Alt+Space = 고정폭 빈칸 (U+2007), Ctrl+Alt+Space = 묶음 빈칸 (U+00A0). */
 export const SPACE_KEYS: Record<string, { ch: string; label: string }> = {
@@ -36,7 +56,7 @@ export function typeSpecialSpace(key: string, composing = false): boolean {
     ta.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: hit.ch, bubbles: true }));
   };
   // A Korean syllable still being composed is committed first, then the space follows it.
-  if (composing) ta.addEventListener('compositionend', () => window.setTimeout(put, 0), { once: true });
+  if (composing) afterComposition(put);
   else put();
   return true;
 }
@@ -77,9 +97,15 @@ export const CHAR_SHAPE_DIALOG_KEYS: Record<string, string> = {
   KeyH: 'superscript',
 };
 
-/** Alt+<letter> (physical key, any IME state) inside an open rhwp dialog; true = the key was used. */
+/**
+ * Alt+<letter>, or the letter alone where no text can be typed (user report 2026-12-30: Alt+L, P, a number),
+ * by physical key in any IME state, inside an open rhwp dialog; true = the key was used.
+ */
 function dialogKey(e: KeyboardEvent): boolean {
-  if (!e.altKey || e.ctrlKey || e.shiftKey || e.metaKey || !/^Key[A-Z]$/.test(e.code)) return false;
+  if (e.ctrlKey || e.shiftKey || e.metaKey) return false;
+  if (!e.altKey && /^(Digit|Numpad)[0-9]$/.test(e.code)) dialogDigit(e.code.slice(-1));
+  if (!/^Key[A-Z]$/.test(e.code)) return false;
+  if (!e.altKey) return dialogPlainLetter(e.code.slice(3));
   if (dialogMnemonic(e.code.slice(3))) return true;
   const attr = CHAR_SHAPE_DIALOG_KEYS[e.code];
   return attr !== undefined && toggleCharShapeAttr(attr);
@@ -190,6 +216,18 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
         e.stopImmediatePropagation();
         return;
       }
+      const doc = textarea();
+      const inDoc = Boolean(doc && document.activeElement === doc);
+      const hidden = inDoc ? hiddenShortcutKey(e) : null;
+      if (doc && hidden) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const { code, ctrlKey, altKey, shiftKey, metaKey } = e;
+        afterComposition(() =>
+          doc.dispatchEvent(new KeyboardEvent('keydown', { key: hidden, code, ctrlKey, altKey, shiftKey, metaKey, bubbles: true, cancelable: true })),
+        );
+        return;
+      }
       const space = spaceKey(e);
       if (space && typeSpecialSpace(space, e.isComposing)) {
         e.preventDefault();
@@ -197,23 +235,29 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
         return;
       }
       // Ctrl+[ / Ctrl+] by physical key: rhwp matches the character, which an IME (or a composing
-      // syllable, key "Process") can change. Only in the document; a syllable is committed first.
+      // syllable, key "Process") can change. Only in the document (a syllable was committed above).
       const size = fontSizeCommand(e);
       const ta = textarea();
       if (size && ta && document.activeElement === ta) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (e.isComposing) ta.addEventListener('compositionend', () => window.setTimeout(() => dispatchCommand(size), 0), { once: true });
-        else dispatchCommand(size);
+        dispatchCommand(size);
+        return;
+      }
+      // format shortcuts in a header, a footer, a footnote or an F5 cell block
+      const plain = inDoc && (e.ctrlKey || e.altKey) ? physicalKey(e.code) : null;
+      const held = plain && formatShortcutsHeldBack() ? shortcutCommand(e, plain) : null;
+      if (held?.startsWith('format:')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        dispatchCommand(held);
         return;
       }
       const fkey = ctrlFKey(e, opts.desktop);
       if (fkey) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        // a syllable being composed is committed first (the dialog would take the focus mid-syllable)
-        if (e.isComposing && ta) ta.addEventListener('compositionend', () => window.setTimeout(() => dispatchCommand(fkey), 0), { once: true });
-        else dispatchCommand(fkey);
+        dispatchCommand(fkey);
         return;
       }
       if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && (e.code === 'KeyN' || e.code === 'KeyM')) {

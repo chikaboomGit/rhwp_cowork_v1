@@ -15,6 +15,7 @@ import {
   COMPLETE_CANDIDATES,
   COMPLETE_MIN_SHOWN,
   decodeFrame,
+  deltasOfSteps,
   encodeFrame,
   isLockTarget,
   mapLockTarget,
@@ -29,6 +30,7 @@ import {
   type EntryRequest,
   type LockEntry,
   type LockKind,
+  type LockTarget,
   type SequencedBatch,
   type ServerMsg,
   type UserInfo,
@@ -62,6 +64,13 @@ export interface HubOptions {
   flushTimeoutMs: number;
   /** A document lock is released after this long even if its holder never unlocks. */
   docLockMaxMs: number;
+  /**
+   * Longest hold of a paragraph / table while somebody else waits for it (user request 2026-12-30): its
+   * holder is asked to send what they typed and give it up (0: no limit). Nobody waiting: no limit.
+   */
+  maxHoldMs: number;
+  /** ... and it is taken from a holder that does not answer within this time. */
+  yieldMs: number;
   maxDocBytes: number;
   maxBlobBytes: number;
   now?: () => number;
@@ -85,6 +94,8 @@ export const DEFAULT_HUB_OPTIONS: HubOptions = {
   freezeTimeoutMs: 3_000,
   flushTimeoutMs: 2_000,
   docLockMaxMs: 120_000,
+  maxHoldMs: 180_000,
+  yieldMs: 5_000,
   maxDocBytes: 200 * 1024 * 1024,
   maxBlobBytes: 64 * 1024 * 1024,
 };
@@ -109,8 +120,24 @@ interface SnapshotJob {
   waiters: Array<{ resolve: (r: { bytes: Uint8Array; seq: number }) => void; reject: (e: Error) => void }>;
 }
 
+/** A lock request that waits for its turn (one per user, first come first served). */
+interface LockWant {
+  /** Coordinates of the current sequence. */
+  target: LockTarget;
+  id?: number;
+  /** The asker was told "not now" already; otherwise the answer comes with the hand-over. */
+  answered: boolean;
+}
+
+/** After somebody joins, edits of the person who was alone may still be on their way without a document lock. */
+const ALONE_GRACE_MS = 10_000;
+/** A paragraph handed over to someone who waited is free again after this long unless they use it. */
+const HANDED_IDLE_MS = 15_000;
+
 interface FreezeState {
   holder: string;
+  /** Id of the lock request (doc) to answer. */
+  reqId?: number;
   purpose: 'doc' | 'checkpoint';
   waiting: Set<string>;
   timer: ReturnType<typeof setTimeout> | null;
@@ -158,6 +185,11 @@ export class CoworkHub {
   private presenter: { id: string; view?: ViewSpot; at: number } | null = null;
   private completionAt = new Map<string, number>();
   private freeze: FreezeState | null = null;
+  /** Who waits for a lock somebody else holds, and who was asked to give theirs up (until when). */
+  private wants = new Map<string, LockWant>();
+  private yielding = new Map<string, number>();
+  /** The person who edited alone until someone joined (ALONE_GRACE_MS). */
+  private wasAlone: { id: string; until: number } | null = null;
   /** Saves waiting for editors to send their held-back typing (flushEditors). */
   private flushing = new Set<{ waiting: Set<string>; done: () => void }>();
   /** A checkpoint asked for while a short document lock was running; started when it ends. */
@@ -197,8 +229,9 @@ export class CoworkHub {
     this.savedSeq = session.baseSeq === 0 && session.log.length === 0 ? 0 : -1;
     this.idleTimer = setInterval(() => {
       this.expireIdleLocks();
+      this.settleWants();
       this.expireEntries();
-    }, Math.min(5_000, this.opts.idleLockMs));
+    }, Math.min(1_000, this.opts.idleLockMs));
     this.idleTimer.unref?.();
   }
 
@@ -357,17 +390,17 @@ export class CoworkHub {
     if (old && old !== conn) {
       this.sendTo(old, { t: 'bye', reason: 'replaced' });
       old.close();
+      // what the old window held (a document lock freezes everybody) ends with it
+      this.conns.delete(p.id);
+      this.dropUserState(p.id);
     }
+    const before = [...this.conns.keys()].filter((id) => id !== p.id);
+    if (before.length === 1) this.wasAlone = { id: before[0]!, until: this.now() + ALONE_GRACE_MS };
     this.conns.set(p.id, conn);
     this.welcome(p, conn);
     if (p.role === 'host') this.sendTo(conn, { t: 'entryRequests', approval: this.auth.approval, list: this.entryRequests() });
     this.broadcast({ t: 'users', list: this.users() });
     this.emit({ t: 'users' });
-    // A newcomer must not edit while a document lock / checkpoint is running.
-    if (this.freeze && this.freeze.holder !== p.id) {
-      const h = this.auth.get(this.freeze.holder);
-      this.sendTo(conn, { t: 'freeze', holder: this.freeze.holder, holderName: h?.name ?? '' });
-    }
   }
 
   /** The connection closed. */
@@ -392,6 +425,8 @@ export class CoworkHub {
     this.completionAt.delete(userId);
     const hadLocks = this.seqr.locks.held(userId).length > 0;
     this.seqr.locks.release(userId);
+    this.wants.delete(userId);
+    this.yielding.delete(userId);
     if (this.freeze) {
       if (this.freeze.holder === userId) this.endFreeze();
       else if (this.freeze.waiting.delete(userId)) this.maybeFrozen();
@@ -399,7 +434,10 @@ export class CoworkHub {
     if (this.snap && this.snap.provider === userId) this.nextProvider();
     if (this.presenter?.id === userId) this.setPresenter(null);
     this.flushedBy(userId);
-    if (hadLocks) this.broadcastLocks();
+    if (hadLocks) {
+      this.broadcastLocks();
+      this.settleWants();
+    }
   }
 
   private welcome(p: Participant, conn: HubConn): void {
@@ -435,7 +473,12 @@ export class CoworkHub {
       locks: this.seqr.locks.list(),
       users: this.users(),
       checkpoints: this.checkpointList(),
-      settings: { idleLockMs: this.opts.idleLockMs },
+      settings: { idleLockMs: this.opts.idleLockMs, maxHoldMs: this.opts.maxHoldMs },
+      // no edits while someone else's document lock / checkpoint runs (part of the welcome: a message of its
+      // own could arrive before the document and be missed, or its end could)
+      ...(this.freeze && this.freeze.holder !== p.id
+        ? { freeze: { holder: this.freeze.holder, holderName: this.auth.get(this.freeze.holder)?.name ?? '' } }
+        : {}),
     });
     conn.sendBinary(encodeFrame({ kind: 'doc', id: 'base', seq: this.seqr.baseSeq }, this.baseBytes));
     if (this.llmShown !== 'off') this.sendTo(conn, this.llmMsg());
@@ -528,6 +571,8 @@ export class CoworkHub {
         const p = this.auth.get(userId);
         const c = this.conns.get(userId);
         if (p && c) this.welcome(p, c);
+        // their edits on the way are void: a freeze need not wait for them
+        if (this.freeze?.waiting.delete(userId)) this.maybeFrozen();
         return;
       }
       case 'checkpoint':
@@ -799,17 +844,46 @@ export class CoworkHub {
       return reject('invalid');
     }
     if (batch.author !== userId) return reject('invalid');
-    if (batch.cls === 'C' && this.seqr.locks.docHolder() !== userId) return reject('locked', this.seqr.locks.docHolder());
+    if (batch.cls === 'C' && !this.mayEditAll(userId)) return reject('locked', this.seqr.locks.docHolder());
     for (const b of blobRefs(batch.steps)) if (!this.store.getBlob(b)) return reject('missing-blob');
 
     const now = this.now();
     const r = this.seqr.submit(baseSeq as number, batch, now);
     if (!r.ok) return reject(r.reason, r.holder);
-    this.store.appendLog(r.entry);
+    this.persist(r.entry);
+    this.shiftWants(r.entry);
     this.send(userId, { t: 'ack', id: batch.id, seq: r.entry.seq, ts: r.entry.ts });
     this.broadcastEntry(r.entry, userId);
     if (this.trackHandles(r.entry)) this.compactNow();
     else this.scheduleCompaction();
+  }
+
+  /** Document-wide edits need the document lock, unless the person edits alone (nobody to freeze). */
+  private mayEditAll(userId: string): boolean {
+    if (this.seqr.locks.docHolder() === userId) return true;
+    if (this.freeze && this.freeze.holder !== userId) return false;
+    if (this.conns.size === 1 && this.conns.has(userId)) return true;
+    return this.wasAlone?.id === userId && this.now() < this.wasAlone.until;
+  }
+
+  private persistFailedAt = 0;
+
+  /**
+   * Append an accepted entry to the session's log. A write error (disk full ...) must not keep the entry
+   * from its author and the others: it is part of the document already, and an edit without an answer
+   * would leave its author waiting for ever.
+   */
+  private persist(entry: SequencedBatch): void {
+    try {
+      this.store.appendLog(entry);
+    } catch (err) {
+      this.emit({ t: 'error', text: `autosave failed: ${(err as Error).message}` });
+      if (this.now() - this.persistFailedAt < 60_000) return;
+      this.persistFailedAt = this.now();
+      for (const p of this.auth.all()) {
+        if (p.role === 'host') this.notice(p.id, 'error', '자동 저장 파일을 쓰지 못했습니다. 디스크 공간을 확인하고 [저장]을 눌러 주세요.');
+      }
+    }
   }
 
   /**
@@ -851,28 +925,114 @@ export class CoworkHub {
   // ---------------------------------------------------------------- locks
 
   private onLock(userId: string, msg: Extract<ClientMsg, { t: 'lock' }>): void {
-    if (!isLockTarget(msg.target) || !Number.isInteger(msg.seq)) return;
-    const seq = this.seqr.seq;
+    // every request gets an answer: the editor holds a command back until it comes
+    const id = Number.isInteger(msg.id) ? msg.id : undefined;
+    const answer = (target: LockTarget, ok: boolean, holder?: string) => this.answerLock(userId, target, ok, id, holder);
+    this.wants.delete(userId); // a new request replaces the one that waits
+    if (!isLockTarget(msg.target) || !Number.isInteger(msg.seq)) {
+      const t = (msg.target as { t?: unknown } | undefined)?.t;
+      if (t === 'para' || t === 'region' || t === 'range' || t === 'doc') answer(msg.target, false);
+      return;
+    }
     const ds = this.seqr.deltasSince(msg.seq);
     const target = ds && mapLockTarget(msg.target, ds);
-    if (!target) {
-      this.send(userId, { t: 'lockResult', seq, target: msg.target, ok: false });
+    if (!target) return answer(msg.target, false);
+    if (this.freeze && this.freeze.holder !== userId) return answer(target, false, this.freeze.holder);
+    const blockers = this.seqr.locks.blocking(userId, target);
+    if (blockers.length) {
+      // held for too long already: the answer comes once the holder gave it up (settleWants)
+      const overdue = blockers.every((e) => this.overdue(e));
+      if (overdue || target.t === 'para') this.wants.set(userId, { target, id, answered: !overdue });
+      if (overdue) this.settleWants();
+      else answer(target, false, blockers[0]!.owner);
       return;
     }
-    if (target.t === 'doc') {
-      this.requestDocLock(userId, target);
+    if (target.t === 'doc') return this.requestDocLock(userId, target, id);
+    this.seqr.locks.acquire(userId, target, this.now());
+    answer(target, true);
+    this.locksChanged();
+    this.settleWants(); // the paragraph just left may be what somebody waits for
+  }
+
+  private answerLock(userId: string, target: LockTarget, ok: boolean, id?: number, holder?: string): void {
+    this.send(userId, { t: 'lockResult', seq: this.seqr.seq, target, ok, ...(holder ? { holder } : {}), ...(id !== undefined ? { id } : {}) });
+  }
+
+  private locksChanged(): void {
+    this.broadcastLocks();
+    this.broadcast({ t: 'users', list: this.users() });
+  }
+
+  // ------------------------------------- longest hold: handing a line over
+
+  private overdue(e: LockEntry): boolean {
+    return this.opts.maxHoldMs > 0 && e.target.t !== 'doc' && this.now() - (e.since ?? e.active) >= this.opts.maxHoldMs;
+  }
+
+  /** Requests that wait follow the document's structure like the locks do. */
+  private shiftWants(entry: SequencedBatch): void {
+    if (!this.wants.size) return;
+    const ds = deltasOfSteps(entry.batch.steps);
+    if (!ds.length) return;
+    for (const [id, w] of [...this.wants]) {
+      const target = mapLockTarget(w.target, ds);
+      if (target) w.target = target;
+      else {
+        this.wants.delete(id);
+        if (!w.answered) this.answerLock(id, w.target, false, w.id);
+      }
+    }
+  }
+
+  /**
+   * Give waiting people their turn: at once when the place is free, and when it was held for `maxHoldMs`
+   * after its holder sent what they typed and gave it up ({t:'yield'}, at most `yieldMs`). The place goes
+   * straight from one to the other, so the holder's next keystroke cannot take it back in between.
+   */
+  private settleWants(): void {
+    if (!this.wants.size) {
+      this.yielding.clear();
       return;
     }
-    if (this.freeze && this.freeze.holder !== userId) {
-      this.send(userId, { t: 'lockResult', seq, target, ok: false, holder: this.freeze.holder });
-      return;
+    if (this.freeze) return;
+    const now = this.now();
+    let changed = false;
+    const asked = new Set<string>();
+    for (const [userId, w] of [...this.wants]) {
+      let blockers = this.seqr.locks.blocking(userId, w.target);
+      if (blockers.length && blockers.every((e) => this.overdue(e))) {
+        for (const owner of new Set(blockers.map((e) => e.owner))) {
+          asked.add(owner);
+          const until = this.yielding.get(owner);
+          const kinds = blockers.filter((e) => e.owner === owner).map((e) => e.target.t);
+          if (until === undefined) {
+            this.yielding.set(owner, now + this.opts.yieldMs);
+            this.send(owner, { t: 'yield', kinds, toName: this.auth.get(userId)?.name ?? '' });
+          } else if (now >= until) {
+            for (const k of kinds) this.seqr.locks.release(owner, k);
+            this.yielding.delete(owner);
+            changed = true;
+          }
+        }
+        blockers = this.seqr.locks.blocking(userId, w.target);
+      }
+      if (blockers.length) continue;
+      this.wants.delete(userId);
+      changed = true;
+      if (w.target.t === 'doc') {
+        this.locksChanged();
+        this.requestDocLock(userId, w.target, w.id);
+        return; // the rest waits for the end of the document lock
+      }
+      this.seqr.locks.acquire(userId, w.target, now);
+      if (!w.answered) this.answerLock(userId, w.target, true, w.id);
+      else {
+        this.seqr.locks.setActive(userId, w.target.t, now - Math.max(0, this.opts.idleLockMs - HANDED_IDLE_MS));
+        this.notice(userId, 'info', '기다리던 곳을 이제 편집할 수 있습니다.');
+      }
     }
-    const r = this.seqr.locks.acquire(userId, target, this.now());
-    this.send(userId, { t: 'lockResult', seq, target, ok: r.ok, ...(r.ok ? {} : { holder: r.holder }) });
-    if (r.ok) {
-      this.broadcastLocks();
-      this.broadcast({ t: 'users', list: this.users() });
-    }
+    for (const owner of [...this.yielding.keys()]) if (!asked.has(owner)) this.yielding.delete(owner);
+    if (changed) this.locksChanged();
   }
 
   private onUnlock(userId: string, kind: unknown): void {
@@ -880,42 +1040,46 @@ export class CoworkHub {
     if (this.freeze?.holder === userId && this.freeze.purpose === 'doc' && (k === undefined || k === 'doc')) {
       this.endFreeze();
     }
-    if (this.seqr.locks.held(userId, k).length === 0) return;
+    if ((k ?? 'para') === 'para') this.wants.delete(userId); // the caret left the place it waited for
+    if (this.seqr.locks.held(userId, k).length === 0) {
+      // nothing to give back (it expired): the editor still waits for a list without it
+      this.send(userId, { t: 'locks', seq: this.seqr.seq, list: this.seqr.locks.list() });
+      return;
+    }
     this.seqr.locks.release(userId, k);
-    this.broadcastLocks();
-    this.broadcast({ t: 'users', list: this.users() });
+    this.locksChanged();
+    this.settleWants();
   }
 
   private expireIdleLocks(): void {
     const expired = this.seqr.locks.expireIdle(this.now(), this.opts.idleLockMs);
-    if (expired.length) {
-      this.broadcastLocks();
-      this.broadcast({ t: 'users', list: this.users() });
-    }
+    if (expired.length) this.locksChanged();
   }
 
   // ------------------------------------------------- freeze / document lock
 
-  private requestDocLock(userId: string, target: { t: 'doc' }): void {
-    if (this.freeze) {
-      const ok = this.freeze.holder === userId && this.freeze.locked && this.freeze.purpose === 'doc';
-      this.send(userId, { t: 'lockResult', seq: this.seqr.seq, target, ok, ...(ok ? {} : { holder: this.freeze.holder }) });
-      return;
+  private requestDocLock(userId: string, target: { t: 'doc' }, id?: number): void {
+    const f = this.freeze;
+    if (f) {
+      if (f.holder === userId && f.purpose === 'doc' && !f.locked) {
+        // asked again while everybody is being frozen: this request gets the answer
+        if (f.reqId !== undefined) this.answerLock(userId, target, false, f.reqId);
+        f.reqId = id;
+        return;
+      }
+      const ok = f.holder === userId && f.locked && f.purpose === 'doc';
+      return this.answerLock(userId, target, ok, id, ok ? undefined : f.holder);
     }
     // Region / range locks of others block a document lock (their structural edit is in progress).
-    const probe = this.seqr.locks.clone();
-    const r = probe.acquire(userId, target, this.now());
-    if (!r.ok) {
-      this.send(userId, { t: 'lockResult', seq: this.seqr.seq, target, ok: false, holder: r.holder });
-      return;
-    }
-    this.startFreeze(userId, 'doc');
+    const blocker = this.seqr.locks.blocking(userId, target)[0];
+    if (blocker) return this.answerLock(userId, target, false, id, blocker.owner);
+    this.startFreeze(userId, 'doc', undefined, id);
   }
 
-  private startFreeze(holder: string, purpose: FreezeState['purpose'], memo?: string): void {
+  private startFreeze(holder: string, purpose: FreezeState['purpose'], memo?: string, reqId?: number): void {
     const holderName = this.auth.get(holder)?.name ?? '';
     const waiting = new Set([...this.conns.keys()].filter((id) => purpose === 'checkpoint' || id !== holder));
-    this.freeze = { holder, purpose, waiting, timer: null, locked: false, memo };
+    this.freeze = { holder, purpose, waiting, timer: null, locked: false, memo, reqId };
     for (const id of waiting) this.send(id, { t: 'freeze', holder, holderName });
     this.freeze.timer = setTimeout(() => this.onFrozen(), this.opts.freezeTimeoutMs);
     this.maybeFrozen();
@@ -936,14 +1100,14 @@ export class CoworkHub {
     const r = this.seqr.locks.acquire(f.holder, { t: 'doc' }, this.now());
     if (!r.ok) {
       // A region lock was taken while freezing.
-      if (f.purpose === 'doc') this.send(f.holder, { t: 'lockResult', seq: this.seqr.seq, target: { t: 'doc' }, ok: false, holder: r.holder });
+      if (f.purpose === 'doc') this.answerLock(f.holder, { t: 'doc' }, false, f.reqId, r.holder);
       else this.notice(f.holder, 'warn', '다른 사용자가 표나 개체를 편집 중이어서 확인하지 못했습니다.');
       this.endFreeze();
       return;
     }
     this.broadcastLocks();
     if (f.purpose === 'doc') {
-      this.send(f.holder, { t: 'lockResult', seq: this.seqr.seq, target: { t: 'doc' }, ok: true });
+      this.answerLock(f.holder, { t: 'doc' }, true, f.reqId);
       f.timer = setTimeout(() => {
         if (this.freeze === f) {
           this.notice(f.holder, 'warn', '문서 잠금 시간이 지나 잠금을 해제했습니다.');
@@ -960,9 +1124,11 @@ export class CoworkHub {
     if (!f) return;
     if (f.timer) clearTimeout(f.timer);
     this.freeze = null;
+    if (!f.locked && f.purpose === 'doc') this.answerLock(f.holder, { t: 'doc' }, false, f.reqId);
     this.seqr.locks.release(f.holder, 'doc');
     this.broadcast({ t: 'unfreeze' });
     this.broadcastLocks();
+    this.settleWants();
     const q = this.queuedCheckpoint;
     this.queuedCheckpoint = null;
     if (q && !this.ended && this.conns.has(q.by)) void this.checkpoint(q.by, q.memo);
@@ -1173,7 +1339,7 @@ export class CoworkHub {
       };
       const sub = this.seqr.submit(this.seqr.seq, batch, ts);
       if (!sub.ok) throw new Error(`reset refused: ${sub.reason}`);
-      this.store.appendLog(sub.entry);
+      this.persist(sub.entry);
       this.broadcastEntry(sub.entry);
       const info: CheckpointInfo = { n, seq: sub.entry.seq, ts, by, byName, ...(f.memo ? { memo: f.memo } : {}), ...(path ? { file: path.split(/[\\/]/).pop()! } : {}) };
       this.checkpoints.push(info);

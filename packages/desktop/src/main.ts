@@ -128,12 +128,14 @@ interface Settings {
   localSuggest: boolean;
   /** Joiners wait until the host approves them (user decision 2026-12-16; the share panel can turn it off per session). */
   approveJoins: boolean;
+  /** Longest hold of a paragraph / table somebody else waits for, in minutes (user request 2026-12-30; 0: no limit). */
+  maxHoldMinutes: number;
 }
 
 /** Relay offered in the share panel (site-defaults.json at build time, scripts/site-defaults.mjs); rhwp-cowork.json "relayDefault" changes it on a PC. */
 declare const __RHWP_RELAY_DEFAULT__: string;
 const DEFAULT_RELAY = typeof __RHWP_RELAY_DEFAULT__ === 'string' ? __RHWP_RELAY_DEFAULT__ : '';
-const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, rendererAccessibility: false, devTools: false, hangulImport: true, dismissDrmPopup: true, autoUpdate: true, relayDefault: DEFAULT_RELAY, localSuggest: true, approveJoins: true };
+const DEFAULTS: Settings = { port: 7700, inviteMinutes: 120, maxParticipants: 50, disableGpu: false, rendererAccessibility: false, devTools: false, hangulImport: true, dismissDrmPopup: true, autoUpdate: true, relayDefault: DEFAULT_RELAY, localSuggest: true, approveJoins: true, maxHoldMinutes: 3 };
 
 /** Folder of the portable exe (settings file lives next to it), else the user data folder. */
 function settingsPath(): string {
@@ -149,6 +151,7 @@ function loadSettings(): Settings {
     s.port = num(s.port, DEFAULTS.port, 1024, 65535);
     s.inviteMinutes = num(s.inviteMinutes, DEFAULTS.inviteMinutes, 30, 1440);
     s.maxParticipants = num(s.maxParticipants, DEFAULTS.maxParticipants, 1, 200);
+    s.maxHoldMinutes = num(s.maxHoldMinutes, DEFAULTS.maxHoldMinutes, 0, 60);
     s.hangulImport = s.hangulImport !== false;
     s.dismissDrmPopup = s.dismissDrmPopup !== false;
     s.autoUpdate = s.autoUpdate !== false;
@@ -596,6 +599,7 @@ async function startHosting(opts: { doc?: string; resumeDir?: string; blankSaveP
       tokenTtlMs: settings.inviteMinutes * 60_000,
       maxParticipants: settings.maxParticipants,
       approval: settings.approveJoins,
+      hub: { maxHoldMs: settings.maxHoldMinutes * 60_000 },
       hostName: loadProfile(profileFile()).name,
       hostColor: loadProfile(profileFile()).color,
       log: (line) => console.log(`[host] ${line}`),

@@ -53,7 +53,7 @@ export class ClientSync {
   private broken = false;
   private hooks: ClientSyncHooks;
   /** Control messages (lock changes) waiting until the buffered edits are sent. */
-  private deferred: Array<(seq: number) => void> = [];
+  private deferred: Array<{ send: (seq: number) => void; drop?: () => void }> = [];
   /** The buffer goes out as soon as nothing is outstanding (else it waits for a pause). */
   private due = false;
   private idleTimer: (() => void) | null = null;
@@ -99,12 +99,22 @@ export class ClientSync {
    * document then reflects, so the server can map addresses in the message.
    * (A lock must not be released before the edits made under it are sequenced,
    * otherwise the next holder could edit a stale paragraph.)
+   * `drop` runs instead when it can never be sent (resync, connection lost), so nobody waits for it.
    */
-  control(send: (seq: number) => void): void {
-    if (this.broken) return;
+  control(send: (seq: number) => void, drop?: () => void): void {
+    if (this.broken) {
+      drop?.();
+      return;
+    }
     this.flush();
     if (this.outstanding === null) send(this.seq);
-    else this.deferred.push(send);
+    else this.deferred.push({ send, drop });
+  }
+
+  /** The connection is gone or the document is loaded again: nothing here is sent any more. */
+  close(): void {
+    if (this.broken) return;
+    for (const c of this.discard()) c.drop?.();
   }
 
   /** A local command was applied to the document. */
@@ -168,7 +178,7 @@ export class ClientSync {
     if (this.outstanding || this.buffer) return; // held typing waits for its pause (no control is waiting then)
     const controls = this.deferred;
     this.deferred = [];
-    for (const c of controls) c(this.seq);
+    for (const c of controls) c.send(this.seq);
   }
 
   onRemote(entry: SequencedBatch): void {
@@ -225,12 +235,20 @@ export class ClientSync {
   }
 
   private fail(reason: string): void {
+    const dropped = this.discard();
+    this.hooks.resync(reason);
+    for (const c of dropped) c.drop?.();
+  }
+
+  /** Stop for good; returns the control messages that will never be sent. */
+  private discard(): Array<{ drop?: () => void }> {
     this.broken = true;
     this.stopTimers();
     this.outstanding = null;
     this.buffer = null;
     this.due = false;
+    const dropped = this.deferred;
     this.deferred = [];
-    this.hooks.resync(reason);
+    return dropped;
   }
 }

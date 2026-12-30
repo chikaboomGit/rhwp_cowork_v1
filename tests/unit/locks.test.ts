@@ -63,3 +63,39 @@ test('idle paragraph locks expire', () => {
   assert.deepEqual(t.expireIdle(70_000, 60_000), ['kim']);
   assert.equal(t.held('lee').length, 1);
 });
+
+test('table and range locks expire when idle too; the document lock does not', () => {
+  const t = new LockTable();
+  t.acquire('kim', { t: 'region', anchor: bodyAddr(0, 1), ctrl: 0 }, 0);
+  t.acquire('lee', { t: 'range', container: { sec: 0, path: [] }, from: 4, to: 6 }, 0);
+  t.touch('lee', 30_000);
+  assert.deepEqual(t.expireIdle(70_000, 60_000), ['kim']);
+  assert.deepEqual(t.expireIdle(100_000, 60_000), ['lee']);
+  t.acquire('kim', { t: 'doc' }, 0);
+  assert.deepEqual(t.expireIdle(1e9, 60_000), []);
+});
+
+test('a lock remembers since when its place is held; asking again or typing does not restart it', () => {
+  const t = new LockTable();
+  const since = () => t.held('kim', 'para')[0]!.since;
+  t.acquire('kim', { t: 'para', addr: bodyAddr(0, 1) }, 100);
+  t.touch('kim', 500);
+  t.acquire('kim', { t: 'para', addr: bodyAddr(0, 1) }, 900);
+  assert.equal(since(), 100);
+  t.applyDeltas([{ t: 'para', container: { sec: 0, path: [] }, at: 0, delta: 1 }]);
+  t.acquire('kim', { t: 'para', addr: bodyAddr(0, 2) }, 950); // the same paragraph, one further down now
+  assert.equal(since(), 100);
+  t.acquire('kim', { t: 'para', addr: bodyAddr(0, 5) }, 1000);
+  assert.equal(since(), 1000);
+});
+
+test('blocking() names exactly the locks acquire() refuses for', () => {
+  const t = new LockTable();
+  t.acquire('kim', { t: 'para', addr: cell(3) }, 0);
+  t.acquire('lee', { t: 'para', addr: bodyAddr(0, 5) }, 0);
+  const owners = (target: Parameters<LockTable['blocking']>[1], who = 'park') => t.blocking(who, target).map((e) => e.owner);
+  assert.deepEqual(owners({ t: 'region', anchor: bodyAddr(0, 3), ctrl: 0 }), ['kim']);
+  assert.deepEqual(owners({ t: 'range', container: { sec: 0, path: [] }, from: 2, to: 6 }), ['kim', 'lee']);
+  assert.deepEqual(owners({ t: 'para', addr: bodyAddr(0, 5) }, 'lee'), []);
+  assert.deepEqual(owners({ t: 'doc' }), [], 'the document lock does not wait for paragraphs');
+});

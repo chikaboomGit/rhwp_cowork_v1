@@ -4,7 +4,7 @@
 import './cowork.css';
 import { documentPhrases, favoriteSymbols, phraseCorpus, type DocInfo, type ParaAddr, type SequencedBatch, type Step } from '../../protocol/src/index.ts';
 import { BusyDialog, installPasteProgress, showRemoteBusy } from './busy.ts';
-import { flush, installCapture, localBlob, setCaptureSuspended } from './capture.ts';
+import { beginEdit, flush, installCapture, localBlob, refusedCleanly, setCaptureSuspended } from './capture.ts';
 import { Gates } from './gates.ts';
 import { Autocomplete, DummyProvider, type CompletionProvider } from './autocomplete.ts';
 import { CLOSE_DOC_COMMAND, installHwpKeymap, setSuggestionKeys } from './hwp-keymap.ts';
@@ -22,7 +22,9 @@ import {
   dispatchCommand,
   documentMutations,
   documentTexts,
+  editorState,
   exportDocumentBytes,
+  lineSpacingAtCaret,
   addMenuCommand,
   addTopMenu,
   hideCommands,
@@ -48,6 +50,9 @@ import {
   textarea,
   toast,
   viewSpot,
+  restoreViewState,
+  viewState,
+  type ViewState,
 } from './rhwp-adapter.ts';
 import { CoworkSession, type EditorPort } from './session.ts';
 import { takeSessionKey } from './secure-channel.ts';
@@ -80,10 +85,13 @@ declare global {
 
 /** True once the shared document has been loaded at least once (recording starts then). */
 let started = false;
+/** The document is being loaded again (resync): where the user was, to go back there. */
+let cameFrom: ViewState | null = null;
 
 const port: EditorPort = {
   async loadDocument(bytes: Uint8Array, doc: DocInfo) {
     await studioReady;
+    if (started) cameFrom ??= viewState();
     setCaptureSuspended(true);
     try {
       // The shared name may be the host's .json save file; rhwp expects the real format's extension.
@@ -199,6 +207,10 @@ const autocomplete = new Autocomplete({
   },
   /** Tests: the caret's top in page pixels (moves when the lines above change height). */
   caretTop: () => caretScreenRect()?.top ?? null,
+  /** Tests: whether the studio accepts edits ('ready'). */
+  editorState: () => editorState(),
+  /** Tests: line spacing of the caret's paragraph. */
+  lineSpacing: () => lineSpacingAtCaret(),
   /** Tests: run an editor command as the menus and shortcuts do (true when it ran). */
   command: (id: string) => dispatchCommand(id),
   /** Tests: the document's named fields and their values ("양식 채우기"). */
@@ -272,6 +284,11 @@ installStudioHooks({
     }
     return gates.beforeCommand(id, rerun);
   },
+  beginEdit,
+  refusedCleanly,
+  retryRefused: (desc) => started && gates.retryRefused(desc),
+  // an edit failed half way (or the studio stopped after one): back to the host's document
+  onStuck: () => session.reload('편집이 끝까지 되지 않아 문서를 호스트에서 다시 불러왔습니다. 이어서 편집하세요.'),
   allowInternalClipboard: () => !started,
   allowDocumentOpen: (_name, ours) => ours || !started,
 });
@@ -444,14 +461,16 @@ async function boot(): Promise<void> {
   document.addEventListener(
     'keydown',
     (e) => {
-      if (!started || e.ctrlKey || e.altKey || e.metaKey || e.key.length !== 1) return;
+      if (!started || e.ctrlKey || e.altKey || e.metaKey || (e.key.length !== 1 && e.key !== 'Process')) return;
       if (e.target === textarea()) {
-        const why = gates.blockReason();
+        const why = gates.blockedTyping();
         if (why) toast(why);
       }
     },
     true,
   );
+  // whatever event was missed: input never stays closed without a reason
+  window.setInterval(updateInput, 1_000);
 
   onRelayout(() => {
     locks.schedule();
@@ -483,7 +502,10 @@ async function boot(): Promise<void> {
         const title = `${e.doc.name} — rhwp 공동편집`;
         document.title = title;
         window.rhwpCoworkShell?.setTitle?.(title);
+        if (cameFrom) restoreViewState(cameFrom);
+        cameFrom = null;
         gates.onCaretMove();
+        updateInput();
         panel.render();
         panel.loadAdmin(); // the host's 양식 menu needs it ("양식으로 저장…")
         // a session started from a form: the host fills its named fields once ("양식 채우기")
@@ -501,7 +523,12 @@ async function boot(): Promise<void> {
         strip.invalidate();
         break;
       case 'locks':
+        gates.onLocks();
         locks.schedule();
+        updateInput();
+        break;
+      case 'yield':
+        gates.onYield(e.kinds, e.toName);
         updateInput();
         break;
       case 'attribution':

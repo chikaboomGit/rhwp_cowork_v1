@@ -56,6 +56,23 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `rhwp-cowork-form` v1: HWPX base64 + size + SHA-256): the one JSON file written on purpose, unencrypted, so never for DRM
   sessions (`formsDir` not passed). Starting from a form works like "빈 문서로 시작" with the form's bytes. The relay offers
   its exe folder's `forms` to `--allow-hosts` only (`/relay/forms[/<id>]`, checked and rebuilt by `encodeForm`), download only.
+- Editing never stops for good (user report 2026-12-30, 0.9.6; docs/rhwp-internals.md 12-6). Alone (one connected person): no region /
+  range / document lock is asked for, the hub accepts class C without one (`mayEditAll`, 10 s grace after someone joins).
+  Every `lock` request is answered (`id`), ends after 10 s in the editor and is dropped with the connection or a resync
+  (`ClientSync.control(send, drop)`); all locks but the document lock expire when idle. Longest hold: a paragraph / table
+  somebody waits for (a refused `para` request stays as a want) changes hands after `maxHoldMs` (3 min; `rhwp-cowork.json`
+  `maxHoldMinutes`, 0 = no limit): `{t:'yield'}` to the holder, who sends their typing and unlocks; taken after `yieldMs`
+  (5 s) otherwise (`settleWants`). Nobody waiting: no limit. rhwp-studio blocks all editing after a failed edit it cannot
+  prove intact (`blockedSession`, `core/command-error.ts`): `installEditRecovery` (adapter) lifts that when nothing had changed
+  or its snapshot took it back, else `session.reload()` loads the document again and puts the caret back. A refused undo
+  keeps its history entry. New operations made of class C calls belong in `DOC_SNAPSHOTS` / `DOC_COMMANDS` / `HF_DOC_COMMANDS`
+  (`gates.ts`); one that is missing is refused once and run again with the document lock (`retryRefused`).
+- Shortcuts and dialog keys (user report 2026-12-30): shortcuts the Korean IME hides (key "Process", or a syllable being
+  composed) are sent again as ordinary keys after the syllable is committed (`shortcut-keys.ts`, `hwp-keymap.ts`); `format:*`
+  shortcuts also work in headers, footers, footnotes and F5 cell blocks. In a dialog a letter works without Alt where no
+  text can be typed, digits on a list or radio button go to its number field, and a dialog that opens takes the focus
+  (`installDialogFocus`; 문자표 keeps it in the document on purpose). Line spacing in points is pt x 200 in the document
+  (`LINE_SPACING_RAW_PER_PT`; rhwp's 문단 모양 wrote x 100), Alt+Shift+Z / A step it by 1 pt, percentages by 10 %.
 - Presenter mode (0.9.5, user decisions 2026-12-22, `presenter.ts`): a button above the [공동편집] chip. Anyone takes the
   presenter role (`present`), pressing again or leaving ends it (`hub.setPresenter`); the presenter's screen centre goes out
   as a `ViewSpot` (page index + position in the page at zoom 1; `viewSpot`/`scrollForSpot` in the adapter), at most every
@@ -204,7 +221,8 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   (`scripts/build-desktop.mjs`) and packaged as a portable exe: on Linux `scripts/build-exe.sh` (Docker `electronuserland/builder:wine`),
   on Windows `scripts/build-exe.ps1` (native, no Docker; Korean guide `docs/윈도우-빌드.md`).
 - `tests/unit/` — `node --test`; `tests/unit/sim.test.ts` is the randomised convergence simulation.
-- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful] [--blank] [--relay]` (needs the client build;
+- `tests/e2e/coedit.e2e.ts` — real browsers against a real host: `node tests/e2e/coedit.e2e.ts [--headful] [--blank] [--relay] [--locks]` (needs the client build;
+  `--locks` runs only the checks of locks, recovery, shortcuts and dialog keys in 20 s; the four runs are independent, start them together;
   Chrome from `$CHROME` or `.tools/browsers/chrome-headless-shell`; puppeteer-core from rhwp-studio's node_modules). Run it after
   any change to capture, catalog, gates, remote apply or the adapter; failures leave screenshots and print each client's state.
 - `docs/사용설명서.md` — Korean end-user manual; keep it in sync with UI texts and behaviour.

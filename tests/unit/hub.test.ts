@@ -657,3 +657,168 @@ test('presenter mode: anyone takes it, the view goes to the others, it ends by p
     s.cleanup();
   }
 });
+
+// ------------------------------------------------ no lock without an end (0.9.6)
+
+const para = (i: number) => ({ t: 'para', addr: bodyAddr(0, i) }) as const;
+
+test('longest hold: a paragraph somebody waits for is handed over after 3 minutes, without losing typing', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_000_000 });
+  const s = setup({ maxHoldMs: 180_000, yieldMs: 5_000, idleLockMs: 60_000 });
+  try {
+    const kim = s.join('김민수');
+    const doc = FakeDoc.create(['hello', 'world']);
+    s.lock(kim, para(0));
+    /** kim keeps typing, so the paragraph never becomes idle. */
+    const typeFor = (ms: number) => {
+      for (let i = 0; i < ms; i += 10_000) {
+        t.mock.timers.tick(10_000);
+        s.op(kim, s.hub.seq, [capInsert(doc, bodyAddr(0, 0), 0, 'a')]);
+      }
+    };
+    typeFor(300_000);
+    assert.equal(kim.c.last('yield'), undefined, 'nobody waits: no limit');
+    assert.equal(kim.c.last('reject'), undefined);
+
+    // a second person: held for long already, so kim is asked at once and the answer waits for it
+    s.send(s.host, { t: 'lock', target: para(0), seq: s.hub.seq, id: 7 });
+    assert.deepEqual(kim.c.last('yield'), { t: 'yield', kinds: ['para'], toName: '호스트' });
+    assert.equal(s.host.c.last('lockResult'), undefined);
+    s.op(kim, s.hub.seq, [capInsert(doc, bodyAddr(0, 0), 0, 'b')]); // what was typed still goes in
+    assert.equal(kim.c.last('reject'), undefined);
+    s.send(kim, { t: 'unlock', kind: 'para' });
+    assert.deepEqual({ ok: s.host.c.last('lockResult')!.ok, id: s.host.c.last('lockResult')!.id }, { ok: true, id: 7 });
+    assert.equal(s.hub.lockList()[0]!.owner, s.host.p.id);
+
+    // kim asks in turn: told no first, then handed over when the limit is reached
+    s.send(kim, { t: 'lock', target: para(0), seq: s.hub.seq, id: 8 });
+    assert.deepEqual({ ok: kim.c.last('lockResult')!.ok, holder: kim.c.last('lockResult')!.holder }, { ok: false, holder: s.host.p.id });
+    for (let i = 0; i < 18; i++) {
+      assert.equal(s.host.c.last('yield'), undefined);
+      s.op(s.host, s.hub.seq, [capInsert(doc, bodyAddr(0, 0), 0, 'c')]);
+      t.mock.timers.tick(10_000);
+    }
+    assert.deepEqual(s.host.c.last('yield'), { t: 'yield', kinds: ['para'], toName: '김민수' });
+    // the host's editor does not answer: taken after yieldMs, and its typing is refused from then on
+    t.mock.timers.tick(6_000);
+    assert.equal(s.hub.lockList()[0]!.owner, kim.p.id);
+    assert.match(kim.c.last('notice')!.text, /이제 편집할 수 있습니다/);
+    s.op(s.host, s.hub.seq, [capInsert(doc, bodyAddr(0, 0), 0, 'd')]);
+    assert.equal(s.host.c.last('reject')!.reason, 'locked');
+    // handed over but not used: free again soon
+    t.mock.timers.tick(20_000);
+    assert.equal(s.hub.lockList().length, 0);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('waiting for a paragraph ends when it is free, when the waiter goes elsewhere, and follows the document', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const lee = s.join('이영희');
+    const doc = FakeDoc.create(['one', 'two', 'three']);
+    s.lock(kim, para(2));
+    s.lock(s.host, para(2));
+    s.lock(lee, para(2));
+    assert.equal(lee.c.last('lockResult')!.ok, false);
+    s.lock(lee, para(1)); // lee no longer waits
+    s.lock(lee, para(0));
+    s.op(lee, 0, [capSplit(doc, bodyAddr(0, 0), 1)]); // paragraph 2 is number 3 now
+    s.send(kim, { t: 'unlock', kind: 'para' });
+    const held = s.hub.lockList().find((e) => e.owner === s.host.p.id)!;
+    assert.deepEqual(held.target, para(3));
+    // the holder just disappears
+    s.lock(kim, para(3));
+    s.hub.detach(s.host.p.id, s.host.c);
+    assert.deepEqual(s.hub.lockList().find((e) => e.owner === kim.p.id)!.target, para(3));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('every lock request and unlock is answered', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const answers = () => kim.c.all('lockResult').map((m) => [m.id, m.ok]);
+    s.send(kim, { t: 'lock', target: { t: 'para', addr: { sec: -1, path: [], para: 0 } }, seq: 0, id: 1 });
+    s.send(kim, { t: 'lock', target: para(0), seq: 99, id: 2 }); // a sequence that does not exist (yet)
+    s.lock(s.host, { t: 'region', anchor: bodyAddr(0, 1), ctrl: 0 });
+    s.send(kim, { t: 'lock', target: { t: 'doc' }, seq: 0, id: 3 });
+    assert.deepEqual(answers(), [[1, false], [2, false], [3, false]]);
+    s.send(s.host, { t: 'unlock', kind: 'region' });
+    // asked twice while the others are being frozen: both get an answer, the last one the lock
+    s.send(kim, { t: 'lock', target: { t: 'doc' }, seq: 0, id: 4 });
+    s.send(kim, { t: 'lock', target: { t: 'doc' }, seq: 0, id: 5 });
+    s.send(s.host, { t: 'frozen' });
+    assert.deepEqual(answers().slice(3), [[4, false], [5, true]]);
+    s.send(kim, { t: 'unlock', kind: 'doc' });
+    // nothing held any more: the editor still gets the list it waits for
+    const lists = kim.c.all('locks').length;
+    s.send(kim, { t: 'unlock', kind: 'para' });
+    assert.equal(kim.c.all('locks').length, lists + 1);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('alone, document-wide edits need no lock; with others they do', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_000_000 });
+  const s = setup();
+  try {
+    const doc = FakeDoc.create(['hello']);
+    const edit = () => s.op(s.host, s.hub.seq, [capInsert(doc, bodyAddr(0, 0), 0, 'x')], 'C');
+    edit();
+    assert.equal(s.host.c.last('ack')!.seq, 1);
+    const kim = s.join('김민수');
+    edit(); // was on its way when kim joined
+    assert.equal(s.host.c.last('ack')!.seq, 2);
+    s.op(kim, 2, [capInsert(doc, bodyAddr(0, 0), 0, 'y')], 'C');
+    assert.equal(kim.c.last('reject')!.reason, 'locked');
+    t.mock.timers.tick(11_000);
+    edit();
+    assert.equal(s.host.c.last('reject')!.reason, 'locked');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('joining during a document lock: the welcome says so; the end reaches everyone', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    s.lock(kim, { t: 'doc' });
+    s.send(s.host, { t: 'frozen' });
+    const lee = s.join('이영희');
+    assert.deepEqual(lee.c.last('welcome')!.freeze, { holder: kim.p.id, holderName: '김민수' });
+    // the holder opens the document in another window: the old window's lock ends
+    const again = s.connect(kim.p);
+    assert.equal(again.c.last('welcome')!.freeze, undefined);
+    assert.ok(lee.c.last('unfreeze'));
+    assert.equal(s.hub.lockList().length, 0);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('an edit is acknowledged even when the session folder cannot be written', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const doc = FakeDoc.create(['hello']);
+    const store = (s.hub as unknown as { store: { appendLog: () => void } }).store;
+    store.appendLog = () => {
+      throw new Error('ENOSPC');
+    };
+    s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'x')]);
+    s.op(kim, 1, [capInsert(doc, bodyAddr(0, 0), 0, 'y')]);
+    assert.equal(kim.c.last('ack')!.seq, 2);
+    assert.equal(s.host.c.last('op')!.entry.seq, 2);
+    assert.equal(s.host.c.all('notice').length, 1, 'the host hears about it once');
+    assert.equal(kim.c.last('notice'), undefined);
+  } finally {
+    s.cleanup();
+  }
+});

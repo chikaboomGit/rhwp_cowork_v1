@@ -62,6 +62,8 @@ export type SessionEvent =
   | { t: 'attribution' }
   | { t: 'freeze'; holderName: string }
   | { t: 'unfreeze' }
+  /** I held these locks for the longest time allowed and `toName` waits: send typing, then release them. */
+  | { t: 'yield'; kinds: Array<LockTarget['t']>; toName: string }
   | { t: 'notice'; level: 'info' | 'warn' | 'error'; text: string }
   /** A large remote edit (e.g. a long paste) is about to be applied / has been applied. */
   | { t: 'remoteBusy'; phase: 'start' | 'end'; author: string; bytes: number }
@@ -103,12 +105,36 @@ interface PendingCompletion {
 /** Remote edits larger than this (message length) are announced before the synchronous apply. */
 const BIG_REMOTE = 200_000;
 
-const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+/** After the next paint; a hidden window paints nothing, so not later than 250 ms. */
+const nextFrame = () =>
+  new Promise<void>((r) => {
+    const t = setTimeout(r, 250);
+    requestAnimationFrame(() => setTimeout(() => (clearTimeout(t), r()), 0));
+  });
 
 interface PendingLock {
+  id: number;
   target: LockTarget;
-  resolve: (r: { ok: boolean; holder?: string }) => void;
+  resolve: (r: LockAnswer) => void;
 }
+
+export interface LockAnswer {
+  ok: boolean;
+  holder?: string;
+  /** No answer came in time. */
+  timedOut?: boolean;
+}
+
+/** A lock request without an answer ends after this long (the hub freezes the others for at most 3 s). */
+const LOCK_TIMEOUT_MS = 10_000;
+/** Nothing heard from the host for this long: ask, ... */
+const SILENT_MS = 40_000;
+/** ... and without any answer for this long the connection is dead (Windows can take minutes to notice). */
+const PROBE_MS = 15_000;
+/** A sent edit without an answer, or a resync without a document, for this long: start over. */
+const NO_ANSWER_MS = 60_000;
+/** A document that cannot be loaded is asked for again this many times. */
+const MAX_LOAD_FAILURES = 3;
 
 export class CoworkSession {
   you: UserInfo | null = null;
@@ -122,7 +148,7 @@ export class CoworkSession {
   private serverLocks: LockEntry[] = [];
   sync: ClientSync | null = null;
   frozenBy: string | null = null;
-  settings = { idleLockMs: 60_000 };
+  settings: { idleLockMs: number; maxHoldMs?: number } = { idleLockMs: 60_000 };
   /** Presenter mode: user id of the presenter, null when nobody presents (or offline). */
   presenter: string | null = null;
 
@@ -135,6 +161,15 @@ export class CoworkSession {
   private blobs = new Map<string, Uint8Array>();
   private welcome: Extract<ServerMsg, { t: 'welcome' }> | null = null;
   private lockQueue: PendingLock[] = [];
+  private lockSeq = 0;
+  /** Locks given back that the host's list still shows: no longer ours to edit under. */
+  private givenBack = new Set<LockTarget['t']>();
+  private heardAt = 0;
+  private probedAt = 0;
+  /** When the edit on its way was sent / the document was asked for again (0: not waiting). */
+  private sentAt = 0;
+  private resyncAt = 0;
+  private loadFailures = 0;
   private retry = 0;
   private stopped = false;
   private loading = false;
@@ -296,6 +331,8 @@ export class CoworkSession {
     };
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
+      this.heardAt = Date.now();
+      this.probedAt = 0;
       if (!this.channel) {
         const serverNonce = typeof ev.data === 'string' ? parseHello(ev.data) : null;
         if (!serverNonce) {
@@ -323,7 +360,11 @@ export class CoworkSession {
       if (this.ws !== ws) return;
       this.ws = null;
       this.channel = null;
-      this.sync = null;
+      this.probedAt = 0;
+      this.resyncAt = 0;
+      this.welcome = null;
+      this.backlog = [];
+      this.loseSync();
       this.dropCompletion(false);
       if (this.presenter) {
         this.presenter = null;
@@ -351,7 +392,83 @@ export class CoworkSession {
     if (!this.timers.length) {
       this.timers.push(window.setInterval(() => this.send({ t: 'ping' }), 20_000));
       this.timers.push(window.setInterval(() => void this.sendDigest(), 30_000));
+      this.timers.push(window.setInterval(() => this.watch(), 5_000));
     }
+  }
+
+  /**
+   * Nothing may stay stuck: a connection that died without closing, an edit the host never answers
+   * (every later edit and lock request waits behind it) and a resync without a document all end here.
+   */
+  private watch(): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.channel || this.stopped) return;
+    const now = Date.now();
+    if (this.probedAt) {
+      if (now - this.probedAt < PROBE_MS) return;
+      // the page itself may have been busy: messages that arrived meanwhile are delivered first
+      const probed = this.probedAt;
+      window.setTimeout(() => {
+        if (this.ws === ws && this.probedAt === probed) this.abandon(ws, 'no answer from the host');
+      }, 1_000);
+      return;
+    }
+    if (now - this.heardAt > SILENT_MS) {
+      this.probedAt = now;
+      this.send({ t: 'ping' });
+      return;
+    }
+    if (this.loading || ws.bufferedAmount > 0) return;
+    if (this.sync?.sending && this.sentAt && now - this.sentAt > NO_ANSWER_MS) {
+      console.warn('[cowork] an edit was never answered');
+      this.sentAt = 0;
+      this.askAgain('편집이 전달되지 않아 문서를 다시 동기화합니다.');
+    } else if (!this.sync && this.resyncAt && now - this.resyncAt > NO_ANSWER_MS) {
+      this.abandon(ws, 'no document after a resync');
+    }
+  }
+
+  /** Treat a connection as closed now (close() alone waits for the other side) and connect again. */
+  private abandon(ws: WebSocket, why: string): void {
+    if (this.ws !== ws) return;
+    console.warn('[cowork] reconnecting:', why);
+    const closed = ws.onclose as ((ev: { code: number }) => void) | null;
+    ws.close();
+    closed?.({ code: 1006 });
+  }
+
+  /** The document in this window is no longer in step with the host's: requests waiting on it end. */
+  private loseSync(): void {
+    const sync = this.sync;
+    this.sync = null;
+    this.sentAt = 0;
+    sync?.close();
+    this.givenBack.clear();
+    for (const q of this.lockQueue.splice(0)) q.resolve({ ok: false });
+  }
+
+  /** Load the shared document again from the host. */
+  private askAgain(text: string, level: 'info' | 'warn' = 'warn'): void {
+    this.emit({ t: 'notice', level, text });
+    this.loseSync();
+    this.resyncAt = Date.now();
+    this.send({ t: 'resync' });
+    this.emit({ t: 'locks' }); // input stops until the document is back
+  }
+
+  /** Load the shared document again once my edits so far arrived (after `maxWaitMs` at the latest). */
+  reload(text: string, maxWaitMs = 5_000): void {
+    const sync = this.sync;
+    if (!sync) return; // not connected, or being loaded again already
+    let done = false;
+    const go = () => {
+      if (done || this.sync !== sync) return;
+      done = true;
+      this.askAgain(text, 'info');
+    };
+    window.setTimeout(go, maxWaitMs);
+    // (not from inside the acknowledgement being handled)
+    sync.control(() => window.setTimeout(go, 0));
   }
 
   private send(msg: ClientMsg): void {
@@ -400,12 +517,17 @@ export class CoworkSession {
       if (this.sync) this.handle(msg);
     } finally {
       this.emit({ t: 'remoteBusy', phase: 'end', author, bytes });
-      this.loading = false;
-      const queued = this.backlog.splice(0);
-      for (const d of queued) {
-        if (this.loading) this.backlog.push(d); // another large edit started: keep the order
-        else this.receive(d);
-      }
+      this.drainBacklog();
+    }
+  }
+
+  /** Messages that arrived while a document or a large edit was being loaded, in their order. */
+  private drainBacklog(): void {
+    this.loading = false;
+    const queued = this.backlog.splice(0);
+    for (const d of queued) {
+      if (this.loading) this.backlog.push(d); // one of them started loading again: the rest waits
+      else this.receive(d);
     }
   }
 
@@ -422,6 +544,7 @@ export class CoworkSession {
   private async start(w: Extract<ServerMsg, { t: 'welcome' }>, base: Uint8Array): Promise<void> {
     this.welcome = null;
     this.loading = true;
+    const ws = this.ws;
     try {
       this.you = w.you;
       this.doc = w.doc;
@@ -429,7 +552,9 @@ export class CoworkSession {
       this.checkpoints = w.checkpoints;
       this.settings = w.settings;
       this.serverLocks = w.locks;
+      this.loseSync();
       await this.port.loadDocument(base, w.doc);
+      if (this.ws !== ws) return; // the connection ended meanwhile: the next one brings the document again
       this.port.replay(w.log);
       this.sync = new ClientSync(w.you.id, w.seq, AttributionLayer.fromJSON(w.attribution), {
         send: (baseSeq, batch) => this.sendBatch(baseSeq, batch),
@@ -439,16 +564,12 @@ export class CoworkSession {
           } catch (err) {
             // the local document is now in an unknown state: reload it from the server
             console.error('[cowork] remote apply failed', err);
-            this.emit({ t: 'notice', level: 'warn', text: '다른 사용자의 편집을 반영하지 못해 문서를 다시 동기화합니다.' });
-            this.sync = null;
-            this.send({ t: 'resync' });
+            this.askAgain('다른 사용자의 편집을 반영하지 못해 문서를 다시 동기화합니다.');
           }
         },
         resync: (reason) => {
           console.warn('[cowork] resync:', reason);
-          this.emit({ t: 'notice', level: 'warn', text: '동기화를 복구합니다. 잠시 기다려 주세요.' });
-          this.sync = null;
-          this.send({ t: 'resync' });
+          this.askAgain('동기화를 복구합니다. 잠시 기다려 주세요.');
         },
         onConfirmed: (steps) => {
           this.serverLocks = mapLockEntries(this.serverLocks, deltasOfSteps(steps));
@@ -461,9 +582,11 @@ export class CoworkSession {
           return () => window.clearTimeout(t);
         },
       });
-      // lock requests made before a resync are void
-      for (const q of this.lockQueue.splice(0)) q.resolve({ ok: false });
+      this.resyncAt = 0;
+      this.loadFailures = 0;
+      this.frozenBy = w.freeze?.holder ?? null;
       this.emit({ t: 'status', state: 'online' });
+      this.emit(w.freeze ? { t: 'freeze', holderName: w.freeze.holderName } : { t: 'unfreeze' });
       this.emit({ t: 'ready', you: w.you, doc: w.doc });
       this.emit({ t: 'users' });
       this.emit({ t: 'locks' });
@@ -472,10 +595,10 @@ export class CoworkSession {
     } catch (err) {
       console.error('[cowork] load failed', err);
       this.emit({ t: 'notice', level: 'error', text: `문서를 불러오지 못했습니다: ${(err as Error).message}` });
+      // without a document nothing can be edited: ask for it again (a new connection), a few times
+      if (++this.loadFailures < MAX_LOAD_FAILURES) window.setTimeout(() => this.ws && !this.sync && this.abandon(this.ws, 'load failed'), 1_000);
     } finally {
-      this.loading = false;
-      const queued = this.backlog.splice(0);
-      for (const d of queued) this.receive(d);
+      this.drainBacklog();
     }
   }
 
@@ -484,6 +607,7 @@ export class CoworkSession {
       const bytes = this.blob(id);
       if (bytes) this.sendFrame(encodeFrame({ kind: 'blob', id }, bytes));
     }
+    this.sentAt = Date.now();
     this.send({ t: 'op', baseSeq, batch });
   }
 
@@ -501,13 +625,23 @@ export class CoworkSession {
         return;
       case 'locks':
         this.serverLocks = msg.list;
+        for (const k of [...this.givenBack]) if (!msg.list.some((e) => e.owner === this.you?.id && e.target.t === k)) this.givenBack.delete(k);
         this.emit({ t: 'locks' });
         return;
       case 'lockResult': {
-        const i = this.lockQueue.findIndex((q) => q.target.t === msg.target.t);
+        if (msg.ok && this.you) {
+          // ours from now on (the list with it comes right after)
+          const me = this.you.id;
+          this.givenBack.delete(msg.target.t);
+          this.serverLocks = [...this.serverLocks.filter((e) => !(e.owner === me && e.target.t === msg.target.t)), { owner: me, target: msg.target, active: Date.now() }];
+        }
+        const i = this.lockQueue.findIndex((q) => (msg.id === undefined ? q.target.t === msg.target.t : q.id === msg.id));
         if (i >= 0) this.lockQueue.splice(i, 1)[0]!.resolve({ ok: msg.ok, holder: msg.holder });
         return;
       }
+      case 'yield':
+        if (Array.isArray(msg.kinds)) this.emit({ t: 'yield', kinds: msg.kinds, toName: String(msg.toName ?? '') });
+        return;
       case 'users':
         this.users = msg.list;
         this.emit({ t: 'users' });
@@ -543,9 +677,7 @@ export class CoworkSession {
         });
         return;
       case 'desync':
-        this.emit({ t: 'notice', level: 'warn', text: '문서 불일치가 감지되어 다시 동기화합니다.' });
-        this.sync = null;
-        this.send({ t: 'resync' });
+        this.askAgain('문서 불일치가 감지되어 다시 동기화합니다.');
         return;
       case 'notice':
         this.emit({ t: 'notice', level: msg.level, text: msg.text });
@@ -643,32 +775,58 @@ export class CoworkSession {
   /**
    * Ask for a lock. The target is evaluated when the request is actually sent —
    * after every local edit is acknowledged — so it is in the coordinates the
-   * server maps from (a function lets the caller read the caret at that moment).
+   * server maps from (a function lets the caller read the caret at that moment). The promise always
+   * ends: with the host's answer, when the connection or the document is lost, or after 10 s.
    */
-  requestLock(target: LockTarget | (() => LockTarget | null)): Promise<{ ok: boolean; holder?: string }> {
+  requestLock(target: LockTarget | (() => LockTarget | null)): Promise<LockAnswer> {
     const sync = this.sync;
     if (!sync) return Promise.resolve({ ok: false });
-    return new Promise((resolve) => {
-      sync.control((seq) => {
-        const t = typeof target === 'function' ? target() : target;
-        if (!t || this.sync !== sync) {
-          resolve({ ok: false });
-          return;
-        }
-        this.lockQueue.push({ target: t, resolve });
-        this.send({ t: 'lock', target: t, seq });
-      });
+    return new Promise((done) => {
+      const id = ++this.lockSeq;
+      let ended = false;
+      const resolve = (r: LockAnswer) => {
+        if (ended) return;
+        ended = true;
+        window.clearTimeout(timer);
+        done(r);
+      };
+      const timer = window.setTimeout(() => {
+        this.lockQueue = this.lockQueue.filter((q) => q.id !== id);
+        console.warn('[cowork] a lock request was not answered');
+        resolve({ ok: false, timedOut: true });
+      }, LOCK_TIMEOUT_MS);
+      sync.control(
+        (seq) => {
+          const t = ended ? null : typeof target === 'function' ? target() : target;
+          if (!t || this.sync !== sync) {
+            resolve({ ok: false });
+            return;
+          }
+          this.lockQueue.push({ id, target: t, resolve });
+          this.send({ t: 'lock', target: t, seq, id });
+        },
+        () => resolve({ ok: false }),
+      );
     });
   }
 
-  /** My own lock of a kind (local coordinates). */
+  /** My own lock of a kind (local coordinates); one being given back does not count. */
   myLock(kind: LockTarget['t']): LockEntry | undefined {
+    if (this.givenBack.has(kind)) return undefined;
     const me = this.you?.id;
     return this.locks().find((e) => e.owner === me && e.target.t === kind);
   }
 
-  release(kind?: LockTarget['t']): void {
-    this.sync?.control(() => this.send({ t: 'unlock', ...(kind ? { kind } : {}) }));
+  release(kind: LockTarget['t']): void {
+    if (!this.sync) return;
+    this.givenBack.add(kind);
+    this.sync.control(() => this.send({ t: 'unlock', kind }));
+  }
+
+  /** Nobody else is connected: nobody to keep out, so no lock is needed for anything. */
+  alone(): boolean {
+    const me = this.you?.id;
+    return this.sync !== null && !this.users.some((u) => u.connected && u.id !== me);
   }
 
   checkpoint(memo?: string): void {

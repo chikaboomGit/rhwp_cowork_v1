@@ -9,6 +9,7 @@ import { HwpDocument } from '@wasm/rhwp.js';
 import { WasmBridge } from '@/core/wasm-bridge';
 import { EventBus } from '@/core/event-bus';
 import { InputHandler } from '@/engine/input-handler';
+import { CommandHistory } from '@/engine/history';
 import { CommandDispatcher } from '@/command/dispatcher';
 import { CanvasView } from '@/view/canvas-view';
 import { AutosaveManager } from '@/recovery/autosave-manager';
@@ -16,6 +17,8 @@ import { LocalFontsModal } from '@/ui/local-fonts-modal';
 import { ModalDialog } from '@/ui/dialog';
 import { MemoDialog } from '@/ui/memo-dialog';
 import { CharShapeDialog } from '@/ui/char-shape-dialog';
+import { ParaShapeDialog } from '@/ui/para-shape-dialog';
+import { CellSplitDialog } from '@/ui/cell-split-dialog';
 import { SymbolsDialog } from '@/ui/symbols-dialog';
 import { FieldInsertDialog } from '@/ui/field-insert-dialog';
 import { FieldEditDialog } from '@/ui/field-edit-dialog';
@@ -33,6 +36,7 @@ import {
 import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
 import { cellPathForEdit } from '@/engine/command';
+import { defaultShortcuts, matchShortcut } from '@/command/shortcut-map';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   bodyAddr,
@@ -63,6 +67,14 @@ export interface StudioHooks {
   afterOperation(desc: OperationDescriptor): void;
   /** Before a menu / toolbar / shortcut command. Return false to hold it. */
   beforeCommand(id: string, rerun: () => void): boolean;
+  /** An edit, undo or redo is tried now ... */
+  beginEdit(): void;
+  /** ... and was refused by us before it changed the document. */
+  refusedCleanly(): boolean;
+  /** The refused operation only lacked a wider lock: true = run it again (its lock is asked for then). */
+  retryRefused(desc: OperationDescriptor): boolean;
+  /** An edit failed half way, or the studio stopped accepting edits: the document must be loaded again. */
+  onStuck(operation: string): void;
   /** Internal clipboard: false in co-editing (paste goes through portable HTML). */
   allowInternalClipboard(): boolean;
   /** Opening another document (drop, file input, recent list, autosave recovery) replaces the shared one. */
@@ -418,6 +430,9 @@ export function installStudioHooks(hooks: StudioHooks): void {
     return origAdjustRatio.call(this, delta);
   };
 
+  installEditRecovery(hooks);
+  installDialogFocus();
+
   const origExec = I.executeOperation;
   I.executeOperation = function (this: Any, desc: OperationDescriptor) {
     if (this !== studio?.ih) return origExec.call(this, desc);
@@ -425,6 +440,12 @@ export function installStudioHooks(hooks: StudioHooks): void {
     opDepth++;
     try {
       return origExec.call(this, desc);
+    } catch (err) {
+      if (opDepth > 1 || !hooks.retryRefused(desc)) throw err;
+      // held like an operation whose lock is still asked for: it runs again once the studio is ready
+      const again = () => window.setTimeout(() => this.executeOperation(desc), 0);
+      void Promise.resolve((err as Any)?.report).then(again, again);
+      return undefined;
     } finally {
       opDepth--;
       if (opDepth === 0) hooks.afterOperation(desc);
@@ -438,6 +459,7 @@ export function installStudioHooks(hooks: StudioHooks): void {
       return { ok: false, reason: 'cowork-lock-pending' };
     }
     if (this === studio?.dispatcher && id === 'format:char-shape' && charShapeWithoutBlock()) return { ok: true };
+    if (this === studio?.dispatcher && LINE_SPACING_STEPS[id] && stepFixedLineSpacing(LINE_SPACING_STEPS[id])) return { ok: true };
     return origDispatch.call(this, id, params);
   };
 
@@ -466,11 +488,105 @@ export function installStudioHooks(hooks: StudioHooks): void {
     keepCharShapeValues(this);
   };
 
+  // 문단 모양 (Alt+T): 고정 값 / 여백만 지정 / 최소 were applied as half of what was typed (20 pt became 10 pt):
+  // rhwp's dialog writes the line spacing as pt x 100, the document keeps pt x 200 (as for the margins).
+  const PS = ParaShapeDialog.prototype as Any;
+  const origCollect = PS.collectMods;
+  PS.collectMods = function (this: Any, ...args: unknown[]) {
+    const mods = origCollect.apply(this, args);
+    const type = this.lineSpacingTypeSelect?.value;
+    if (!type || (mods.lineSpacing === undefined && mods.lineSpacingType === undefined)) return mods;
+    const typed = Number.parseFloat(this.lineSpacingInput.value);
+    if (type !== 'Percent') mods.lineSpacing = Math.round(Math.min(9999, Math.max(0, typed || 0)) * LINE_SPACING_RAW_PER_PT);
+    else if (mods.lineSpacing === undefined) mods.lineSpacing = Math.round(typed) || 160; // the same number in another unit
+    return mods;
+  };
+
   const H = HwpDocument.prototype as Any;
   const origHasClip = H.hasInternalClipboard;
   if (typeof origHasClip === 'function') {
     H.hasInternalClipboard = function (this: Any, ...args: unknown[]) {
       return hooks.allowInternalClipboard() ? origHasClip.apply(this, args) : false;
+    };
+  }
+}
+
+/**
+ * rhwp-studio stops accepting edits for good when one fails and it cannot prove the document intact
+ * ("편집 상태를 확인할 수 없습니다. 문서를 다시 열어 주세요.", core/command-error.ts): every later key, Enter and undo then
+ * does nothing, without a word. In a shared document a refused edit is ordinary (someone else's
+ * paragraph, a missing document lock), so (user report 2026-12-30: "혼자 편집하는데 더 이상 편집이 안 됨"):
+ *  - refused before anything changed, or taken back by its own snapshot: the stop is lifted at once;
+ *  - anything else: hooks.onStuck loads the document again from the host, which starts a new session there.
+ * A refused undo / redo also keeps its history entry (upstream drops it).
+ */
+function installEditRecovery(hooks: StudioHooks): void {
+  const I = InputHandler.prototype as Any;
+  let depth = 0;
+  /** The failure being reported was handled here: the studio's own notice would only confuse. */
+  let quiet = false;
+
+  const origConfigure = I.configureCommandErrors;
+  I.configureCommandErrors = function (this: Any, options: Any) {
+    return origConfigure.call(this, {
+      ...options,
+      publish: (payload: Any) => {
+        if (payload?.recovery === 'succeeded' && !quiet) return options.publish(payload);
+        console.warn(`[cowork] edit not done: ${payload?.operation} (${payload?.code})`);
+      },
+    });
+  };
+
+  const origBoundary = I.withCommandErrorBoundary;
+  I.withCommandErrorBoundary = function (this: Any, operation: string, run: () => void) {
+    if (this !== studio?.ih || depth > 0) return origBoundary.call(this, operation, run);
+    depth++;
+    hooks.beginEdit();
+    if (this.history) this.history.lastFailureRecovery = 'unknown';
+    try {
+      return origBoundary.call(this, operation, run);
+    } catch (err) {
+      const report = (err as Any)?.report as Promise<Any> | undefined;
+      const trap = (err as Any)?.cause instanceof WebAssembly.RuntimeError;
+      const back = this.history?.lastFailureRecovery;
+      const intact = !trap && (hooks.refusedCleanly() || back === 'rejected' || back === 'restored');
+      quiet = hooks.refusedCleanly();
+      void report?.then((r) => {
+        quiet = false;
+        if (r.recovery === 'succeeded') return;
+        const errors = this.commandErrors as Any;
+        if (intact && errors) {
+          if (errors.blockedSession === r.documentSessionId) errors.blockedSession = null;
+        } else hooks.onStuck(operation);
+      });
+      throw err;
+    } finally {
+      depth--;
+    }
+  };
+
+  const H = CommandHistory.prototype as Any;
+  for (const [name, stack] of [['undo', 'undoStack'], ['redo', 'redoStack']] as const) {
+    const orig = H[name];
+    H[name] = function (this: Any, wasm: Any) {
+      const top = this[stack]?.[this[stack].length - 1];
+      if (!top || this !== studio?.ih.history) return orig.call(this, wasm);
+      // upstream frees a failed entry's resources right away: wait until it is clear that it goes
+      let freed = false;
+      const own = typeof top.discard === 'function';
+      if (own) top.discard = () => (freed = true);
+      try {
+        return orig.call(this, wasm);
+      } catch (err) {
+        if (hooks.refusedCleanly()) {
+          freed = false;
+          if (this[stack][this[stack].length - 1] !== top) this[stack].push(top);
+        }
+        throw err;
+      } finally {
+        if (own) delete top.discard;
+        if (freed) top.discard(wasm);
+      }
     };
   }
 }
@@ -498,6 +614,45 @@ function charShapeWithoutBlock(): boolean {
   dialog.onClose = () => ih.focus();
   dialog.show({ ...ih.getCharProperties(), ...ih.getPendingCharShape?.() });
   return true;
+}
+
+/** Alt+Shift+Z / Alt+Shift+A (줄 간격 늘리기 / 줄이기). */
+const LINE_SPACING_STEPS: Record<string, number> = { 'format:line-spacing-increase': 1, 'format:line-spacing-decrease': -1 };
+/** Line spacing in points (고정 값 ...) as the document keeps it. */
+const LINE_SPACING_RAW_PER_PT = 200;
+
+/**
+ * One step of line spacing where it is not a percentage: rhwp's commands took the points for a percentage
+ * (20 pt became 23 %, the lines fell onto each other). The kind stays and the value changes by 1 pt.
+ * False = a percentage: rhwp's own command (10 % a step).
+ */
+function stepFixedLineSpacing(dir: number): boolean {
+  const ih = studio?.ih;
+  const p = ih?.getParaProperties?.();
+  const type = p?.lineSpacingType;
+  if (!type || type === 'Percent') return false;
+  const pt = (Number(p.lineSpacing ?? 0) * 72) / 96; // getParaProperties gives px at 96 dpi
+  const next = Math.max(type === 'SpaceOnly' ? 0 : 1, Math.round(pt * 10) / 10 + dir);
+  ih.applyParaFormat({ lineSpacing: Math.round(next * LINE_SPACING_RAW_PER_PT), lineSpacingType: type });
+  return true;
+}
+
+/**
+ * The studio's command for a shortcut, by physical key (`key`: the key's own character); null = none.
+ * The studio itself compares the typed character, which is a jamo or "Process" with the Korean IME.
+ */
+export function shortcutCommand(e: KeyboardEvent, key: string): string | null {
+  return matchShortcut({ key, code: e.code, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey, altKey: e.altKey } as KeyboardEvent, defaultShortcuts);
+}
+
+/**
+ * Header / footer / footnote editing passes only undo, redo, goto and select all, and an F5 cell block is
+ * given up before any shortcut runs, though the format commands work in all of them (from the toolbar).
+ */
+export function formatShortcutsHeldBack(): boolean {
+  const cur = studio?.ih.cursor as Any;
+  if (!cur || cur.isProtectedCellSelectionMode?.()) return false;
+  return Boolean(cur.isInHeaderFooter?.() || cur.isInFootnote?.() || cur.isInCellSelectionMode?.());
 }
 
 export function inOperation(): boolean {
@@ -587,6 +742,84 @@ export function historyTopType(which: 'undo' | 'redo'): string | null {
   const h = studio?.ih.history as Any;
   const top = which === 'undo' ? h?.peekUndoTop?.() : h?.peekRedoTop?.();
   return top ? String(top.type ?? '') : null;
+}
+
+/**
+ * The command undo (or redo) would run next puts back whole paragraphs kept as a fragment (undo of
+ * overtyping in 수정 mode, of characters deleted in a hyperlink or at a memo): a document-wide edit,
+ * unlike the other undos of typing.
+ */
+export function historyTopRestoresParagraphs(which: 'undo' | 'redo'): boolean {
+  const h = studio?.ih.history as Any;
+  const top = which === 'undo' ? h?.peekUndoTop?.() : h?.peekRedoTop?.();
+  return which === 'undo' && Boolean(top && ((top.fragmentIds?.length ?? 0) > 0 || (top.fragmentId ?? null) !== null));
+}
+
+/** 'ready', or 'blocked' / 'recovering' while the studio accepts no edits (installEditRecovery). */
+export function editorState(): string {
+  return String(studio?.ih.getCommandErrorState?.()?.status ?? 'ready');
+}
+
+/** Line spacing of the caret's paragraph: kind and value (% or px), for tests. */
+export function lineSpacingAtCaret(): { type: string; value: number } | null {
+  const p = studio?.ih.getParaProperties?.();
+  return p ? { type: String(p.lineSpacingType ?? 'Percent'), value: Number(p.lineSpacing ?? 0) } : null;
+}
+
+/** Commit the Hangul syllable being composed (its text is recorded like any typing). */
+export function commitComposition(): void {
+  const ta = textarea();
+  if (!ta || !studio?.ih.isComposing || document.activeElement !== ta) return;
+  ta.blur();
+  ta.focus({ preventScroll: true });
+}
+
+/** Where the user is in the document, to come back to after it was loaded again. */
+export interface ViewState {
+  addr: ParaAddr | null;
+  offset: number;
+  top: number;
+  left: number;
+  focused: boolean;
+}
+
+export function viewState(): ViewState | null {
+  if (!studio) return null;
+  const box = viewScroll();
+  const cur = studio.ih.cursor as Any;
+  // header / footer / footnote editing ends with the load: only the screen comes back
+  const body = !cur?.isInHeaderFooter?.() && !cur?.isInFootnote?.();
+  let addr: ParaAddr | null = null;
+  let offset = 0;
+  try {
+    const pos = studio.ih.getCursorPosition() as DocumentPosition;
+    if (body) addr = positionToAddr(pos);
+    offset = pos.charOffset;
+  } catch {
+    /* no caret */
+  }
+  return { addr, offset, top: box?.top ?? 0, left: box?.left ?? 0, focused: document.activeElement === textarea() };
+}
+
+export function restoreViewState(v: ViewState): void {
+  const doc = mainDoc();
+  if (!studio || !doc) return;
+  const ih = studio.ih;
+  try {
+    if (v.addr) {
+      const last = paraCount(doc, containerOf(v.addr)) - 1;
+      if (last < 0) return;
+      const addr = { ...v.addr, para: Math.min(v.addr.para, last) };
+      const offset = Math.min(v.offset, paraLength(doc, addr));
+      ih.cursor.moveTo({ ...addrToPosition(addr, ih.getCursorPosition()), charOffset: offset });
+      ih.active = true;
+      ih.updateCaret?.();
+    }
+  } catch (err) {
+    console.warn('[cowork] caret not restored', err); // its table is gone, for example
+  }
+  setViewScroll(v.top, v.left);
+  if (v.focused) textarea()?.focus({ preventScroll: true });
 }
 
 export function dispatchCommand(id: string): boolean {
@@ -2027,6 +2260,32 @@ function topDialog(): HTMLElement | null {
   return overlays[overlays.length - 1]?.querySelector<HTMLElement>('.dialog-wrap') ?? null;
 }
 
+/**
+ * The keyboard belongs to the dialog that just opened, and to the document again once the last one closed.
+ * rhwp's 문단 모양 (Alt+T) and 셀 나누기 left the focus in the document: Esc or Tab did nothing to the dialog, and
+ * what was typed went into the text behind it. [설정] gets the focus, as rhwp's other dialogs do it; in 셀 나누기
+ * the number of rows. (문자표 leaves it in the document on purpose: typing goes on between the characters.)
+ */
+function installDialogFocus(): void {
+  const split = CellSplitDialog.prototype as Any;
+  const showSplit = split.show;
+  split.show = function (this: Any) {
+    showSplit.call(this);
+    goToField(this.dialog, this.rowInput.disabled ? this.colInput : this.rowInput);
+  };
+  const isDialog = (n: Node): n is HTMLElement => n instanceof HTMLElement && n.classList.contains('modal-overlay');
+  const lost = () => !document.activeElement || document.activeElement === document.body || document.activeElement === textarea();
+  new MutationObserver((records) => {
+    const dialog = topDialog();
+    if (dialog) {
+      if (!records.some((r) => [...r.addedNodes].some(isDialog)) || !lost() || dialog.classList.contains('sym-dialog')) return;
+      (dialog.querySelector<HTMLElement>('.dialog-btn-primary') ?? dialog.querySelector<HTMLElement>('.dialog-close'))?.focus();
+    } else if (records.some((r) => [...r.removedNodes].some(isDialog)) && lost()) {
+      textarea()?.focus({ preventScroll: true });
+    }
+  }).observe(document.body, { childList: true });
+}
+
 const FIELD = 'input:not([type=hidden]), select, textarea';
 
 function visible(el: Element): boolean {
@@ -2058,16 +2317,126 @@ export function dialogMnemonic(letter: string): boolean {
     own.focus();
     return true;
   }
+  // a radio button or check box right before its label (문단 모양's "들여쓰기(A)"): choose it first, that is what
+  // opens the number field after the label
+  const before = target.previousElementSibling;
+  const choice = isChoice(before) && visible(before) && !before.disabled ? before : null;
+  if (choice) {
+    choice.click();
+    choice.focus();
+  }
   // the field next to the label (rhwp: label span, then the input or a box holding it)
   for (let el = target.nextElementSibling; el; el = el.nextElementSibling) {
-    const field = el.matches(FIELD) ? (el as HTMLElement) : el.querySelector<HTMLElement>(FIELD);
-    if (field && visible(field)) {
-      field.focus();
-      if (field instanceof HTMLInputElement && field.type !== 'checkbox' && field.type !== 'radio') field.select();
-      return true;
-    }
+    const field = el.matches(FIELD) ? (el as HTMLInputElement) : el.querySelector<HTMLInputElement>(FIELD);
+    if (!field || !visible(field)) continue;
+    if (choice && isChoice(field)) break; // the next choice of the same row
+    if (field.disabled) break;
+    goToField(dialog, field);
+    return true;
   }
-  return false;
+  return choice !== null;
+}
+
+const isChoice = (el: Element | null): el is HTMLInputElement => el instanceof HTMLInputElement && (el.type === 'radio' || el.type === 'checkbox');
+
+/** Fields whose focus() / select() do nothing for a moment (goToField). */
+let muted: HTMLElement[] = [];
+let mutedTimer = 0;
+
+/**
+ * Focus a dialog field and select what is in it. rhwp's dialogs put the focus on their first field a
+ * moment after they opened (글자 모양 50 ms, 개체 속성 50 ms, 계산식 100 ms): a letter pressed right after Alt+L
+ * lost to that, and the number went into 기준 크기. Only the scripts' own focus() / select() wait, not the user's.
+ */
+function goToField(dialog: HTMLElement, field: HTMLElement): void {
+  const unmute = () => {
+    for (const el of muted.splice(0)) {
+      delete (el as Partial<HTMLElement>).focus;
+      delete (el as Partial<HTMLInputElement>).select;
+    }
+  };
+  window.clearTimeout(mutedTimer);
+  unmute();
+  field.focus();
+  if (field instanceof HTMLInputElement && field.type !== 'checkbox' && field.type !== 'radio') field.select();
+  muted = [...dialog.querySelectorAll<HTMLElement>(FIELD)].filter((el) => el !== field);
+  for (const el of muted) {
+    el.focus = () => {};
+    if (el instanceof HTMLInputElement) el.select = () => {};
+  }
+  mutedTimer = window.setTimeout(unmute, 150);
+}
+
+const isNumberField = (el: Element | null): el is HTMLInputElement => el instanceof HTMLInputElement && el.type === 'number';
+
+/** A choice of this list begins with the letter / digit: the key selects it (the browser's own way). */
+const listTakes = (el: HTMLSelectElement, ch: string): boolean => [...el.options].some((o) => (o.textContent ?? '').trim().toUpperCase().startsWith(ch));
+
+/**
+ * A letter without Alt in a dialog, as in Hangul: where no text can be typed (number fields, lists, check
+ * boxes, buttons) it goes to the item with that letter, like Alt+<letter>. False: the key keeps its meaning.
+ */
+export function dialogPlainLetter(letter: string): boolean {
+  const dialog = topDialog();
+  const at = document.activeElement;
+  if (!dialog || !at) return false;
+  if (dialog.contains(at)) {
+    if (at instanceof HTMLTextAreaElement || (at as HTMLElement).isContentEditable) return false;
+    if (at instanceof HTMLInputElement && !['number', 'checkbox', 'radio', 'button', 'range'].includes(at.type)) return false;
+    if (at instanceof HTMLSelectElement && listTakes(at, letter)) return false;
+  } else if (at !== document.body && at !== textarea()) return false; // (a dialog that has not taken the focus)
+  const left = isNumberField(at) ? at : null;
+  if (!dialogMnemonic(letter)) return false;
+  // with the Korean IME the same key still composes a jamo into a number field, which empties it
+  for (const f of [left, document.activeElement]) if (isNumberField(f)) keepNumber(f);
+  return true;
+}
+
+/** Put a number field back when the key that brought the focus there leaves a jamo in it. */
+function keepNumber(field: HTMLInputElement): void {
+  const value = field.value;
+  const check = (e: Event) => {
+    // (a jamo is refused by the field, or replaces the selected number with nothing)
+    const emptied = field.value === '' && String((e as InputEvent).inputType).startsWith('insert');
+    if (e.type === 'input' && !(e as InputEvent).isComposing && !emptied) return stop(); // a digit, or deleted
+    if (e.type === 'compositionend' || emptied) {
+      window.setTimeout(() => {
+        if (!field.validity.badInput && field.value === value) return;
+        if (!field.validity.badInput && field.value !== '') return; // typed meanwhile
+        field.value = '';
+        field.value = value;
+        if (document.activeElement === field) field.select();
+      }, 0);
+      if (e.type === 'compositionend') stop();
+    }
+  };
+  const stop = () => {
+    window.clearTimeout(timer);
+    for (const t of ['input', 'compositionend']) field.removeEventListener(t, check);
+  };
+  for (const t of ['input', 'compositionend']) field.addEventListener(t, check);
+  const timer = window.setTimeout(stop, 1_000);
+}
+
+/**
+ * A digit pressed on a list right before a number field ("줄 간격(S): [글자에 따라] [160] %"), or on a radio button
+ * whose group has one ("내어쓰기(B)"): the number is meant, so the focus moves on and the digit lands there.
+ * Never takes the key.
+ */
+export function dialogDigit(digit: string): void {
+  const dialog = topDialog();
+  const at = document.activeElement;
+  if (!dialog || !at || !dialog.contains(at)) return;
+  let next: Element | null = null;
+  if (at instanceof HTMLSelectElement) next = listTakes(at, digit) ? null : at.nextElementSibling;
+  else if (at instanceof HTMLInputElement && at.type === 'radio' && at.name) {
+    const group = [...dialog.querySelectorAll<HTMLInputElement>('input[type=radio]')].filter((r) => r.name === at.name);
+    let box: Element | null = at.parentElement;
+    while (box && box !== dialog && !group.every((r) => box!.contains(r))) box = box.parentElement;
+    const fields = box && box !== dialog ? [...box.querySelectorAll<HTMLInputElement>('input[type=number]')] : [];
+    if (fields.length === 1) next = fields[0]!;
+  }
+  if (isNumberField(next) && visible(next) && !next.disabled) goToField(dialog, next);
 }
 
 /** Where memo authors come from (main.ts, memo-author.ts). */

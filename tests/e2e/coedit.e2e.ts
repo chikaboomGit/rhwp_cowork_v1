@@ -1,9 +1,12 @@
 // End-to-end co-editing check with real browsers (rhwp WASM + studio + cowork client).
 //
-//   node tests/e2e/coedit.e2e.ts [--headful] [--doc path.hwp] [--blank] [--relay]
+//   node tests/e2e/coedit.e2e.ts [--headful] [--doc path.hwp] [--blank] [--relay] [--locks]
 //   --relay: a relay server in the middle (docs/relay-server.md); 김민수 and 박지훈 join through it,
 //            이영희 directly (P2P), all in one session. The relay gets a stand-in model server, so
 //            autocomplete also runs the real way (editor -> host -> relay -> model).
+//   --locks: only the checks that editing never stops for good (0.9.6): alone, handing a paragraph over
+//            after the longest hold, an edit failing half way, shortcuts and dialog keys. The runs are
+//            independent of each other: start them at the same time.
 //
 // Needs: packages/client/dist (npm run build:client) and a Chrome binary:
 //   CHROME=/path/to/chrome, or the chrome-headless-shell installed under .tools/browsers.
@@ -29,6 +32,8 @@ const { values } = parseArgs({
     blank: { type: 'boolean', default: false },
     // participants join through a relay server (and one directly)
     relay: { type: 'boolean', default: false },
+    // only the checks of locks, recovery, shortcuts and dialog keys (a session of its own)
+    locks: { type: 'boolean', default: false },
   },
 });
 
@@ -89,7 +94,7 @@ const state = (p: Peer) =>
     };
   });
 
-async function open(browser: Any, url: string, name: string): Promise<Peer> {
+async function open(browser: Any, url: string, name: string, init?: () => void): Promise<Peer> {
   const ctx = await browser.createBrowserContext();
   const page = await ctx.newPage();
   const errors: string[] = [];
@@ -105,6 +110,7 @@ async function open(browser: Any, url: string, name: string): Promise<Peer> {
     const u = String(r.url());
     if (!u.startsWith(origin) && !/^(data|blob):/.test(u)) errors.push(`${name}: external request ${u}`);
   });
+  if (init) await page.evaluateOnNewDocument(init);
   await page.setViewport({ width: 1280, height: 900 });
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   return { name, page, errors };
@@ -1786,4 +1792,289 @@ async function main(): Promise<void> {
   process.exit(failed ? 1 : 0);
 }
 
-await main();
+/** Runs in the page before the editor: `__break = { fn, trap }` makes the next call of that engine function fail after its work. */
+function breakableEngine(): void {
+  const w = window as Any;
+  const wrap = (instance: Any) => {
+    const exports: Any = {};
+    for (const [k, f] of Object.entries(instance.exports)) {
+      exports[k] =
+        typeof f !== 'function'
+          ? f
+          : (...a: unknown[]) => {
+              const b = w.__break;
+              if (!b || k !== `hwpdocument_${b.fn}`) return f(...a);
+              w.__break = null;
+              f(...a);
+              throw b.trap ? new WebAssembly.RuntimeError('unreachable') : new Error('broken by the test');
+            };
+    }
+    return { exports };
+  };
+  for (const n of ['instantiate', 'instantiateStreaming'] as const) {
+    const real = (WebAssembly as Any)[n];
+    (WebAssembly as Any)[n] = async (...a: unknown[]) => {
+      const r = await real.apply(WebAssembly, a);
+      return r.instance ? { module: r.module, instance: wrap(r.instance) } : wrap(r);
+    };
+  }
+}
+
+/** Hold `mods` and press `key`. */
+async function chord(p: Peer, mods: string[], key: string): Promise<void> {
+  for (const m of mods) await p.page.keyboard.down(m);
+  await p.page.keyboard.press(key);
+  for (const m of [...mods].reverse()) await p.page.keyboard.up(m);
+}
+
+/**
+ * Editing never stops for good (user report 2026-12-30: "혼자 편집 중인데도 더 이상 편집이 안 됨"), a paragraph somebody waits
+ * for changes hands after the longest hold, and shortcuts / dialog keys reach their setting in any IME state.
+ */
+async function locksMain(): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-e2e-'));
+  const docPath = join(root, '공동문서.hwp');
+  copyFileSync(values.doc!, docPath);
+  const host = await startHost({
+    docPath,
+    sessionsRoot: join(root, 'sessions'),
+    editorDir: join(repo, 'packages/client/dist'),
+    joinDir: join(repo, 'packages/join-page'),
+    port: 0,
+    bind: '127.0.0.1',
+    hostName: '호스트',
+    lanAddress: '127.0.0.1',
+    hub: { maxHoldMs: 3_000, yieldMs: 1_500 },
+    appVersion: '0.7.1',
+    approval: false,
+  });
+  const base = `http://127.0.0.1:${host.port}`;
+  const browser = await puppeteer.launch({ executablePath: findChrome(), headless: !values.headful, args: ['--no-sandbox', '--lang=ko-KR'] });
+  const peers: Peer[] = [];
+  let failed = false;
+  try {
+    const h = await open(browser, host.hostUrl.replace(/^http:\/\/[^/]+/, base), '호스트', breakableEngine);
+    peers.push(h);
+    await ready(h);
+    const kb = h.page.keyboard;
+    const ask = (p: Peer, name: string, ...a: unknown[]) => p.page.evaluate((n: string, b: unknown[]) => (window as Any).__rhwpCowork[n](...b), name, a);
+    const texts = async (p: Peer = h) => (await ask(p, 'documentTexts')) as string[];
+    const readOnly = (p: Peer) => p.page.evaluate(() => (document.activeElement as HTMLTextAreaElement | null)?.readOnly === true) as Promise<boolean>;
+    /** Messages shown since the last call that found one (a repeated message only refreshes its box). */
+    const listen = (p: Peer) =>
+      p.page.evaluate(() => {
+        (window as Any).__toasts = [];
+        window.addEventListener('cowork-toast', (e: Any) => (window as Any).__toasts.push(String(e.detail)));
+      });
+    const toasted = (p: Peer, part: string) =>
+      p.page.evaluate((t: string) => {
+        const w = window as Any;
+        const hit = w.__toasts.some((m: string) => m.includes(t));
+        if (hit) w.__toasts = [];
+        return hit;
+      }, part) as Promise<boolean>;
+    await listen(h);
+    const lineIs = (what: string, line: number, want: string) => waitFor(`${what}: line ${line + 1} is ${want}`, async () => (await texts())[line] === want);
+    const dialog = () => h.page.evaluate(() => document.querySelectorAll('.modal-overlay').length) as Promise<number>;
+    const cdp = await h.page.createCDPSession();
+    /** A key as the Korean IME reports it. */
+    const imeKey = async (code: string, modifiers: number) => {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code, windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229, modifiers });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Process', code, windowsVirtualKeyCode: 229, modifiers });
+    };
+    await h.page.evaluate(() => localStorage.setItem('rc_autocomplete_off', '1'));
+
+    // alone: undo of overtyping (수정 mode) was refused for want of a document lock and stopped the editor for good
+    await focusDoc(h);
+    await kb.type('abcdef');
+    await kb.press('Home');
+    await kb.press('Insert');
+    await kb.type('XY');
+    await lineIs('overtyped', 0, 'XYcdef');
+    await kb.press('Insert');
+    await chord(h, ['Control'], 'KeyZ');
+    await lineIs('undone', 0, 'abcdef');
+    await kb.press('End');
+    await kb.type('g');
+    await kb.press('Enter');
+    await kb.type('line two');
+    await lineIs('typing goes on', 0, 'abcdefg');
+    await lineIs('typing goes on', 1, 'line two');
+    assert.equal((await state(h)).locks.filter((l: Any) => l.t === 'doc').length, 0, 'no document lock while alone');
+    console.log('✔ alone: overtyping undone with Ctrl+Z, editing goes on (no document lock asked for)');
+
+    // an edit that fails inside the engine after it changed the document: loaded again from the host, caret kept
+    for (const [fn, key, trap] of [['splitParagraph', 'Enter', false], ['replaceBodyTextLocal', 'q', false], ['splitParagraph', 'Enter', true]] as const) {
+      await chord(h, ['Control'], 'Home');
+      for (let i = 0; i < 3; i++) await kb.press('ArrowRight');
+      await converge(peers);
+      const before = (await texts())[0]!;
+      await h.page.evaluate((b: Any) => ((window as Any).__break = b), { fn, trap });
+      await kb.press(key);
+      await waitFor(`${fn}: told`, () => toasted(h, '호스트에서 다시 불러왔습니다'), 10_000);
+      await waitFor(`${fn}: recovered`, async () => (await state(h)).online && (await ask(h, 'editorState')) === 'ready' && !(await readOnly(h)), 10_000);
+      assert.equal(await h.page.evaluate(() => (window as Any).__break), null, `${fn} was called`);
+      await kb.type('+');
+      await lineIs(`after a failed ${fn}`, 0, `${before.slice(0, 3)}+${before.slice(3)}`);
+      await kb.press('Backspace');
+      await lineIs('taken back', 0, before);
+    }
+    console.log('✔ an edit failing half way: the document comes back from the host and typing goes on at the caret');
+
+    // 줄 간격 Alt+Shift+Z / Alt+Shift+A: plain, as "Process", in the middle of a syllable, in points, in a header
+    const spacing = async () => (await ask(h, 'lineSpacing')) as { type: string; value: number };
+    const spacingIs = (what: string, want: number) => waitFor(`${what}: line spacing ${want}`, async () => Math.abs((await spacing()).value - want) < 0.06);
+    await chord(h, ['Control'], 'End');
+    const ls = (await spacing()).value;
+    await chord(h, ['Alt', 'Shift'], 'KeyZ');
+    await spacingIs('Alt+Shift+Z', ls + 10);
+    await chord(h, ['Alt', 'Shift'], 'KeyA');
+    await spacingIs('Alt+Shift+A', ls);
+    await imeKey('KeyZ', 1 | 8);
+    await spacingIs('Alt+Shift+Z with the IME on', ls + 10);
+    await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+    await imeKey('KeyA', 1 | 8);
+    await spacingIs('Alt+Shift+A in the middle of a syllable', ls);
+    await lineIs('the syllable stays', 1, 'line two한');
+    // 문단 모양: the dialog has the keyboard, letters alone find their item, points are kept as typed
+    await chord(h, ['Alt'], 'KeyT');
+    await waitFor('문단 모양', async () => (await dialog()) === 1);
+    await kb.type('7');
+    await kb.press('Escape');
+    await waitFor('Esc closes 문단 모양', async () => (await dialog()) === 0);
+    await kb.type('.');
+    await lineIs('nothing typed into the text behind the dialog', 1, 'line two한.');
+    await chord(h, ['Alt'], 'KeyT');
+    await waitFor('문단 모양', async () => (await dialog()) === 1);
+    await kb.press('KeyA'); // 들여쓰기(A): its radio button, then its number
+    await kb.type('15');
+    await kb.press('KeyS'); // 줄 간격(S)
+    await h.page.evaluate(() => {
+      const list = document.activeElement as HTMLSelectElement;
+      list.value = 'Fixed';
+      list.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await kb.type('20'); // a digit on the list goes to the number after it
+    await kb.press('Enter');
+    await waitFor('[설정]', async () => (await dialog()) === 0);
+    const PX = 96 / 72;
+    await spacingIs('고정 값 20 pt', 20 * PX);
+    await chord(h, ['Alt', 'Shift'], 'KeyZ');
+    await spacingIs('one step in points', 21 * PX);
+    assert.equal((await spacing()).type, 'Fixed');
+    await chord(h, ['Alt'], 'KeyT');
+    await waitFor('문단 모양', async () => (await dialog()) === 1);
+    const shown = (await h.page.evaluate(() => [...document.querySelectorAll('.modal-overlay .dialog-tab-panel.active input')].map((i) => ((i as HTMLInputElement).type === 'radio' ? String((i as HTMLInputElement).checked) : (i as HTMLInputElement).value)))) as string[];
+    assert.ok(shown[3] === 'true' && Number(shown[4]) === 15 && shown.some((v) => Number(v) === 21), `the dialog shows what was set: ${JSON.stringify(shown)}`);
+    await kb.press('Escape');
+    // 글자 모양: Alt+L, then P alone and a number (the report), also right after the dialog opened
+    await chord(h, ['Shift'], 'Home');
+    await chord(h, ['Alt'], 'KeyL');
+    await kb.press('KeyP');
+    await sleep(120); // rhwp puts the focus on 기준 크기 50 ms after opening
+    await kb.type('20');
+    await kb.press('Enter');
+    await waitFor('자간 20', async () => (await ask(h, 'spacingAt', 1, 2)) === 20);
+    await ask(h, 'command', 'page:header-create');
+    await kb.type('head');
+    await sleep(200);
+    const hls = (await spacing()).value;
+    await chord(h, ['Alt', 'Shift'], 'KeyZ');
+    await spacingIs('Alt+Shift+Z in a header', hls + 10);
+    await ask(h, 'command', 'page:headerfooter-close');
+    console.log('✔ Alt+Shift+Z / A with the IME on, in a syllable, in points and in a header; Alt+T and Alt+L take letters and numbers, and keep them');
+
+    // two people: a paragraph someone waits for changes hands after the longest hold (3 s here), nothing is lost
+    const kim = await joinPeer(browser, host, base, '김민수');
+    peers.push(kim);
+    await ready(kim);
+    await listen(kim);
+    await focusDoc(h);
+    await sleep(300);
+    await focusDoc(kim);
+    await sleep(300);
+    await kim.page.keyboard.type('N');
+    await waitFor('kim is told when', () => toasted(kim, '3초가 지나면 차례가 넘어옵니다'));
+    let typed = 0;
+    await waitFor(
+      'handed to kim while the host keeps typing',
+      async () => {
+        await kb.type('h');
+        typed++;
+        return !(await readOnly(kim));
+      },
+      10_000,
+    );
+    assert.ok(await readOnly(h), 'the host waits now');
+    await kim.page.keyboard.type('KIM');
+    let text = await converge(peers);
+    const line = (await texts(kim))[0]!;
+    assert.ok(line.startsWith('KIM') && !line.includes('N') && (line.match(/h/g) ?? []).length >= typed - 2, `typing before the hand-over is kept: ${text}`);
+    // ... and back, taken from an editor that does not answer any more
+    const dbg = await kim.page.createCDPSession();
+    await dbg.send('Debugger.enable');
+    const paused = new Promise((r) => dbg.once('Debugger.paused', r));
+    await dbg.send('Debugger.pause');
+    await paused;
+    await kb.type('w');
+    await waitFor('taken back from a hung editor', async () => !(await readOnly(h)), 10_000);
+    await kb.type('HOST');
+    await dbg.send('Debugger.resume');
+    await dbg.detach();
+    text = await converge(peers);
+    assert.ok((await texts(kim))[0]!.includes('HOST'), text);
+    console.log(`✔ a paragraph someone waits for changes hands after ${3} s without losing typing, also from an editor that hangs`);
+
+    // the same undo with somebody connected goes through the document lock
+    await chord(kim, ['Control'], 'End');
+    await sleep(300);
+    await chord(h, ['Control'], 'Home');
+    await converge(peers);
+    const l0 = (await texts())[0]!;
+    await kb.press('Insert');
+    await kb.type('??');
+    await kb.press('Insert');
+    await lineIs('overtyped', 0, `??${l0.slice(2)}`);
+    await chord(h, ['Control'], 'KeyZ');
+    await lineIs('undone', 0, l0);
+    await kb.type('!');
+    await waitFor('typing after it reaches kim', async () => (await texts(kim))[0] === `!${l0}`);
+    // undo at a place someone else edits: refused, kept, and possible again once they left
+    await chord(h, ['Control'], 'End');
+    await sleep(300);
+    await focusDoc(kim);
+    await sleep(500);
+    await chord(h, ['Control'], 'KeyZ');
+    await sleep(500);
+    assert.equal((await texts())[0], `!${l0}`, 'undo in a paragraph of someone else is refused');
+    assert.equal(await ask(h, 'editorState'), 'ready');
+    await chord(kim, ['Control'], 'End');
+    await sleep(500);
+    await chord(h, ['Control'], 'KeyZ');
+    await lineIs('undone once kim left', 0, l0);
+    await converge(peers);
+    console.log('✔ with somebody connected: overtyping undone, a refused undo stays and works later');
+
+    const errors = peers.flatMap((p) => p.errors).filter((e) => !/favicon|DevTools/.test(e));
+    if (errors.length) console.log('browser errors:\n  ' + errors.join('\n  '));
+    assert.ok(!errors.some((e) => e.includes('external request')), 'no external requests');
+  } catch (err) {
+    failed = true;
+    console.error('✖', err);
+    if (coworkLog.size) console.error('cowork log:\n  ' + [...coworkLog].join('\n  '));
+    for (const p of peers) {
+      const s = await state(p).catch(() => null);
+      if (s) console.error(`${p.name}: online=${s.online} pending=${s.pending} locks=${JSON.stringify(s.locks)} text=${JSON.stringify(s.text)}`);
+      if (p.errors.length) console.error(`${p.name} errors:\n  ${p.errors.slice(0, 20).join('\n  ')}`);
+      await p.page.screenshot({ path: join(root, `${p.name}.png`) }).catch(() => {});
+    }
+    console.error('screenshots in', root);
+  } finally {
+    await browser.close();
+    await host.close();
+    if (!failed) rmSync(root, { recursive: true, force: true });
+  }
+  process.exit(failed ? 1 : 0);
+}
+
+await (values.locks ? locksMain() : main());

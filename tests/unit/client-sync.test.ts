@@ -139,3 +139,31 @@ test('a control message waiting for an acknowledgement is not delayed by new typ
   r.sync.onAck(r.sent[1]!.batch.id, 2, 2);
   assert.deepEqual(order, ['lock@2']);
 });
+
+test('a lock request that can no longer be sent is dropped, not forgotten', () => {
+  const log: string[] = [];
+  let sentId = '';
+  const make = () =>
+    new ClientSync('me', 0, new AttributionLayer(), { send: (_seq, b) => (sentId = b.id), applyRemote: () => {}, resync: () => log.push('resync') });
+  const doc = FakeDoc.create(['']);
+  const edit = (sync: ClientSync) => {
+    const step = capInsert(doc, bodyAddr(0, 0), 0, 'x');
+    doc.applySteps([step]);
+    sync.local([step], 'A');
+  };
+  // the edit it waits for is refused: resync first, then the request ends
+  const a = make();
+  edit(a);
+  a.control(() => log.push('sent'), () => log.push('dropped'));
+  a.onReject(sentId, 'locked');
+  assert.deepEqual(log.splice(0), ['resync', 'dropped']);
+  a.control(() => log.push('sent'), () => log.push('dropped')); // broken already
+  assert.deepEqual(log.splice(0), ['dropped']);
+  // the connection closes
+  const b = make();
+  edit(b);
+  b.control(() => log.push('sent'), () => log.push('dropped'));
+  b.close();
+  b.close();
+  assert.deepEqual(log.splice(0), ['dropped']);
+});

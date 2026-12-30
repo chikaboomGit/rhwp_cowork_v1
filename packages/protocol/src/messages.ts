@@ -41,8 +41,12 @@ export type AttributionJSON = Array<{ addr: ParaAddr; runs: Run[] }>;
 
 export type ClientMsg =
   | { t: 'op'; baseSeq: number; batch: Batch }
-  /** `seq`: server sequence the target's coordinates refer to (sent via ClientSync.control). */
-  | { t: 'lock'; target: LockTarget; seq: number }
+  /**
+   * `seq`: server sequence the target's coordinates refer to (sent via ClientSync.control). `id`: comes
+   * back in the lockResult. A refused paragraph stays asked for: its turn comes when it is free or was
+   * held for `settings.maxHoldMs`, unless the asker takes or gives up another paragraph meanwhile.
+   */
+  | { t: 'lock'; target: LockTarget; seq: number; id?: number }
   | { t: 'unlock'; kind?: LockTarget['t'] }
   | { t: 'frozen' }
   /** Answer to {t:'flush'}: every edit made before it is acknowledged. */
@@ -109,7 +113,10 @@ export type ServerMsg =
       locks: LockEntry[];
       users: UserInfo[];
       checkpoints: CheckpointInfo[];
-      settings: { idleLockMs: number };
+      /** `maxHoldMs`: longest hold of a paragraph / table somebody else waits for (0: no limit). */
+      settings: { idleLockMs: number; maxHoldMs?: number };
+      /** A document lock or checkpoint of someone else is running: no edits until {t:'unfreeze'}. */
+      freeze?: { holder: string; holderName: string };
     }
   | { t: 'ack'; id: string; seq: number; ts: number }
   | { t: 'op'; entry: SequencedBatch }
@@ -117,7 +124,12 @@ export type ServerMsg =
   /** Lock table in the coordinates of server sequence `seq`. */
   | { t: 'locks'; seq: number; list: LockEntry[] }
   /** `target` is mapped to the coordinates of `seq`. */
-  | { t: 'lockResult'; seq: number; target: LockTarget; ok: boolean; holder?: string }
+  | { t: 'lockResult'; seq: number; target: LockTarget; ok: boolean; holder?: string; id?: number }
+  /**
+   * You held these locks for `maxHoldMs` and `toName` waits for one of them: send what you typed, then
+   * unlock them (taken from you after a few seconds otherwise).
+   */
+  | { t: 'yield'; kinds: Array<LockTarget['t']>; toName: string }
   | { t: 'users'; list: UserInfo[] }
   /** Export the document at your current (fully acknowledged) state and send it as a {kind:'doc'} frame. */
   | { t: 'snapshotRequest'; reqId: string; format: 'hwp' | 'hwpx' }

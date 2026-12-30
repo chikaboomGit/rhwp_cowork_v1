@@ -73,7 +73,19 @@ let batchCls: OpClass = 'A';
 let work: AttributionLayer | null = null;
 let flushScheduled = false;
 /** The snapshot last saved in this batch, with the batch as it was right after saving it. */
-let saved: { id: unknown; mark: number; cls: OpClass } | null = null;
+let saved: { id: unknown; mark: number; cls: OpClass; changed: boolean } | null = null;
+/** What became of the edit being tried (beginEdit): refused by us, and whether the document changed before that. */
+let outcome = { refused: false, changed: false };
+
+/** An edit (or undo / redo) starts: watch whether it is refused (refusedCleanly). */
+export function beginEdit(): void {
+  outcome = { refused: false, changed: false };
+}
+
+/** The edit was refused before it changed anything (or went back to its own snapshot): the document is intact. */
+export function refusedCleanly(): boolean {
+  return outcome.refused && !outcome.changed;
+}
 
 export function localBlob(id: string): Uint8Array | undefined {
   return blobs.get(id);
@@ -551,6 +563,7 @@ export function installCapture(h: CaptureHost): void {
         // document lock; refused, the editor stops ("rollback도 실패").
         batch.length = saved.mark;
         batchCls = saved.cls;
+        outcome.changed = saved.changed;
         work = null;
         saved = null;
         return orig.apply(this, args);
@@ -571,8 +584,10 @@ export function installCapture(h: CaptureHost): void {
         rec = begin(this, name, used, args, author);
       }
       if (used.rule.r !== 'handle' && !host!.allowed(touchedAddrs([rec.step]), used.cls)) {
+        outcome.refused = true;
         throw new CaptureBlocked();
       }
+      if (used.rule.r !== 'handle') outcome.changed = true; // (also when the engine throws half way)
       const result = orig.apply(this, args);
       try {
         rec.finish(result);
@@ -582,7 +597,7 @@ export function installCapture(h: CaptureHost): void {
         rec.step.effects = [];
       }
       push(rec.step, used.cls, author);
-      if (name === 'saveSnapshot') saved = { id: result, mark: batch.length, cls: batchCls };
+      if (name === 'saveSnapshot') saved = { id: result, mark: batch.length, cls: batchCls, changed: outcome.changed };
       return result;
     };
   }

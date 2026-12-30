@@ -13,6 +13,8 @@ import {
   indexInContainer,
   isNestedIn,
   isWithinControl,
+  sameAddr,
+  sameContainer,
   type ContainerAddr,
   type ParaAddr,
 } from './para-addr.ts';
@@ -33,6 +35,8 @@ export interface LockEntry {
   target: LockTarget;
   /** Epoch ms of the last activity (acquire or edit) — used for idle release. */
   active: number;
+  /** Epoch ms since when the owner holds this very target without a break — used for the longest hold. */
+  since?: number;
 }
 
 export type LockCheck = { ok: true } | { ok: false; holder: string };
@@ -77,6 +81,20 @@ function reps(t: LockTarget): ParaAddr[] {
 export function targetsConflict(a: LockTarget, b: LockTarget): boolean {
   if (a.t === 'doc' || b.t === 'doc') return true;
   return reps(b).some((x) => covers(a, x)) || reps(a).some((x) => covers(b, x));
+}
+
+/** The very same place (a range: the same paragraphs). */
+export function sameLockTarget(a: LockTarget, b: LockTarget): boolean {
+  switch (a.t) {
+    case 'doc':
+      return b.t === 'doc';
+    case 'para':
+      return b.t === 'para' && sameAddr(a.addr, b.addr);
+    case 'region':
+      return b.t === 'region' && a.ctrl === b.ctrl && sameAddr(a.anchor, b.anchor);
+    case 'range':
+      return b.t === 'range' && a.from === b.from && a.to === b.to && sameContainer(a.container, b.container);
+  }
 }
 
 function shiftTarget(t: LockTarget, d: StructureDelta): LockTarget | null {
@@ -145,9 +163,23 @@ export class LockTable {
       if (target.t === 'doc' && e.target.t === 'para') continue;
       if (targetsConflict(target, e.target)) return { ok: false, holder: e.owner };
     }
+    const held = this.held(owner, target.t)[0];
+    const since = held && sameLockTarget(held.target, target) ? (held.since ?? now) : now;
     this.entries = this.entries.filter((e) => !(e.owner === owner && e.target.t === target.t));
-    this.entries.push({ owner, target: structuredClone(target), active: now });
+    this.entries.push({ owner, target: structuredClone(target), active: now, since });
     return { ok: true };
+  }
+
+  /** Locks of others that keep `owner` from taking `target` (the ones acquire() refuses for). */
+  blocking(owner: string, target: LockTarget): LockEntry[] {
+    return this.entries.filter(
+      (e) => e.owner !== owner && !(target.t === 'doc' && e.target.t === 'para') && targetsConflict(target, e.target),
+    );
+  }
+
+  /** Count the last activity of a lock as `active` (a lock handed over expires sooner until it is used). */
+  setActive(owner: string, kind: LockKind, active: number): void {
+    for (const e of this.entries) if (e.owner === owner && e.target.t === kind) e.active = active;
   }
 
   release(owner: string, kind?: LockKind): void {
@@ -180,10 +212,14 @@ export class LockTable {
     }
   }
 
-  /** Release paragraph locks idle for longer than `idleMs`. Returns the affected owners. */
+  /**
+   * Release locks idle for longer than `idleMs` (paragraphs, tables / objects, ranges; the document
+   * lock has its own limit in the hub). Returns the affected owners.
+   */
   expireIdle(now: number, idleMs: number): string[] {
-    const expired = this.entries.filter((e) => e.target.t === 'para' && now - e.active > idleMs).map((e) => e.owner);
-    if (expired.length) this.entries = this.entries.filter((e) => !(e.target.t === 'para' && now - e.active > idleMs));
+    const idle = (e: LockEntry) => e.target.t !== 'doc' && now - e.active > idleMs;
+    const expired = this.entries.filter(idle).map((e) => e.owner);
+    if (expired.length) this.entries = this.entries.filter((e) => !idle(e));
     return expired;
   }
 }
