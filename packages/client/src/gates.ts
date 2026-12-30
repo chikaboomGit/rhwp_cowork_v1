@@ -92,6 +92,7 @@ const REGION_SNAPSHOTS = new Set([
   'deleteTable',
   'deleteTableColumn',
   'deleteTableRow',
+  'equalizeTableCells',
   'equationEdit',
   'formatCopyCellProps',
   'insertTableColumn',
@@ -195,6 +196,8 @@ export class Gates {
   /** A place just handed over to someone who waited. */
   private yielded: { target: LockTarget; to: string; until: number } | null = null;
   private asked: { addr: ParaAddr; at: number } | null = null;
+  /** The caret came to its paragraph while someone else had the whole document: its lock is asked for once that ends. */
+  private missed = false;
 
   constructor(session: CoworkSession, applier: RemoteApplier) {
     this.session = session;
@@ -425,7 +428,9 @@ export class Gates {
     if (!a) return;
     if (this.holds({ t: 'para', addr: a })) return;
     if (this.yielded && Date.now() < this.yielded.until && covers(this.yielded.target, a)) return; // someone's turn now
-    if (this.coveredBy(a)) {
+    const other = this.coveredBy(a);
+    if (other) {
+      this.missed = other.target.t === 'doc';
       // cannot have it: give up the old one so it does not linger
       if (this.session.myLock('para')) this.session.release('para');
       return;
@@ -439,7 +444,10 @@ export class Gates {
       .then(() => {
         this.paraPending = false;
         const now = caretAddr();
-        if (now && !this.holds({ t: 'para', addr: now }) && !this.coveredBy(now)) this.onCaretMove();
+        if (!now || this.holds({ t: 'para', addr: now })) return;
+        const other = this.coveredBy(now);
+        if (!other) this.onCaretMove();
+        else if (other.target.t === 'doc') this.missed = true;
       });
   }
 
@@ -447,6 +455,10 @@ export class Gates {
   onLocks(): void {
     if (this.yielded && (Date.now() >= this.yielded.until || this.session.locks().some((e) => e.owner !== this.me() && sameTarget(e.target, this.yielded!.target)))) {
       this.yielded = null;
+    }
+    if (this.missed && !this.session.locks().some((e) => e.target.t === 'doc' && e.owner !== this.me())) {
+      this.missed = false;
+      this.onCaretMove();
     }
     const mine = this.session.myLock('para');
     const a = caretAddr();

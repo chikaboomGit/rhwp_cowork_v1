@@ -38,6 +38,7 @@ import {
   paraLength,
   paraText,
   regionParagraphs,
+  drawnOutcome,
 } from './rhwp-adapter.ts';
 import { memoPlace } from './memo-ref.ts';
 import { CATALOG, specOf, type OpSpec } from './op-catalog.ts';
@@ -591,6 +592,8 @@ export function installCapture(h: CaptureHost): void {
       const result = orig.apply(this, args);
       try {
         rec.finish(result);
+        const did = drawnOutcome(this, name, args, result);
+        if (did !== null) rec.step.call!.expect = did;
       } catch (err) {
         // the call went through; send it even without measured effects (digests catch drift)
         console.error(`[cowork] measuring ${name} failed`, err);

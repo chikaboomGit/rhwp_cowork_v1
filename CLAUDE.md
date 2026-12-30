@@ -67,13 +67,16 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   or its snapshot took it back, else `session.reload()` loads the document again and puts the caret back. A refused undo
   keeps its history entry. New operations made of class C calls belong in `DOC_SNAPSHOTS` / `DOC_COMMANDS` / `HF_DOC_COMMANDS`
   (`gates.ts`); one that is missing is refused once and run again with the document lock (`retryRefused`).
+  Batches that only keep or drop the engine's own notes (`changesNothing`, `ops.ts`: active field, snapshots, fragments)
+  are never refused by a lock and do not empty anybody's undo history (docs/rhwp-internals.md 12-10). A caret that moved
+  while someone else had the document lock asks for its paragraph once that ends (`Gates.missed`).
 - Shortcuts and dialog keys (user report 2026-12-30): shortcuts the Korean IME hides (key "Process", or a syllable being
   composed) are sent again as ordinary keys after the syllable is committed (`shortcut-keys.ts`, `hwp-keymap.ts`); `format:*`
   shortcuts also work in headers, footers, footnotes and F5 cell blocks. In a dialog a letter works without Alt where no
   text can be typed, digits on a list or radio button go to its number field, and a dialog that opens takes the focus
   (`installDialogFocus`; 문자표 keeps it in the document on purpose). Line spacing in points is pt x 200 in the document
   (`LINE_SPACING_RAW_PER_PT`; rhwp's 문단 모양 wrote x 100), Alt+Shift+Z / A step it by 1 pt, percentages by 10 %.
-- Tables (user reports 2026-12-30, docs/rhwp-internals.md 12-7, 12-8): sizes by the mouse (lines between cells, the eight
+- Tables (user reports 2026-12-30, docs/rhwp-internals.md 12-7 to 12-9): sizes by the mouse (lines between cells, the eight
   handles of a selected table, a press on any outer edge selects it) are worked out from what is drawn, not from what the
   cells store (`table-size.ts`); the operation names its table for the region lock (`operationTable`). Copied tables and
   cell blocks travel as Hangul's clipboard model plus our notes (`table-clip.ts`, `data-rhwp-model` / `data-rhwp-cells`
@@ -81,6 +84,10 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   op in a batch. Shape ids in the notes count only in the same loaded document (`docName`). Objects left out are named in a
   message, never dropped silently. A command given while the lock of a just selected object is still asked for waits for
   the answer (`Gates.early`). Author highlights of a table that take over 30 ms to measure are drawn by cells.
+  셀 높이 / 너비를 같게 (H / W with a block of cells, `installEqualCells`): the engine divides tables of the body and numbers
+  the cells anew; tables inside a cell get whole rows / columns of one size (`equalTracks`). A call whose result depends on
+  what this PC draws carries it (`WireCall.expect`, `drawnOutcome`): a PC that gets something else loads the document
+  again, and the hub takes a new base at once instead of having it replayed.
 - Presenter mode (0.9.5, user decisions 2026-12-22, `presenter.ts`): a button above the [공동편집] chip. Anyone takes the
   presenter role (`present`), pressing again or leaving ends it (`hub.setPresenter`); the presenter's screen centre goes out
   as a `ViewSpot` (page index + position in the page at zoom 1; `viewSpot`/`scrollForSpot` in the adapter), at most every

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { columnLineCells, drawnHeights, MIN_CELL, moveRightEdge, moveRowBorder, scaleTable, tableSize, type CellBox, type CellPlace, type CellSizeUpdate, type SizedTable } from '../../packages/client/src/table-size.ts';
+import { columnLineCells, drawnHeights, equalCells, equalRefusal, MIN_CELL, moveRightEdge, moveRowBorder, scaleTable, tableSize, type CellBox, type CellPlace, type CellSizeUpdate, type DividedTable, type SizedTable } from '../../packages/client/src/table-size.ts';
 
 type Stored = CellPlace & { width: number; height: number; content: number };
 
@@ -182,4 +182,75 @@ test('a column line takes the cells of every page, also with other margins, but 
   assert.deepEqual(columnLineCells([0], boxes), [0, 2]);
   boxes[2] = { ...boxes[2]!, w: 40 };
   assert.deepEqual(columnLineCells([0], boxes), [0]);
+});
+
+const span = (cellIdx: number, row: number, col: number, rowSpan: number, colSpan: number): Stored =>
+  ({ cellIdx, row, col, rowSpan, colSpan, width: 5000 * colSpan, height: 1000 * rowSpan, content: 500 });
+const block = (startRow: number, startCol: number, endRow: number, endCol: number) => ({ startRow, startCol, endRow, endCol });
+/** As inside a cell: the engine cannot divide it. */
+const nested = (t: SizedTable): DividedTable => ({ ...t, divide: null });
+const body = (t: SizedTable, calls: unknown[] = [], fail = false): DividedTable => ({
+  ...t,
+  divide: (b, axis) => {
+    calls.push([axis, b.startRow, b.startCol, b.endRow, b.endCol]);
+    if (fail && axis === 'width') throw new Error('widths');
+    return t.cells.map((c) => c.cellIdx);
+  },
+});
+
+test('rows of a table inside a cell share the height of the block, text keeps its room', () => {
+  const t = grid(3, 2, 0, 1000);
+  moveRowBorder(t, [2, 3], [4, 5], 3000); // 1000, 4000, 1000
+  equalCells(nested(t), block(0, 0, 2, 1), 'height');
+  for (const h of t.rows()) near(h, 2000);
+  const text = table([span(0, 0, 0, 1, 1), { ...span(1, 1, 0, 1, 1), content: 9000 }, span(2, 2, 0, 1, 1)]);
+  equalCells(nested(text), block(0, 0, 2, 0), 'height');
+  assert.equal(text.rows()[1], 9000, 'a row is not lower than its text');
+  near(text.rows()[0]!, text.rows()[2]!);
+});
+
+test('rows drawn higher than they are stored come out equal too, the others stay', () => {
+  const cells = Array.from({ length: 8 }, (_, i) => ({ ...span(i, Math.floor(i / 2), i % 2, 1, 1), height: 0, content: [1200, 3600, 1200, 1200][Math.floor(i / 2)]! }));
+  const t = table(cells, 7200);
+  equalCells(nested(t), block(0, 0, 1, 1), 'height');
+  near(t.rows()[0]!, 2400);
+  near(t.rows()[1]!, 3600);
+  near(t.rows()[2]!, 1200);
+  near(t.rows()[3]!, 1200);
+});
+
+test('columns of a table inside a cell share the width of the block as stored', () => {
+  const t = table([{ ...span(0, 0, 0, 1, 1), width: 2000 }, { ...span(1, 0, 1, 1, 1), width: 6000 }, { ...span(2, 0, 2, 1, 1), width: 7000 }], undefined, 7500);
+  equalCells(nested(t), block(0, 0, 0, 1), 'width');
+  assert.deepEqual(t.cells.map((c) => t.stored(c.cellIdx).width), [4000, 4000, 7000]);
+});
+
+test('a table of the body is divided by the engine, after it forgot the heights it had kept', () => {
+  const calls: unknown[] = [];
+  const t = table([span(0, 0, 0, 1, 2), span(1, 1, 0, 1, 1), span(2, 1, 1, 1, 1)]);
+  assert.deepEqual(equalCells(body(t, calls), block(0, 0, 1, 1), 'height'), [0, 1, 2]);
+  assert.deepEqual(calls, [['width', 0, 0, 0, 1], ['height', 0, 0, 1, 1]]);
+  calls.length = 0;
+  equalCells(body(t, calls), block(1, 0, 1, 1), 'width');
+  assert.deepEqual(calls, [['width', 1, 0, 1, 1]]);
+  // rows whose cells end at different places: no widths, but heights
+  calls.length = 0;
+  equalCells(body(t, calls, true), block(0, 0, 1, 1), 'height');
+  assert.equal(calls.length, 2);
+  assert.throws(() => equalCells(body(t, calls, true), block(1, 0, 1, 1), 'width'), /widths/);
+});
+
+test('what cannot be made equal is told', () => {
+  const plain = body(grid(3, 3, 1000, 500));
+  assert.equal(equalRefusal(plain, block(0, 0, 2, 0), 'height'), null);
+  assert.match(equalRefusal(plain, block(0, 0, 2, 0), 'width')!, /셀 너비를 .* 옆으로 두 칸 이상/);
+  assert.match(equalRefusal(plain, block(1, 1, 1, 1), 'height')!, /셀 높이를 .* 위아래로 두 칸 이상/);
+  // 0 0 1 / 2 3 1
+  const merged = table([span(0, 0, 0, 1, 2), span(1, 0, 2, 2, 1), span(2, 1, 0, 1, 1), span(3, 1, 1, 1, 1)]);
+  assert.match(equalRefusal(body(merged), block(0, 0, 0, 2), 'width')!, /걸친 병합 칸/);
+  assert.match(equalRefusal(body(merged), block(0, 0, 1, 2), 'width')!, /줄마다 달라/, 'cell 1 is the second of two, then the third of three');
+  assert.equal(equalRefusal(body(merged), block(0, 0, 1, 1), 'height'), null);
+  assert.match(equalRefusal(nested(merged), block(0, 0, 1, 1), 'height')!, /칸 안에 든 표/);
+  assert.equal(equalRefusal(nested(merged), block(1, 0, 1, 1), 'height') === null, false);
+  assert.equal(equalRefusal(nested(grid(3, 3, 1000, 500)), block(0, 0, 1, 2), 'height'), null);
 });

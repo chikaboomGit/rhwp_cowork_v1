@@ -4,7 +4,7 @@
 
 import { AttributionLayer } from './attribution.ts';
 import { LockTable } from './locks.ts';
-import { deltasOfStep, deltasOfSteps, touchedAddrs, type Batch, type Step } from './ops.ts';
+import { changesNothing, deltasOfStep, deltasOfSteps, touchedAddrs, type Batch, type Step } from './ops.ts';
 import type { StructureDelta } from './structure.ts';
 import { TransformConflict, transformSteps } from './transform.ts';
 
@@ -79,7 +79,7 @@ export class Sequencer {
 
     // Validate each step against the lock table as it will look right before that step.
     const probe = this.locks.clone();
-    for (const s of steps) {
+    for (const s of changesNothing(steps) ? [] : steps) {
       const check = probe.canEdit(batch.author, touchedAddrs([s]));
       if (!check.ok) return { ok: false, reason: 'locked', holder: check.holder };
       probe.applyDeltas(deltasOfStep(s));

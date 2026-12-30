@@ -265,6 +265,31 @@ test('a handle produced before the base forces a new base before newcomers are w
   }
 });
 
+test('an edit worked out from what one PC draws is not done again by who loads the document: an editor gives it', async () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    const lee = s.join('이영희');
+    const equal: Step = { call: { m: 'equalizeTableCellSizes', a: [0, 0, 0, 0, 0, 2, 0, 'height'], expect: '{"ok":true} 100 100' }, addrs: [], bind: [], effects: [] };
+    s.op(kim, 0, [{ ...equal, call: { ...equal.call!, expect: 1 as unknown as string } }], 'B');
+    assert.equal(kim.c.last('reject')!.reason, 'invalid');
+    s.op(kim, 0, [equal], 'B');
+    assert.ok(s.host.c.last('snapshotRequest'), 'a new base at once');
+    // the host's editor, asked for it, got something else than kim's and loads the document again
+    s.send(s.host, { t: 'resync' });
+    assert.equal(s.host.c.all('welcome').length, 1, 'waits for the base');
+    const [from] = [kim, lee].filter((p) => p.c.last('snapshotRequest'));
+    assert.ok(from, 'another editor is asked, without waiting for the host to run out of time');
+    s.answerSnapshot(from, HWP(7), 1);
+    await tick();
+    const w = s.host.c.last('welcome')!;
+    assert.deepEqual([s.host.c.all('welcome').length, w.baseSeq, w.log.length], [2, 1, 0]);
+    assert.deepEqual(s.host.c.bins.at(-1)!.payload, HWP(7));
+  } finally {
+    s.cleanup();
+  }
+});
+
 test('checkpoint freezes everyone, writes the confirmed copy and resets highlights', async () => {
   const s = setup();
   try {
@@ -333,12 +358,19 @@ test('document lock: others are frozen, their edits refused until unlock', async
     assert.equal(s.host.c.last('reject')!.reason, 'locked');
     s.op(kim, 0, [capInsert(doc, bodyAddr(0, 0), 0, 'x')], 'C');
     assert.equal(kim.c.last('ack')!.seq, 1);
+    // a click elsewhere, or an undo history emptied by kim's edit, changes nothing: refused, it made the editor load the
+    // document again
+    const rejects = s.host.c.all('reject').length;
+    s.op(s.host, 1, [{ call: { m: 'clearActiveField', a: [] }, addrs: [], bind: [], effects: [] }]);
+    s.op(s.host, 2, [{ call: { m: 'discardSnapshot', a: ['h:snap:0'], inHandles: [0] }, addrs: [], bind: [], effects: [] }]);
+    assert.equal(s.host.c.all('reject').length, rejects);
+    assert.equal(s.host.c.last('ack')!.seq, 3);
 
     s.send(kim, { t: 'unlock', kind: 'doc' });
     assert.ok(s.host.c.last('unfreeze'));
     // the host's paragraph lock survived the freeze
-    s.op(s.host, 1, [capInsert(doc, bodyAddr(0, 1), 0, 'y')]);
-    assert.equal(s.host.c.last('ack')!.seq, 2);
+    s.op(s.host, 3, [capInsert(doc, bodyAddr(0, 1), 0, 'y')]);
+    assert.equal(s.host.c.last('ack')!.seq, 4);
   } finally {
     s.cleanup();
   }

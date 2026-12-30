@@ -1,5 +1,6 @@
-// Table sizes changed with the mouse (rhwp-adapter.ts installTableMouse): how much each cell's stored size has
-// to change so that the table on the screen follows the mouse. Pure arithmetic, no rhwp imports (unit tests).
+// Table sizes changed with the mouse (rhwp-adapter.ts installTableMouse) and cells of a block made equally high or
+// wide (installEqualCells): how much each cell's stored size has to change so that the table on the screen does what
+// was asked. Pure arithmetic, no rhwp imports (unit tests).
 //
 // A row is drawn as high as its content needs, whatever its cells store (Hangul files often store 0), so a height
 // is always worked out from what is drawn, applied, measured again and corrected. Lengths are HWPUNIT (1/7200 in).
@@ -86,16 +87,18 @@ function apply(t: SizedTable, updates: CellSizeUpdate[]): boolean {
  */
 function store(t: SizedTable, to: ReadonlyMap<number, number>, drawn: ReadonlyMap<number, number>, others: CellSizeUpdate[] = []): boolean {
   const updates = [...to].map(([cellIdx, height]) => ({ cellIdx, heightDelta: Math.round(height) - t.stored(cellIdx).height }));
-  const singles = t.cells.filter((c) => c.rowSpan === 1 && to.has(c.cellIdx)).map((c) => c.cellIdx);
+  const rows = new Map<number, number[]>();
+  for (const c of t.cells) if (c.rowSpan === 1 && to.has(c.cellIdx)) rows.set(c.row, [...(rows.get(c.row) ?? []), c.cellIdx]);
+  const pair = [...rows.values()].find((cells) => cells.length > 1);
   const grows = updates.some((u) => u.heightDelta > 0);
   let lift = 0;
-  if (grows && singles.length > 1 && t.height) {
+  if (grows && pair && t.height) {
     const spare = t.height() - sum(tracks(t.cells, (c) => t.stored(c.cellIdx).height, false));
-    const low = (drawn.get(singles[0]!) ?? 0) - Math.max(...singles.map((c) => t.stored(c).height));
+    const low = sum([...rows.values()].map((cells) => Math.max(0, (drawn.get(cells[0]!) ?? 0) - Math.max(...cells.map((c) => t.stored(c).height)))));
     lift = Math.round(Math.min(spare, low));
   }
   if (lift <= CLOSE) return apply(t, [...updates, ...others]);
-  const [one, two] = singles as [number, number];
+  const [one, two] = pair as [number, number];
   apply(t, [...updates.map((u) => ({ ...u, heightDelta: u.heightDelta + lift })), ...others]);
   apply(t, [{ cellIdx: one, heightDelta: lift }, { cellIdx: two, heightDelta: -lift }]);
   apply(t, updates.filter((u) => u.cellIdx !== two).map((u) => ({ cellIdx: u.cellIdx, heightDelta: u.cellIdx === one ? -2 * lift : -lift })));
@@ -240,4 +243,101 @@ export function scaleTable(t: SizedTable, dw: number, dh: number): boolean {
     }
   }
   return changed;
+}
+
+// ------------------------------------------------ cells of a block equally high / wide
+
+export type Axis = 'width' | 'height';
+
+/** Grid rows and columns, both ends included. */
+export interface CellBlock {
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+}
+
+export interface DividedTable extends SizedTable {
+  /**
+   * The engine's own way (tables of the body only): it divides the grid anew, so that the block's cells get one size and
+   * all others keep their place, which numbers the cells anew (`map[old number]` = new number). Null inside a cell.
+   */
+  divide: ((block: CellBlock, axis: Axis) => number[]) | null;
+}
+
+const from = (c: CellPlace, axis: Axis) => (axis === 'height' ? c.row : c.col);
+const spanOf = (c: CellPlace, axis: Axis) => (axis === 'height' ? c.rowSpan : c.colSpan);
+const across = (axis: Axis): Axis => (axis === 'height' ? 'width' : 'height');
+const range = (b: CellBlock, axis: Axis): [number, number] => (axis === 'height' ? [b.startRow, b.endRow] : [b.startCol, b.endCol]);
+const touches = (c: CellPlace, axis: Axis, [a, z]: readonly [number, number]) => from(c, axis) <= z && from(c, axis) + spanOf(c, axis) > a;
+
+export function inBlock(c: CellPlace, b: CellBlock): boolean {
+  return touches(c, 'height', range(b, 'height')) && touches(c, 'width', range(b, 'width'));
+}
+
+/** Whether the block's rows (columns) are single ones over the whole table: then only their sizes change. */
+function alone(cells: readonly CellPlace[], b: CellBlock, axis: Axis): boolean {
+  return cells.every((c) => spanOf(c, axis) === 1 || !touches(c, axis, range(b, axis)));
+}
+
+/** Why the block's cells cannot be made equally high / wide (shown to the user), or null. */
+export function equalRefusal(t: DividedTable, b: CellBlock, axis: Axis): string | null {
+  const what = axis === 'height' ? '셀 높이를' : '셀 너비를';
+  const cells = t.cells.filter((c) => inBlock(c, b));
+  const [a, z] = range(b, axis);
+  const [first, last] = range(b, across(axis));
+  // every line of the block divided by the number of its cells: a merged cell over several lines must get the same part in each
+  const part = new Map<number, string>();
+  let most = 0;
+  for (let line = first; line <= last; line++) {
+    const own = cells.filter((c) => touches(c, across(axis), [line, line])).sort((x, y) => from(x, axis) - from(y, axis));
+    most = Math.max(most, own.length);
+    for (const [k, c] of own.entries()) {
+      const now = `${k}/${own.length}`;
+      if ((part.get(c.cellIdx) ?? now) !== now) return `병합한 칸의 자리가 줄마다 달라 ${what} 같게 할 수 없습니다.`;
+      part.set(c.cellIdx, now);
+    }
+  }
+  if (most < 2) return `${what} 같게 하려면 ${axis === 'height' ? '위아래로' : '옆으로'} 두 칸 이상을 블록으로 잡아 주세요.`;
+  if (cells.some((c) => c.row < b.startRow || c.col < b.startCol || c.row + c.rowSpan - 1 > b.endRow || c.col + c.colSpan - 1 > b.endCol)) return `블록 끝에 걸친 병합 칸이 있어 ${what} 같게 할 수 없습니다.`;
+  if (!t.divide && !alone(t.cells, b, axis)) {
+    return `칸 안에 든 표에서는 병합한 칸이 있는 ${axis === 'height' ? '행의' : '열의'} ${what} 같게 할 수 없습니다.`;
+  }
+  return null;
+}
+
+/**
+ * 셀 너비를 같게 / 셀 높이를 같게 for a block of cells (ask equalRefusal first). As in Hangul the block keeps its size,
+ * its cells share it, cells outside stay where they are, and no row gets lower than its text. Gives the cells' new
+ * numbers (`map[old]` = new) where the engine divided the table, null where only sizes changed.
+ */
+export function equalCells(t: DividedTable, b: CellBlock, axis: Axis): number[] | null {
+  if (!t.divide) {
+    equalTracks(t, b, axis);
+    return null;
+  }
+  if (axis === 'height') {
+    // The engine keeps rows as high as they were when the document was loaded, which was not the same moment on every
+    // PC, and divides what is drawn. Dividing anything makes it forget that: one cell gets the width it has.
+    const c = t.cells[0]!;
+    try {
+      t.divide({ startRow: c.row, startCol: c.col, endRow: c.row + c.rowSpan - 1, endCol: c.col + c.colSpan - 1 }, 'width');
+    } catch {
+      // the rows' cells end at different places, so widths cannot be divided; heights can
+    }
+  }
+  return t.divide(b, axis);
+}
+
+/** A table inside a cell, whose cells the engine does not divide: the block's rows (columns) get one size over the whole table. */
+function equalTracks(t: SizedTable, b: CellBlock, axis: Axis): boolean {
+  const [a, z] = range(b, axis);
+  const cells = t.cells.filter((c) => touches(c, axis, [a, z]));
+  if (axis === 'width') {
+    // as stored: a table wider than the cell around it is drawn narrower
+    const each = Math.max(MIN_CELL, Math.round(sum(tracks(t.cells, (c) => t.stored(c.cellIdx).width, true), a, z + 1) / (z - a + 1)));
+    return apply(t, cells.map((c) => ({ cellIdx: c.cellIdx, widthDelta: each - t.stored(c.cellIdx).width })));
+  }
+  const each = Math.max(MIN_CELL, Math.round(sum(drawnRows(t), a, z + 1) / (z - a + 1)));
+  return store(t, new Map(cells.map((c) => [c.cellIdx, each])), t.drawn());
 }

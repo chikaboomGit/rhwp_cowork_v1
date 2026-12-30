@@ -2086,6 +2086,30 @@ async function locksChecks({ host, browser, base, peers }: OwnSession): Promise<
   await lineIs('undone once kim left', 0, l0);
   await converge(peers);
   console.log('✔ with somebody connected: overtyping undone, a refused undo stays and works later');
+
+  // kim only clicks while the host has the whole document (an undo of overtyping): nobody's document is loaded again for
+  // it, and kim has the paragraph the caret went to as soon as the document is free
+  await chord(kim, ['Control'], 'End');
+  await chord(h, ['Control'], 'Home');
+  await sleep(300);
+  await kb.press('Insert');
+  await kb.type('??');
+  await kb.press('Insert');
+  await lineIs('overtyped again', 0, `??${l0.slice(2)}`);
+  await chord(h, ['Control'], 'KeyZ');
+  const frozen = () => kim.page.evaluate(() => Boolean((window as Any).__rhwpCowork.session.frozenBy));
+  await waitFor('kim waits', frozen, 3_000);
+  await chord(h, ['Control'], 'End');
+  await focusDoc(kim);
+  assert.ok(await frozen(), 'the click came while the document was locked');
+  await waitFor('kim has the new place', () => kim.page.evaluate(() => {
+    const s = (window as Any).__rhwpCowork.session;
+    return !s.frozenBy && s.myLock('para')?.target.addr.para === 0;
+  }), 5_000);
+  assert.ok(![...coworkLog].some((x) => x.includes('resync: rejected')), 'no document loaded again');
+  await lineIs('undone again', 0, l0);
+  await converge(peers);
+  console.log('✔ a click while someone else has the whole document: no reload, and the place is locked afterwards');
 }
 
 type TestCell = { row: number; col: number; text: string; box: { left: number; top: number; width: number; height: number }; look: Any };
@@ -2216,6 +2240,104 @@ async function tablesChecks({ host, browser, base, peers }: OwnSession): Promise
   await waitFor('sizes undone', async () => String(await widths()) === String(w1));
   await sameTables('sizes undone');
   console.log('✔ tables: column and row lines and the corner handle follow the mouse, one undo step, the same for everybody');
+
+  // 셀 높이를 같게 (H) / 셀 너비를 같게 (W) for a block of cells: rhwp had them in the menu, always greyed out
+  const ime = await h.page.createCDPSession();
+  /** A key as the Korean IME hands it on: "Process", with only the place of the key to tell it by. */
+  const imeKey = async (code: string) => {
+    await ime.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code, windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229 });
+    await ime.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Process', code, windowsVirtualKeyCode: 229 });
+  };
+  /** The caret of `p` goes to the start of the document, and `other` knows that the table is free. */
+  const leaveTable = async (p: Peer, other: Peer) => {
+    await p.page.keyboard.press('Escape');
+    await chord(p, ['Control'], 'Home');
+    await waitFor('the table is free', () => other.page.evaluate(() => {
+      const locks = (window as Any).__rhwpCowork.session.locks() as Any[];
+      return locks.every((l) => l.target.t === 'para' && !l.target.addr.path.length);
+    }));
+  };
+  const even = (l: number[], by: number) => Math.max(...l) - Math.min(...l) <= by;
+  const boxOf = async (text: string, p: Peer = h) => (await tables(p))[0]!.find((c) => c.text === text)!.box;
+  const all = full.split(/ \/ |\|/);
+  const [w3, h3] = [await widths(), await heights()];
+  assert.ok(!even(w3, 500) && !even(h3, 5), `uneven to begin with: ${w3}, ${h3}`);
+  await block([0, 0], [2, 3]);
+  await kb.press('h');
+  await waitFor('rows equally high', async () => even(await heights(), 1));
+  assert.ok(Math.abs(sum(await heights()) - sum(h3)) <= 2, `the block kept its height: ${h3} -> ${await heights()}`);
+  await kb.press('w'); // the block is still there
+  await waitFor('columns equally wide', async () => even(await widths(), 2));
+  assert.ok(Math.abs(sum(await widths()) - sum(w3)) <= 4, `the block kept its width: ${w3} -> ${await widths()}`);
+  await gridIs('rows and columns equal', full);
+  // the other person only clicks somewhere: no edit, so the undo below still works
+  const words = (await kim.page.evaluate(() => { const b = (window as Any).__rhwpCowork.tables()[0][0].box; const r = document.getElementById('scroll-content')!.getBoundingClientRect(); return { x: r.left + b.left + 60, y: r.top + b.top - 12 }; })) as { x: number; y: number };
+  await kim.page.mouse.click(words.x, words.y);
+  await sleep(400);
+  await sameTables('rows and columns equal');
+  await chord(h, ['Control'], 'KeyZ');
+  await waitFor('widths undone', async () => String(await widths()) === String(w3));
+  await chord(h, ['Control'], 'KeyZ');
+  await waitFor('heights undone', async () => String(await heights()) === String(h3));
+  await sameTables('undone');
+  // only the first column, chosen with F5 and the arrows: its cells share its height, the cells beside them stay (Hangul
+  // divides the rows anew, so the cells get other numbers), and the block still covers the same cells
+  const old = new Map(await Promise.all(all.map(async (t) => [t, await boxOf(t)] as const)));
+  await click(0, 0);
+  await kb.press('F5');
+  await kb.press('F5');
+  await kb.press('ArrowDown');
+  await kb.press('ArrowDown');
+  await imeKey('KeyH');
+  await waitFor('first column divided', async () => even(await Promise.all(['a0', 'b0', 'c0'].map(async (t) => (await boxOf(t)).height)), 1));
+  for (const t of all.filter((x) => !x.endsWith('0'))) {
+    const [was, now] = [old.get(t)!, await boxOf(t)];
+    assert.ok(Math.abs(was.top - now.top) <= 1.5 && Math.abs(was.height - now.height) <= 1.5, `${t} stayed: ${JSON.stringify(was)} -> ${JSON.stringify(now)}`);
+  }
+  await sameTables('first column divided');
+  const order = (l: TestCell[]) => l.map((c) => `${c.row},${c.col}:${c.text}`).join(' ');
+  assert.equal(order((await tables(kim))[0]!), order((await tables())[0]!), 'the cells come in the same order for everybody');
+  await kb.press('Delete');
+  await waitFor('the same cells emptied', async () => {
+    const left = (await tables(kim))[0]!.map((c) => c.text).filter(Boolean).sort();
+    return String(left) === String(all.filter((x) => !x.endsWith('0')).sort());
+  });
+  await chord(h, ['Control'], 'KeyZ');
+  await waitFor('texts back', async () => (await tables(kim))[0]!.every((c) => c.text));
+  await chord(h, ['Control'], 'KeyZ');
+  await gridIs('first column back', full);
+  // two cells of one row with the menu's command, by the other person
+  // (the host's caret leaves the table: while it is in there, others are told so, as with 셀 합치기)
+  await leaveTable(h, kim);
+  await kim.page.bringToFront();
+  const from = await boxOf('b0', kim);
+  const to = await boxOf('b1', kim);
+  const o = (await kim.page.evaluate(() => { const r = document.getElementById('scroll-content')!.getBoundingClientRect(); return { x: r.left, y: r.top }; })) as { x: number; y: number };
+  const mid = (b: typeof from) => [o.x + b.left + b.width / 2, o.y + b.top + b.height / 2] as const;
+  await kim.page.mouse.click(...mid(from));
+  await sleep(150);
+  await kim.page.mouse.move(...mid(from));
+  await kim.page.mouse.down();
+  await kim.page.mouse.move(...mid(to), { steps: 6 });
+  await kim.page.mouse.up();
+  await sleep(150);
+  assert.ok(await kim.page.evaluate(() => (window as Any).__rhwpCowork.command('table:cell-width-equal')), 'the command runs from the menu');
+  await waitFor('two cells of a row equally wide', async () => even([(await boxOf('b0')).width, (await boxOf('b1')).width], 0.5));
+  assert.ok(Math.abs((await boxOf('a0')).width - old.get('a0')!.width) <= 0.5, 'the row above kept its widths');
+  await sameTables('two cells of a row');
+  await chord(kim, ['Control'], 'KeyZ');
+  await gridIs('two cells back', full);
+  await leaveTable(kim, h);
+  await h.page.bringToFront();
+  // one cell alone: told why nothing happens, and nothing is typed
+  await click(1, 1);
+  await kb.press('F5');
+  await kb.press('h');
+  await waitFor('told to choose more cells', () => h.page.evaluate(() => (window as Any).__toasts.some((t: string) => t.includes('두 칸 이상'))));
+  await h.page.evaluate(() => ((window as Any).__toasts = []));
+  await gridIs('one cell alone', full);
+  await waitFor('sizes as before', async () => String(await widths()) === String(w3) && String(await heights()) === String(h3));
+  console.log('✔ tables: H and W make the cells of a block equally high and wide (F5, mouse, Korean IME, menu), the block stays, one undo step each');
 
   // a block of cells: cut, paste from the caret on, undo
   await block([0, 1], [1, 2]);

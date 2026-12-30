@@ -12,6 +12,7 @@ import { InputHandler } from '@/engine/input-handler';
 import { CommandHistory } from '@/engine/history';
 import { CommandDispatcher } from '@/command/dispatcher';
 import { editCommands } from '@/command/commands/edit';
+import { tableCommands } from '@/command/commands/table';
 import { CanvasView } from '@/view/canvas-view';
 import { AutosaveManager } from '@/recovery/autosave-manager';
 import { LocalFontsModal } from '@/ui/local-fonts-modal';
@@ -61,7 +62,8 @@ import {
   type ParaLook, type PathStep, type TableLook,
 } from './table-clip.ts';
 import {
-  columnLineCells, drawnHeights, moveRightEdge, moveRowBorder, scaleTable, tableSize, type CellBox, type CellPlace, type CellSizeUpdate, type SizedTable,
+  columnLineCells, drawnHeights, equalCells, equalRefusal, moveRightEdge, moveRowBorder, scaleTable, tableSize,
+  type Axis, type CellBox, type CellPlace, type CellSizeUpdate, type DividedTable, type SizedTable,
 } from './table-size.ts';
 
 export type { OperationDescriptor, DocumentPosition, SelectionRect };
@@ -514,6 +516,7 @@ export function installStudioHooks(hooks: StudioHooks): void {
 
   installTableMouse();
   installTableClipboard();
+  installEqualCells();
 
   const H = HwpDocument.prototype as Any;
   const origHasClip = H.hasInternalClipboard;
@@ -1027,6 +1030,110 @@ function installTableMouse(): void {
     if (this === studio?.ih && e.button === 0 && startTableHandleDrag(this, e)) return;
     return origClick.call(this, e);
   };
+}
+
+/** The table, with the engine's own way of making the cells of a block equal where it has one (tables of the body). */
+function dividedTable(wasm: Any, t: TableAt): DividedTable {
+  const divide: DividedTable['divide'] = (b, axis) =>
+    parseMaybe(mainDoc()!.equalizeTableCellSizes(t.sec, t.ppi, t.path[0]!.controlIndex, b.startRow, b.startCol, b.endRow, b.endCol, axis)).cellMap;
+  return { ...sizedTable(wasm, t), divide: t.path.length > 1 ? null : divide };
+}
+
+/**
+ * What an edit did that the engine works out from what is drawn on this PC (`WireCall.expect`), null for all others.
+ * Row heights: a font without known widths may take one line more elsewhere, and the rows' lines, with them the cells'
+ * numbers, come in another order.
+ */
+export function drawnOutcome(doc: unknown, method: string, args: readonly unknown[], result: unknown): string | null {
+  if (method !== 'equalizeTableCellSizes' || args[7] !== 'height') return null;
+  const d = doc as Any;
+  const [sec, ppi, ci] = args;
+  const cells = parseMaybe(d.getTableDimensions(sec, ppi, ci)).cellCount as number;
+  const heights = Array.from({ length: cells }, (_, i) => parseMaybe(d.getCellProperties(sec, ppi, ci, i)).height as number);
+  return `${String(result)} ${heights.join(' ')}`;
+}
+
+/** 셀 높이를 같게 (H) / 셀 너비를 같게 (W) for the selected block of cells, one undo step; the block stays. */
+function equalBlock(axis: Axis): void {
+  const ih = studio?.ih as Any;
+  const c = ih?.cursor;
+  if (!c?.isInCellSelectionMode() || c.isProtectedCellSelectionMode()) return;
+  const ctx = c.getCellTableContext();
+  const block = c.getSelectedCellRange();
+  if (!ctx || !block) return;
+  if (c.getExcludedCells().size) {
+    toast(`셀 ${axis === 'height' ? '높이를' : '너비를'} 같게 하려면 이어진 칸을 블록으로 잡아 주세요.`);
+    return;
+  }
+  const at = tableAt(ctx.sec, ctx.ppi, ctx.ci, ctx.cellPath);
+  const seen = dividedTable(ih.wasm, at);
+  const no = equalRefusal(seen, block, axis);
+  if (no) {
+    toast(no);
+    return;
+  }
+  const state = c.captureCellSelection();
+  const desc = {
+    kind: 'snapshot',
+    operationType: 'equalizeTableCells',
+    selectionBefore: { mode: 'cellBlock', state },
+    operation: (wasm: Any) => {
+      const t = dividedTable(wasm, at);
+      if (t.cells.length !== seen.cells.length || equalRefusal(t, block, axis)) return null; // changed by someone else meanwhile
+      const caret = ih.cursor.getPosition() as DocumentPosition;
+      let map: number[] | null;
+      try {
+        map = equalCells(t, block, axis);
+      } catch (err) {
+        // the engine refuses before it changes anything
+        toast(String((err as Any)?.message ?? err).replace(/^렌더링 오류: /, ''));
+        return null;
+      }
+      const cells = map ? sizedTable(wasm, at).cells : t.cells;
+      const moved = (p: { row: number; col: number }) => {
+        const old = t.cells.find((x) => x.row <= p.row && p.row < x.row + x.rowSpan && x.col <= p.col && p.col < x.col + x.colSpan);
+        const now = old && map ? cells.find((x) => x.cellIdx === map[old.cellIdx]) : null;
+        return now ? { row: now.row, col: now.col } : p;
+      };
+      // once the studio has put the caret back and drawn the page: the block again, over the same cells
+      queueMicrotask(() => {
+        if (!c.isInCellSelectionMode()) return;
+        c.restoreCellSelection({ ...state, anchor: moved(state.anchor), focus: moved(state.focus) });
+        ih.updateCellSelection();
+      });
+      const inside = map && caret.sectionIndex === at.sec && caret.parentParaIndex === at.ppi && caret.controlIndex === at.path[0]!.controlIndex;
+      if (!inside || caret.cellIndex === undefined) return caret;
+      const cellIndex = map![caret.cellIndex] ?? caret.cellIndex;
+      return { ...caret, cellIndex, cellPath: caret.cellPath?.map((s, i) => (i === 0 ? { ...s, cellIndex } : s)) };
+    },
+  } as unknown as OperationDescriptor;
+  operationTables.set(desc, regionOfTable(at.sec, at.ppi, ctx.ci, at.path));
+  ih.executeOperation(desc);
+}
+
+/**
+ * 셀 높이를 같게 / 셀 너비를 같게 (user report 2026-12-30): rhwp-studio has both in its menus with H and W behind them, but
+ * always greyed out and without anything to run ("HWP/HWPX cannot persist independent per-row or per-column geometry"),
+ * while its engine does it as Hangul does, saved files included (docs/rhwp-internals.md 12-9).
+ */
+function installEqualCells(): void {
+  for (const [id, axis] of [['table:cell-height-equal', 'height'], ['table:cell-width-equal', 'width']] as const) {
+    const cmd = tableCommands.find((x) => x.id === id);
+    if (!cmd) continue;
+    cmd.canExecute = (ctx) => ctx.hasDocument && ctx.inCellSelectionMode && !ctx.isFormMode;
+    cmd.execute = () => equalBlock(axis);
+  }
+}
+
+/** A letter pressed while a block of cells is selected runs `id` (as rhwp's own S and M do); false = no block. */
+export function cellBlockCommand(e: KeyboardEvent, id: string): boolean {
+  const ih = studio?.ih as Any;
+  if (!ih?.cursor.isInCellSelectionMode() || ih.cursor.isProtectedCellSelectionMode()) return false;
+  if (e.repeat) return true;
+  // the Korean IME may go on composing the letter although its key was taken: rhwp's guard keeps that out of the document
+  ih._cellBlockLetterImeGuard?.arm({ key: /^[a-z]$/i.test(e.key) ? e.key : 'Process', isComposing: e.isComposing, keyCode: e.keyCode });
+  dispatchCommand(id);
+  return true;
 }
 
 /** A press on a handle of the selected table: resize it until the button is released (Esc: leave it). */

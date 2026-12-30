@@ -6,6 +6,7 @@
 import {
   addrKey,
   cloneAddr,
+  changesNothing,
   deltasOfSteps,
   shiftAddrAll,
   type Json,
@@ -16,7 +17,7 @@ import {
 } from '../../protocol/src/index.ts';
 import { callOriginal, flush, replaying_ } from './capture.ts';
 import { isMemoRef, memoIdAt } from './memo-ref.ts';
-import { clearUndoHistory, mainDoc, memoEntries, refreshAfterRemote, remapCaret, undoStackHasSnapshot } from './rhwp-adapter.ts';
+import { clearUndoHistory, drawnOutcome, mainDoc, memoEntries, refreshAfterRemote, remapCaret, undoStackHasSnapshot } from './rhwp-adapter.ts';
 
 export interface RemoteHost {
   blob(id: string): Uint8Array | undefined;
@@ -109,9 +110,9 @@ export class RemoteApplier {
     const ds = deltasOfSteps(steps);
     if (ds.length) this.structGen++;
     replaying_(() => {
-      for (const s of steps) this.exec(doc, s, author);
+      for (const s of steps) this.exec(doc, s, author, true);
     });
-    this.afterRemote(ds);
+    if (!changesNothing(steps)) this.afterRemote(ds);
   }
 
   /** Sequenced log entries on top of a freshly loaded base (server coordinates == local coordinates). */
@@ -126,7 +127,8 @@ export class RemoteApplier {
     if (entries.length) refreshAfterRemote();
   }
 
-  private exec(doc: unknown, step: Step, author: string): void {
+  /** `live`: the author's PC and others have the document this gave them; otherwise all start from here. */
+  private exec(doc: unknown, step: Step, author: string, live = false): void {
     const call = step.call;
     if (!call) return;
     const args: unknown[] = [];
@@ -155,6 +157,9 @@ export class RemoteApplier {
     }
     const result = callOriginal(doc, call.m, args);
     if (call.outHandle) this.handles.set(call.outHandle, result);
+    if (live && call.expect !== undefined && drawnOutcome(doc, call.m, args, result) !== call.expect) {
+      throw new Error(`${call.m} came out otherwise than on the author's PC (${author})`);
+    }
   }
 
   private afterRemote(ds: StructureDelta[]): void {

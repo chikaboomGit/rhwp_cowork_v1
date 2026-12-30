@@ -96,6 +96,7 @@
 - **결정**: 원격 묶음을 적용할 때 다음 중 하나라도 해당하면 내 되돌리기 기록을 비웁니다(`history.clear(wasm)`). 상태 표시줄에 "다른 사용자의 편집으로 되돌리기 기록을 비웠습니다"를 잠깐 보여 줍니다.
   - (a) 원격 묶음에 구조 변화가 있음
   - (b) 내 되돌리기 스택에 스냅샷 명령이 있음
+  - 단, 문서를 바꾸지 않는 묶음(`changesNothing`, `ops.ts`)은 세지 않습니다(12-10).
 - 스냅샷 명령의 되돌리기(`restoreSnapshot`)는 C 연산입니다. 문서 잠금을 얻으려고 동결하는 동안 다른 사람의 편집이 들어오면 위 규칙으로 기록이 비워지므로, 되돌리기를 취소하고 안내합니다.
 - 예외(0.9.4): 스냅샷 명령이 처음 실행에서 실패하면 studio는 그 명령이 방금 저장한 before 스냅샷으로 `restoreSnapshot`합니다(`SnapshotCommand.execute`). 같은 묶음 안에서 막 저장한 스냅샷으로 돌아가는 이 호출은 기록하지 않고 이 PC에서만 실행합니다. 저장한 뒤 기록한 편집은 아직 보내지 않았으므로 묶음에서 뺍니다(`capture.ts`). 이전에는 C 연산으로 기록하려다 문서 잠금이 없어 막혔고, "rollback도 실패"로 편집기가 멈췄습니다(예: 메모가 있는 낱말에 메모 넣기).
 
@@ -339,6 +340,25 @@
 - **메뉴의 [붙이기]**는 `execCommand('paste')`라 브라우저가 막는다(rhwp도 같음). 잘라내기·복사 메뉴는 된다.
 - **하이라이트**: 글자마다 자리를 재는 하이라이트가 칸 200개짜리 표에서 입력마다 1.25초 걸렸다. 한 표에 30 ms(`TABLE_BUDGET_MS`)를 넘기면 칸 단위로 칠한다(`overlays.ts`, 0.02초).
 - 위로 올릴 때: 위 이름들과 `hwpjson`의 필드(`body.rs`)가 그대로인지, 엔진이 칸 안의 표 붙여넣기를 하게 됐는지 본다. 시험은 `tests/unit/table-size.test.ts`, `table-clip.test.ts`, e2e `--tables`.
+
+## 12-9. 셀 높이를 같게 / 셀 너비를 같게 (2026-12-30)
+
+- **문제**: studio의 메뉴에 두 명령(`table:cell-height-equal`, `table:cell-width-equal`)과 단축키 표시 H·W가 있지만, 늘 흐리게 나오고 실행할 내용도 없다("HWP/HWPX cannot persist independent per-row or per-column geometry"). 셀 블록의 글자 키는 S와 M만 받는다. 엔진에는 한글처럼 나누는 `equalizeTableCellSizes(sec, ppi, ci, startRow, startCol, endRow, endCol, 'width'|'height')`가 있다.
+- **우리 처리**(`rhwp-adapter.ts` `installEqualCells`/`equalBlock`, 계산은 `table-size.ts` `equalRefusal`/`equalCells`): 두 명령의 `canExecute`와 `execute`를 채운다. H·W 키는 `hwp-keymap.ts` `CELL_BLOCK_KEYS`가 글쇠 자리로 받는다(한글 입력 상태의 "Process" 포함). 스냅샷 작업 하나(`equalizeTableCells`)이고 표 하나만 잠근다(`REGION_SNAPSHOTS`).
+- **칸 번호가 바뀐다**: 엔진은 표의 줄을 새로 나눠 블록 밖의 칸을 제자리에 두므로, 칸 번호가 새로 매겨진다(결과의 `cellMap`: 옛 번호 → 새 번호). 커서와 셀 블록은 이 표로 옮긴다. 블록은 studio가 커서를 되돌린 뒤라야 하므로 `queueMicrotask`에서 다시 잡는다.
+- **높이는 그려진 높이로 나눈다**: 엔진은 문서를 불러올 때의 줄 높이를 따로 기억해 두고 쓰는데, PC마다 불러온 때가 달라 결과가 갈린다. 그래서 먼저 첫 칸 하나를 "너비"로 나눠(바뀌는 것 없음) 그 기억을 지운 뒤 높이를 나눈다. 줄마다 칸 경계가 다른 표에서는 이 앞 호출이 거절되지만 무시해도 된다.
+- **PC마다 다를 수 있는 결과**(`WireCall.expect`): 폭 정보가 없는 글꼴은 화면에서 잰 폭으로 줄을 나누므로, 다른 PC에서는 한 줄이 더 생겨 칸 순서까지 달라질 수 있다. 그래서 호출에 결과(엔진의 답과 모든 칸의 저장 높이, `drawnOutcome`)를 실어 보낸다. 받는 PC의 결과가 다르면 `remote-apply.ts` `exec`가 예외를 내고 그 PC만 문서를 다시 불러온다. 허브는 이런 호출을 다시 실행할 수 없는 것으로 보고 곧바로 새 바탕을 받는다(`trackHandles`). 바탕을 만들던 PC가 다시 불러오겠다고 하면 다음 사람에게 맡긴다(`resync` → `nextProvider`). 불러올 때의 재실행은 모두 같은 바탕에서 시작하므로 `expect`를 보지 않는다.
+- **칸 안에 든 표**: 엔진에 경로를 받는 함수가 없다. `resizeTableCellsByPath`로 블록이 걸친 줄(열) 전체를 같은 크기로 한다(`equalTracks`). 그 줄(열)에 병합한 칸이 있으면 거절한다.
+- **쓰지 않은 방법**: 줄 높이를 모두 못 박은 뒤 나누면 여러 쪽에 걸친 큰 표에서 엔진이 멈췄다(`f64 clamp min > max`).
+- **확인**: 엔진을 Node에서 직접 불러 업스트림 시험 문서의 표에 써 보았다. 높이 211개와 너비 289개에서 엔진만 쓴 결과와 같았고, 다른 것은 손상된 시험 파일 `template/empty-step2_saved_err.hwp`의 표뿐이었다. 시험은 `tests/unit/table-size.test.ts`, `hub.test.ts`, e2e `--tables`.
+- 위로 올릴 때: studio가 두 명령을 스스로 채웠는지, `equalizeTableCellSizes`의 인자와 `cellMap`, 줄 높이 기억을 지우는 방법이 그대로인지 본다.
+
+## 12-10. 문서를 바꾸지 않는 묶음 (2026-12-30)
+
+- 엔진에는 문서 내용이 아닌 상태를 다루는 호출이 있다: 커서가 든 누름틀(`setActiveField*`/`clearActiveField`, 그냥 클릭해도 불림), 되돌리기용 스냅샷과 조각(`saveSnapshot`, `capture*`, `discard*`). 핸들을 맞추려고 이것도 모두에게 보낸다.
+- **문제 둘**: ① 누가 문서 잠금을 쥔 동안(스냅샷 작업의 되돌리기 중과 그 뒤 0.8초) 다른 사람이 클릭만 해도 허브가 `locked`로 거절해, 그 사람의 문서를 다시 불러왔다. ② 내 편집 때문에 상대의 되돌리기 기록이 비면 상대 PC가 `discardSnapshot`을 보내고, 그것이 원격 편집으로 세어져 내 되돌리기 기록까지 비었다. 표를 만든 사람과 함께 쓰면 표 편집 직후의 `Ctrl+Z`가 "다른 사용자의 편집으로 되돌리기 기록을 비웠습니다"로 끝났다.
+- **처리**: `changesNothing(steps)`(`packages/protocol/src/ops.ts`)인 묶음은 잠금을 보지 않고(`sequencer.ts` `submit`), 받는 쪽은 실행만 하고 되돌리기 기록과 화면을 그대로 둔다(`remote-apply.ts` `applyRemote`). 이런 호출을 새로 카탈로그에 넣을 때는 이 함수의 이름 목록에도 맞는지 본다.
+- **가려져 있던 것**: 남이 문서 잠금을 쥔 동안 커서를 옮기면 새 문단의 잠금을 받지 못하고, 잠금이 풀린 뒤에도 다시 청하지 않았다(①의 다시 불러오기가 우연히 새로 받게 했다). 이제 `gates.ts`가 이를 기억했다가(`missed`) 문서 잠금이 끝나면 커서의 문단을 청한다. 오래 비워 풀린 잠금은 다시 잡지 않는다. 시험은 e2e `--locks`의 마지막 묶음.
 
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 

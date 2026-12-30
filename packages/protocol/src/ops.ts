@@ -33,6 +33,11 @@ export interface WireCall {
   outHandle?: string;
   /** Argument indexes that carry a handle produced earlier (remapped per client). */
   inHandles?: number[];
+  /**
+   * What the call did on the author's PC, for the few edits worked out from what is drawn (row heights). Text can take
+   * another line where a font is missing: a PC that gets something else loads the document again.
+   */
+  expect?: string;
 }
 
 export interface Run {
@@ -100,6 +105,15 @@ export function deltasOfStep(s: Step): StructureDelta[] {
 
 export function deltasOfSteps(steps: readonly Step[]): StructureDelta[] {
   return steps.flatMap(deltasOfStep);
+}
+
+/**
+ * Only the engine's own notes are kept or dropped, and nothing in the document changes: the 누름틀 the caret is in (a plain
+ * click sends it), snapshots and fragments for undo (an emptied undo history gives them back). No lock refuses such a
+ * batch, and nobody's undo history gets stale by it.
+ */
+export function changesNothing(steps: readonly Step[]): boolean {
+  return steps.every((s) => !s.effects.length && /^((set|clear)ActiveField|saveSnapshot$|capture|discard)/.test(s.call?.m ?? ''));
 }
 
 /** Every paragraph address a batch touches (for lock validation), in pre-step terms of each step. */

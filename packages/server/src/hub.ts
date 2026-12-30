@@ -571,6 +571,8 @@ export class CoworkHub {
         const p = this.auth.get(userId);
         const c = this.conns.get(userId);
         if (p && c) this.welcome(p, c);
+        // asked for the document while they lost theirs: the next editor gives it
+        if (this.snap?.provider === userId) this.nextProvider();
         // their edits on the way are void: a freeze need not wait for them
         if (this.freeze?.waiting.delete(userId)) this.maybeFrozen();
         return;
@@ -888,13 +890,15 @@ export class CoworkHub {
 
   /**
    * Record the handles an entry produces; returns true when it uses a handle that a
-   * newcomer replaying from the current base would not have.
+   * newcomer replaying from the current base would not have, or did something another PC may do
+   * otherwise (`expect`): who loads the document again must get it from an editor, not do it again.
    */
   private trackHandles(entry: SequencedBatch): boolean {
     let stale = false;
     for (const s of entry.batch.steps) {
       const call = s.call;
       if (!call) continue;
+      if (call.expect !== undefined) stale = true;
       for (const i of call.inHandles ?? []) {
         const h = String(call.a[i]);
         const at = this.handleSeq.get(h);

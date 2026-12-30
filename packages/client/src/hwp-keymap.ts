@@ -10,6 +10,7 @@
 // document, or a key event the browser reports only as "Process").
 
 import {
+  cellBlockCommand,
   commitComposition,
   confirmDialogOnEnter,
   dialogDigit,
@@ -78,6 +79,15 @@ function fontSizeCommand(e: KeyboardEvent): string | null {
  */
 export const HANCOM_CTRL_FKEYS: Record<string, { cmd: string; rhwpLabel: string; label: string }> = {
   F10: { cmd: 'insert:symbols', rhwpLabel: 'Alt+F10', label: 'Ctrl+F10' },
+};
+
+/**
+ * Letters for a block of cells (F5 or the mouse), whatever the IME makes of them; the menu names them. S (셀 나누기) and
+ * M (셀 합치기) are rhwp's own, H and W it only had in the menu (installEqualCells).
+ */
+export const CELL_BLOCK_KEYS: Record<string, string> = {
+  KeyH: 'table:cell-height-equal',
+  KeyW: 'table:cell-width-equal',
 };
 
 /** 파일 > 문서 닫기 (Ctrl+F4 as in Hangul), registered by main.ts in the desktop app only. */
@@ -218,6 +228,12 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
       }
       const doc = textarea();
       const inDoc = Boolean(doc && document.activeElement === doc);
+      const cellCommand = inDoc && !e.ctrlKey && !e.altKey && !e.metaKey ? CELL_BLOCK_KEYS[e.code] : undefined;
+      if (cellCommand && cellBlockCommand(e, cellCommand)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
       const hidden = inDoc ? hiddenShortcutKey(e) : null;
       if (doc && hidden) {
         e.preventDefault();

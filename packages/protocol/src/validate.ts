@@ -145,6 +145,7 @@ export function validateBatch(x: unknown): string | null {
     if (!isObj(c) || !isStr(c.m, 128) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(c.m)) return `step ${i}: bad method`;
     if (!Array.isArray(c.a) || c.a.length > MAX_ARGS || !isJson(c.a)) return `step ${i}: bad args`;
     if (c.outHandle !== undefined && !isStr(c.outHandle, 200)) return `step ${i}: bad outHandle`;
+    if (c.expect !== undefined && !isStr(c.expect, 1_000_000)) return `step ${i}: bad expect`;
     if (c.inHandles !== undefined) {
       if (!Array.isArray(c.inHandles) || !c.inHandles.every((k) => isIdx(k) && k < (c.a as unknown[]).length)) {
         return `step ${i}: bad inHandles`;
