@@ -181,6 +181,8 @@ export class CoworkHub {
   /** Users appear in the record only as hash(salt, id): no names, not linkable across sessions. */
   private readonly trainSalt = newSecret(16);
   private completions = new Map<string, { id: string; cancel: () => void }>();
+  /** Participants may save copies on their own PCs (the host's switch, not kept over a restart). */
+  private guestSave = false;
   /** Presenter mode (0.9.5): who presents and where their screen is; ends when they leave. */
   private presenter: { id: string; view?: ViewSpot; at: number } | null = null;
   private completionAt = new Map<string, number>();
@@ -479,6 +481,7 @@ export class CoworkHub {
       ...(this.freeze && this.freeze.holder !== p.id
         ? { freeze: { holder: this.freeze.holder, holderName: this.auth.get(this.freeze.holder)?.name ?? '' } }
         : {}),
+      guestSave: this.guestSave,
     });
     conn.sendBinary(encodeFrame({ kind: 'doc', id: 'base', seq: this.seqr.baseSeq }, this.baseBytes));
     if (this.llmShown !== 'off') this.sendTo(conn, this.llmMsg());
@@ -616,6 +619,10 @@ export class CoworkHub {
         if (this.auth.get(userId)?.role !== 'host') return;
         this.setTrainConsent(msg.on === true);
         return;
+      case 'guestSave':
+        if (this.auth.get(userId)?.role !== 'host') return;
+        this.setGuestSave(msg.on === true);
+        return;
       case 'present':
         if (msg.on === true) this.setPresenter(userId);
         else if (this.presenter?.id === userId) this.setPresenter(null);
@@ -627,6 +634,18 @@ export class CoworkHub {
         this.send(userId, { t: 'pong' });
         return;
     }
+  }
+
+  /** The host lets participants save copies on their own PCs, or stops it (off at every start). */
+  private setGuestSave(on: boolean): void {
+    if (this.guestSave === on) return;
+    this.guestSave = on;
+    this.broadcast({ t: 'guestSave', on });
+  }
+
+  /** The document came from a DRM-protected file. */
+  get drm(): boolean {
+    return this.store.meta.drm === true;
   }
 
   // -------------------------------------------------------- presenter mode

@@ -15,7 +15,7 @@
 // Uses puppeteer-core from rhwp-studio's node_modules.
 
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -98,7 +98,10 @@ const state = (p: Peer) =>
     };
   });
 
-async function open(browser: Any, url: string, name: string, init?: () => void): Promise<Peer> {
+/** An iPad that asks for the desktop page, as they do by default: it calls itself a Mac. */
+const IPAD = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15', platform: 'MacIntel' };
+
+async function open(browser: Any, url: string, name: string, init?: () => void, tablet?: typeof IPAD): Promise<Peer> {
   const ctx = await browser.createBrowserContext();
   const page = await ctx.newPage();
   const errors: string[] = [];
@@ -116,15 +119,20 @@ async function open(browser: Any, url: string, name: string, init?: () => void):
   });
   if (init) await page.evaluateOnNewDocument(init);
   await page.setViewport({ width: 1280, height: 900 });
+  if (tablet) {
+    const cdp = await page.createCDPSession();
+    await cdp.send('Emulation.setUserAgentOverride', tablet);
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  }
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   return { name, page, errors };
 }
 
 /** Join through the real join page with the invite link (its #k= fragment carries the session key). */
-async function joinPeer(browser: Any, host: HostSession, base: string, name: string): Promise<Peer> {
+async function joinPeer(browser: Any, host: HostSession, base: string, name: string, tablet?: typeof IPAD): Promise<Peer> {
   const link = host.inviteUrl().replace(/^http:\/\/[^/]+/, base);
   assert.match(link, /\/j\/[\w-]+#k=[\w-]{43}$/);
-  const p = await open(browser, link, name);
+  const p = await open(browser, link, name, undefined, tablet);
   await p.page.waitForSelector('#form:not(.hidden)');
   await p.page.evaluate(() => ((document.getElementById('name') as HTMLInputElement).value = ''));
   await p.page.type('#name', name);
@@ -1743,31 +1751,14 @@ async function main(): Promise<void> {
 
     // the saved file opens again with the same content, and is saved to itself
     const content = (await state(h)).digest.split('\n').slice(1).join('\n');
-    const again = await startHost({
-      docPath: saved.path,
-      sessionsRoot: join(root, 'sessions2'),
-      editorDir: join(repo, 'packages/client/dist'),
-      joinDir: join(repo, 'packages/join-page'),
-      port: 0,
-      bind: '127.0.0.1',
-      hostName: '호스트',
-      lanAddress: '127.0.0.1',
-    });
-    try {
-      const p = await open(browser, again.hostUrl.replace(/^http:\/\/[^/]+/, `http://127.0.0.1:${again.port}`), '다시 연 호스트');
-      try {
-        await ready(p);
-        assert.equal((await state(p)).digest.split('\n').slice(1).join('\n'), content, 'the saved file reopens with the same content');
-      } finally {
-        await p.page.close();
-      }
+    await reopens(browser, root, saved.path, content, (again) => {
       // a blank start's file opened later is an original like any other: saved next to it
       const expected = values.blank ? join(root, '공동문서_공동편집.hwpx') : saved.path;
       assert.equal(again.hub.store.saveWork(readFileSync(saved.path)), expected, 'a reopened saved file is saved in place');
-    } finally {
-      await again.close();
-    }
+    });
     console.log('✔ the saved .hwpx reopens with the same content');
+
+    await guestSaveChecks(browser, root, h, kim, () => joinPeer(browser, host, base, '태블릿', IPAD), content);
 
     if (coworkLog.size) console.log('cowork log:\n  ' + [...coworkLog].join('\n  '));
     const errors = peers.flatMap((p) => p.errors).filter((e) => !/favicon|DevTools/.test(e));
@@ -1798,6 +1789,128 @@ async function main(): Promise<void> {
     if (!failed) rmSync(root, { recursive: true, force: true });
   }
   process.exit(failed ? 1 : 0);
+}
+
+/** The saved file at `path` opens in a session of its own with `content` (a digest without its first line). */
+async function reopens(browser: Any, root: string, path: string, content: string, also?: (again: HostSession) => void): Promise<void> {
+  const again = await startHost({
+    docPath: path,
+    sessionsRoot: mkdtempSync(join(root, 'sessions-')),
+    editorDir: join(repo, 'packages/client/dist'),
+    joinDir: join(repo, 'packages/join-page'),
+    port: 0,
+    bind: '127.0.0.1',
+    hostName: '호스트',
+    lanAddress: '127.0.0.1',
+  });
+  try {
+    const p = await open(browser, again.hostUrl.replace(/^http:\/\/[^/]+/, `http://127.0.0.1:${again.port}`), '다시 연 호스트');
+    try {
+      await ready(p);
+      assert.equal((await state(p)).digest.split('\n').slice(1).join('\n'), content, `${path} reopens with the same content`);
+    } finally {
+      await p.page.close();
+    }
+    also?.(again);
+  } finally {
+    await again.close();
+  }
+}
+
+/** The host lets participants save copies on their own PCs (share panel), never on a tablet, and stops it again. */
+async function guestSaveChecks(browser: Any, root: string, h: Peer, kim: Peer, joinTablet: () => Promise<Peer>, content: string): Promise<void> {
+  const setSwitch = async (on: boolean) => {
+    await h.page.evaluate(() => document.querySelector('.rc-guest-save') ?? document.querySelector<HTMLElement>('.rc-chip')!.click());
+    await waitFor('the switch in the share panel', () => h.page.evaluate(() => Boolean(document.querySelector('.rc-guest-save'))));
+    const now = await h.page.evaluate((want: boolean) => {
+      const box = document.querySelector<HTMLInputElement>('.rc-guest-save')!;
+      if (box.checked !== want) box.click();
+      return box.checked;
+    }, on);
+    assert.equal(now, on, 'the switch follows the click');
+  };
+  /** Save items shown in the menus, and whether printing / other exports are. */
+  const items = (p: Peer) =>
+    p.page.evaluate(() => {
+      const shown = (sel: string) => [...document.querySelectorAll(sel)].some((e) => getComputedStyle(e).display !== 'none');
+      return { save: shown('[data-cmd="file:save-as"]') && shown('[data-cmd="file:save-as-hwpx"]'), other: shown('[data-cmd="file:print"], [data-cmd="file:print-to-pdf"], [data-cmd="file:save-as-hwp"], [data-cmd^="file:export"]') };
+    });
+  const run = (p: Peer, cmd: string) => p.page.evaluate((c: string) => (window as Any).__rhwpCowork.command(c), cmd);
+  const toasted = (p: Peer, text: string) => waitFor(`${p.name} is told "${text}"`, () => p.page.evaluate((t: string) => [...document.querySelectorAll('.rc-toast')].some((x) => (x.textContent ?? '').includes(t)), text));
+
+  // the browser asks for the place (stubbed: the bytes come back here)
+  await kim.page.evaluate(() => {
+    const w = window as Any;
+    w.__copy = null;
+    w.showSaveFilePicker = async (o: Any) => ({
+      name: o.suggestedName,
+      createWritable: async () => ({
+        write: async (b: Blob) => {
+          const bytes = new Uint8Array(await b.arrayBuffer());
+          let s = '';
+          for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          w.__copy = { name: o.suggestedName, base64: btoa(s) };
+        },
+        close: async () => undefined,
+      }),
+    });
+  });
+  assert.deepEqual(await items(kim), { save: false, other: false }, 'closed at first');
+
+  const tab = await joinTablet();
+  try {
+    await ready(tab);
+    await setSwitch(true);
+    await toasted(kim, '호스트가 저장을 허용했습니다');
+    assert.deepEqual(await items(kim), { save: true, other: false }, 'the save items are back, printing and other exports are not');
+    await focusDoc(kim);
+    await chord(kim, ['Control'], 'KeyS');
+    const copy = await waitFor('the copy', () => kim.page.evaluate(() => (window as Any).__copy));
+    assert.equal(copy.name, '공동문서_공동편집.hwpx');
+    const path = join(mkdtempSync(join(root, 'copy-')), copy.name);
+    writeFileSync(path, Buffer.from(copy.base64, 'base64'));
+    await reopens(browser, root, path, content);
+
+    // over the LAN (plain http) browsers have no save dialog: a download
+    const downloads = mkdtempSync(join(root, 'downloads-'));
+    const cdp = await kim.page.createCDPSession();
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', browserContextId: kim.page.browserContext().id, downloadPath: downloads });
+    await kim.page.evaluate(() => ((window as Any).showSaveFilePicker = undefined));
+    await run(kim, 'file:save-as');
+    const file = await waitFor('the download', async () => readdirSync(downloads).find((f) => f.endsWith('.hwpx')));
+    assert.equal(file, copy.name);
+    assert.ok(readFileSync(join(downloads, file)).subarray(0, 2).equals(Buffer.from('PK')), 'the download is an HWPX file');
+    for (const cmd of ['file:print', 'file:print-to-pdf', 'file:export-html', 'file:export-doc', 'file:save-as-hwp']) assert.equal(await run(kim, cmd), false, `${cmd} stays the host's`);
+    await toasted(kim, '인쇄와 다른 형식으로 내보내기는 호스트만');
+
+    // a tablet: nothing changes
+    assert.deepEqual(await items(tab), { save: false, other: false }, 'no save items on a tablet');
+    await tab.page.evaluate(() => ((window as Any).showSaveFilePicker = async () => ((window as Any).__picked = true)));
+    await focusDoc(tab);
+    await chord(tab, ['Control'], 'KeyS');
+    for (const cmd of ['file:save', 'file:save-as', 'file:save-as-hwpx']) await run(tab, cmd);
+    await toasted(tab, '태블릿과 휴대전화에서는 저장할 수 없습니다');
+    assert.equal(await tab.page.evaluate(() => (window as Any).__picked ?? null), null, 'nothing is saved on a tablet');
+    await run(tab, 'file:print');
+    await toasted(tab, '인쇄와 다른 형식으로 내보내기는 호스트만');
+    assert.ok(!(await tab.page.evaluate(() => [...document.querySelectorAll('.rc-toast')].some((x) => (x.textContent ?? '').includes('저장할 수 있습니다.') && (x.textContent ?? '').includes('인쇄')))), 'a tablet is not told to save instead');
+
+    await setSwitch(false);
+    await toasted(kim, '이제 참여자는 저장할 수 없습니다');
+    assert.deepEqual(await items(kim), { save: false, other: false }, 'closed again');
+    await kim.page.evaluate(() => {
+      (window as Any).__copy = null;
+      (window as Any).showSaveFilePicker = async () => ((window as Any).__copy = 'asked');
+    });
+    await chord(kim, ['Control'], 'KeyS');
+    await run(kim, 'file:save-as-hwpx');
+    await sleep(300);
+    assert.equal(await kim.page.evaluate(() => (window as Any).__copy), null, 'nothing is saved any more');
+    assert.equal(readdirSync(downloads).length, 1);
+  } finally {
+    await tab.page.close();
+  }
+  console.log('✔ participants save copies while the host allows it; never on a tablet; printing and other exports stay closed');
 }
 
 /** Runs in the page before the editor: `__break = { fn, trap }` makes the next call of that engine function fail after its work. */

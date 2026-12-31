@@ -164,6 +164,13 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `main.ts` `beforeCommand`, even after the session ends; the items are hidden through the adapter (`hideCommands`) and
   `html.rc-no-print` blanks the browser's own print. [현재 버전 확인] stays (written on the host). Copy, screenshots and
   developer tools are not blocked (manual ch.3, ch.10).
+  The host may let participants save (user decision 2026-12-31): share panel [참여자 저장 허용(이 공동편집)], `guestSave`
+  (hub, host only; in the welcome and as a message), off at every start and after a recovery, a second question for DRM
+  documents. `GUEST_SAVE_COMMANDS` then write an HWPX copy on the participant's own PC (`saveCopy` in `main.ts`: the browser's
+  save dialog where it has one, over the LAN a download); printing, exports and HWP stay the host's. Never on tablets and
+  phones, whatever the host allows (`isTablet`, `guest-save.ts`: by name, or any touch screen that is not Windows, since
+  iPads and Android tablets ask for the desktop page as a Mac or Linux PC). The state stays when the session ends, not
+  after a kick; no copy while the document is being loaded again (`session.fetching`).
 - Memo authors (0.9.4, user decision 2026-12-19): memos (new ones, replies) are written under the co-editing name, not
   what rhwp-studio's memo forms ask for. `installMemoAuthor` (adapter) puts the name into `WasmBridge.insertMemo` /
   `insertMemoReply` (so the recorded edit carries it to everyone) and shows it read-only in the memo dialog and the
@@ -256,7 +263,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
   `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (one card per section; + `qr-dialog.ts`, invite link QR codes), `form-dialog.ts` (양식 > 양식으로 저장…), `page-margins.ts` (F7 편집 용지 margins around a page preview, as in Hangul; rhwp's own boxes moved, Tab in reading order), `symbol-favorites.ts` (문자표 자주 쓰는 문자: kept per PC in the profile, `favoriteSymbols` in protocol; `profile.json` `symbols`), `zoom-buttons.ts` (zoom − % + left of the chip), `table-size.ts` / `table-clip.ts` (pure: table sizes by the mouse, tables on the clipboard), `border-dialog.ts` / `cell-borders.ts` (테두리 tab of 셀 테두리/배경; pure: which line goes where), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
-  `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
+  `guest-save.ts` (pure: which devices are tablets, a participant's copy's file name), `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,
   Hangul import `hangul-import.ts`, Windows Firewall `firewall.ts`, relay mode `--relay`, updates `updater.ts` + `shortcuts.ts`, `relay/rhwp-cowork-relay.bat`), bundled with esbuild

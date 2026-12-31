@@ -22,6 +22,8 @@ interface AdminState {
   relay: RelayInfo | null;
   /** "양식으로 저장" is possible (the desktop host, not a DRM document). */
   forms?: boolean;
+  /** The document came from a DRM-protected file. */
+  drm?: boolean;
 }
 
 interface RelayInfo {
@@ -589,6 +591,25 @@ export class SharePanel {
       void this.act('end', { save });
     });
     sec.append(h('div', { cls: 'rc-row' }, save, end));
+
+    // participants' own copies (user decision 2026-12-31): off at every start, never on tablets (main.ts)
+    const guests = h('input', { type: 'checkbox', checked: this.session.guestSave, cls: 'rc-guest-save' });
+    guests.addEventListener('change', () => {
+      if (guests.checked && s?.drm && !confirm('이 문서는 보안(DRM) 문서에서 가져왔습니다. 참여자가 저장한 사본에는 보안이 적용되지 않을 수 있습니다. 참여자 저장을 허용할까요?')) {
+        guests.checked = false;
+        return;
+      }
+      this.session.allowGuestSave(guests.checked);
+    });
+    sec.append(
+      option(
+        guests,
+        '참여자 저장 허용(이 공동편집)',
+        guests.checked
+          ? '참여자가 자기 PC에 사본(.hwpx)을 저장할 수 있습니다. 태블릿·휴대전화는 안 됩니다. 꺼도 이미 저장한 사본은 남습니다.'
+          : '참여자는 저장할 수 없습니다. 문서는 이 PC에만 저장됩니다.',
+      ),
+    );
     if (s?.saved) sec.append(h('p', { cls: 'rc-muted' }, `마지막 저장: ${time(s.saved.ts)} — ${s.saved.path}`));
     return sec;
   }

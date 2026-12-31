@@ -78,6 +78,8 @@ export type ClientMsg =
   | ({ t: 'completeFeedback'; id: string } & CompletionFeedback)
   /** The host allows / stops recording suggestion choices for training in this session. */
   | { t: 'trainConsent'; on: boolean }
+  /** Host only: participants may (not) save copies of the document on their own PCs in this session. */
+  | { t: 'guestSave'; on: boolean }
   /** Presenter mode (0.9.5): `on` takes the presenter role (from whoever has it), `on: false` ends my own. */
   | { t: 'present'; on: boolean }
   /** The presenter's view moved: what is at the centre of the presenter's screen. */
@@ -117,6 +119,8 @@ export type ServerMsg =
       settings: { idleLockMs: number; maxHoldMs?: number };
       /** A document lock or checkpoint of someone else is running: no edits until {t:'unfreeze'}. */
       freeze?: { holder: string; holderName: string };
+      /** Participants may save copies on their own PCs (the host allowed it; never on tablets). */
+      guestSave?: boolean;
     }
   | { t: 'ack'; id: string; seq: number; ts: number }
   | { t: 'op'; entry: SequencedBatch }
@@ -164,6 +168,8 @@ export type ServerMsg =
    * keeps a training record (--train-db) and the document is not a DRM one; `on` unless the host turned it off.
    */
   | { t: 'train'; offered: boolean; on: boolean }
+  /** The host allowed / stopped saving by participants (what it is at joining comes with the welcome). */
+  | { t: 'guestSave'; on: boolean }
   /** Before the welcome, while approval is on: the host has not let this person in yet. */
   | { t: 'entry'; state: 'waiting' }
   /** To the host only: people waiting for approval, and whether approval is on. */

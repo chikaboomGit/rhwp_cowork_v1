@@ -497,6 +497,7 @@ export class CoworkHttp {
       app: Boolean(this.opts.appExePath && existsSync(this.opts.appExePath)),
       relay: this.relay?.state() ?? null,
       forms: Boolean(this.opts.formsDir),
+      drm: this.hub.drm,
       /** Started from a form whose "양식 채우기" is not answered yet (the host's editor asks once). */
       formFill: this.hub.store.meta.form && !this.hub.store.meta.formFilled ? { form: this.hub.store.meta.form } : null,
     };

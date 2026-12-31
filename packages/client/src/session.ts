@@ -71,6 +71,8 @@ export type SessionEvent =
   | { t: 'llm'; available: boolean }
   /** Recording suggestion choices for training was offered / allowed / stopped (docs/autocomplete.md 10). */
   | { t: 'train' }
+  /** The host allowed / stopped saving by participants (`session.guestSave`). */
+  | { t: 'guestSave' }
   /** This person waits for the host's approval (before the document arrives). */
   | { t: 'waiting' }
   /** Host: the entry requests changed; `added`: names that newly asked. */
@@ -149,6 +151,8 @@ export class CoworkSession {
   sync: ClientSync | null = null;
   frozenBy: string | null = null;
   settings: { idleLockMs: number; maxHoldMs?: number } = { idleLockMs: 60_000 };
+  /** Participants may save copies on their own PCs. Stays as it was when the session ends, not when removed from it. */
+  guestSave = false;
   /** Presenter mode: user id of the presenter, null when nobody presents (or offline). */
   presenter: string | null = null;
 
@@ -173,6 +177,8 @@ export class CoworkSession {
   private retry = 0;
   private stopped = false;
   private loading = false;
+  /** The editor holds the shared document with all edits it was sent; stays true when the connection ends. */
+  private whole = false;
   private backlog: Array<string | Uint8Array> = [];
   private timers: number[] = [];
   private llmAvailable = false;
@@ -230,6 +236,16 @@ export class CoworkSession {
   /** Host: allow or stop recording suggestion choices in this session. */
   setTrainConsent(on: boolean): void {
     this.send({ t: 'trainConsent', on });
+  }
+
+  /** Host: let participants save copies on their own PCs, or stop it. */
+  allowGuestSave(on: boolean): void {
+    this.send({ t: 'guestSave', on });
+  }
+
+  /** The document on the screen is not (or no longer) the shared one: loading, or to be loaded again. */
+  get fetching(): boolean {
+    return !this.whole;
   }
 
   /** Presenter mode: take the presenter role (`true`) or end my own (`false`). */
@@ -451,6 +467,7 @@ export class CoworkSession {
   private askAgain(text: string, level: 'info' | 'warn' = 'warn'): void {
     this.emit({ t: 'notice', level, text });
     this.loseSync();
+    this.whole = false;
     this.resyncAt = Date.now();
     this.send({ t: 'resync' });
     this.emit({ t: 'locks' }); // input stops until the document is back
@@ -544,6 +561,7 @@ export class CoworkSession {
   private async start(w: Extract<ServerMsg, { t: 'welcome' }>, base: Uint8Array): Promise<void> {
     this.welcome = null;
     this.loading = true;
+    this.whole = false;
     const ws = this.ws;
     try {
       this.you = w.you;
@@ -551,6 +569,7 @@ export class CoworkSession {
       this.users = w.users;
       this.checkpoints = w.checkpoints;
       this.settings = w.settings;
+      this.guestSave = w.guestSave === true;
       this.serverLocks = w.locks;
       this.loseSync();
       await this.port.loadDocument(base, w.doc);
@@ -582,6 +601,7 @@ export class CoworkSession {
           return () => window.clearTimeout(t);
         },
       });
+      this.whole = true;
       this.resyncAt = 0;
       this.loadFailures = 0;
       this.frozenBy = w.freeze?.holder ?? null;
@@ -692,7 +712,15 @@ export class CoworkSession {
         this.emit({ t: 'entries', added: this.entries.filter((e) => !known.has(e.id)).map((e) => e.name) });
         return;
       }
+      case 'guestSave':
+        this.guestSave = msg.on === true;
+        this.emit({ t: 'guestSave' });
+        return;
       case 'bye':
+        if (msg.reason === 'kicked' && this.guestSave) {
+          this.guestSave = false;
+          this.emit({ t: 'guestSave' });
+        }
         this.stopped = msg.reason !== 'replaced' ? true : this.stopped;
         this.emit({
           t: 'status',

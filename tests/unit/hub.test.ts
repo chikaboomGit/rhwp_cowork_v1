@@ -641,6 +641,32 @@ test('profile changes reach everyone; people who left stay in the list until kic
   }
 });
 
+test('saving by participants: only the host allows it, everyone hears it, newcomers and resyncs get it with the welcome', () => {
+  const s = setup();
+  try {
+    const kim = s.join('김민수');
+    assert.equal(kim.c.last('welcome')!.guestSave, false, 'off at the start');
+    s.send(kim, { t: 'guestSave', on: true });
+    s.hub.setRole(kim.p.id, 'admin');
+    s.send(kim, { t: 'guestSave', on: true });
+    assert.equal(s.host.c.last('guestSave'), undefined, 'not a participant, not an admin');
+
+    s.send(s.host, { t: 'guestSave', on: true });
+    for (const p of [s.host, kim]) assert.deepEqual(p.c.last('guestSave'), { t: 'guestSave', on: true });
+    assert.equal(s.join('이영희').c.last('welcome')!.guestSave, true);
+    s.send(s.host, { t: 'guestSave', on: true });
+    assert.equal(kim.c.all('guestSave').length, 1, 'said once');
+
+    // anything but `true` stops it
+    s.send(s.host, { t: 'guestSave', on: 'yes' } as unknown as ClientMsg);
+    assert.equal(kim.c.last('guestSave')!.on, false);
+    s.send(kim, { t: 'resync' });
+    assert.equal(kim.c.last('welcome')!.guestSave, false);
+  } finally {
+    s.cleanup();
+  }
+});
+
 test('presenter mode: anyone takes it, the view goes to the others, it ends by pressing again or leaving', async () => {
   const s = setup();
   try {

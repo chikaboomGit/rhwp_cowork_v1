@@ -60,6 +60,7 @@ import {
 import { CoworkSession, type EditorPort } from './session.ts';
 import { takeSessionKey } from './secure-channel.ts';
 import { loadSavedProfile, saveProfile, type ShellProfile } from './profile-store.ts';
+import { copyName, isTablet } from './guest-save.ts';
 import { cleanMemoName, memoAuthorName } from './memo-author.ts';
 import { runFormatCopy, runFormatPaste } from './format-copy.ts';
 import { autocompleteOn, SharePanel, type ShellFirewall } from './share-panel.ts';
@@ -239,18 +240,98 @@ const autocomplete = new Autocomplete({
 const BLOCKED_COMMANDS = new Set(['file:new-doc', 'file:open', 'file:open-recent', 'edit:compare-documents', 'edit:document-history']);
 // Only the host saves, exports or prints (0.9.3, user decision 2026-12-18): no copies on participant PCs
 // or tablets. These are all of rhwp-studio's commands that write a file (print: "PDF로 저장").
+// The host may let participants save (user decision 2026-12-31, share panel): the commands of
+// GUEST_SAVE_COMMANDS then write an HWPX copy on their own PC (`saveCopy`), never on a tablet. The rest stays the host's.
 const HOST_ONLY_COMMANDS = ['file:save-as', 'file:save-as-hwp', 'file:save-as-hwpx', 'file:print-to-pdf', 'file:export-html', 'file:export-doc', 'file:print'];
 const HOST_ONLY_TEXT = '공동편집 중에는 호스트만 저장·인쇄할 수 있습니다. 문서는 호스트 PC에 저장됩니다.';
+const GUEST_SAVE_COMMANDS = ['file:save', 'file:save-as', 'file:save-as-hwpx'];
+const ON_TABLET = isTablet(navigator);
 /** 양식 > 양식으로 저장… (the host's, not for DRM documents; user decisions 2026-12-22). */
 const FORM_SAVE_COMMAND = 'cowork:save-form';
 /** This editor joined as a participant: saving and printing stay closed, also after the session ends. */
 let participant = false;
+/** Shows the save items again; null while they are shown. */
+let showSaving: (() => void) | null = null;
+/** What this participant was last told about saving. */
+let toldSaving = false;
+
+const maySaveCopy = (): boolean => session.guestSave && !ON_TABLET;
 
 function becameParticipant(): void {
-  if (participant) return;
-  participant = true;
-  hideCommands([...HOST_ONLY_COMMANDS, FORM_SAVE_COMMAND]);
-  document.documentElement.classList.add('rc-no-print'); // the browser's own print shows nothing (cowork.css)
+  if (!participant) {
+    participant = true;
+    hideCommands([...HOST_ONLY_COMMANDS.filter((id) => !GUEST_SAVE_COMMANDS.includes(id)), FORM_SAVE_COMMAND]);
+    document.documentElement.classList.add('rc-no-print'); // the browser's own print shows nothing (cowork.css)
+  }
+  updateSaving();
+}
+
+/** The host allowed participants to save, or stopped it: the menu items come and go. */
+function updateSaving(): void {
+  if (!participant) return;
+  const may = maySaveCopy();
+  if (may) {
+    showSaving?.();
+    showSaving = null;
+  } else {
+    showSaving ??= hideCommands(GUEST_SAVE_COMMANDS.filter((id) => id !== 'file:save')); // [저장] explains
+  }
+  if (may === toldSaving) return;
+  toldSaving = may;
+  toast(may ? '호스트가 저장을 허용했습니다. [저장](Ctrl+S)을 누르면 이 PC에 사본(.hwpx)을 저장합니다.' : '이제 참여자는 저장할 수 없습니다. 문서는 호스트 PC에 저장됩니다.');
+}
+
+/** Why a participant's save, export or print does not run. */
+function closedText(id: string): string {
+  if (!session.guestSave) return HOST_ONLY_TEXT;
+  if (GUEST_SAVE_COMMANDS.includes(id)) return '태블릿과 휴대전화에서는 저장할 수 없습니다. PC에서 참여하면 저장할 수 있습니다.';
+  const closed = '인쇄와 다른 형식으로 내보내기는 호스트만 할 수 있습니다.';
+  return ON_TABLET ? closed : `${closed} [저장](Ctrl+S)으로 사본(.hwpx)을 저장할 수 있습니다.`;
+}
+
+let savingCopy = false;
+
+/**
+ * A participant's own copy of the document as it is on this screen. The browser asks for the place where it can
+ * (its own address or https only); over the LAN it is a download (the desktop app asks for the place then).
+ */
+async function saveCopy(): Promise<void> {
+  if (savingCopy) return;
+  if (session.fetching) {
+    toast('문서를 불러오는 중입니다. 잠시 뒤 다시 저장하세요.');
+    return;
+  }
+  savingCopy = true;
+  try {
+    const name = copyName(session.doc?.name ?? '');
+    const pick = (window as unknown as { showSaveFilePicker?(o: object): Promise<FileSystemFileHandle> }).showSaveFilePicker;
+    const file = await pick?.call(window, { suggestedName: name, types: [{ description: '한글 문서(HWPX)', accept: { 'application/hwp+zip': ['.hwpx'] } }] });
+    // the host may have changed their mind, or the document may be loading again, while the place was chosen
+    if (!maySaveCopy() || session.fetching) {
+      toast(maySaveCopy() ? '문서를 불러오는 중이라 저장하지 못했습니다. 다시 저장하세요.' : HOST_ONLY_TEXT);
+      return;
+    }
+    const blob = new Blob([port.exportDocument('hwpx') as BlobPart], { type: 'application/hwp+zip' });
+    if (file) {
+      const out = await file.createWritable();
+      await out.write(blob);
+      await out.close();
+      toast(`이 PC에 사본을 저장했습니다: ${file.name}`);
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    toast(`사본을 이 PC로 내려받습니다: ${name}`);
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') return; // the user closed the dialog
+    console.error('[cowork] saving a copy failed', err);
+    toast(`사본을 저장하지 못했습니다: ${(err as Error).message}`);
+  } finally {
+    savingCopy = false;
+  }
 }
 
 installStudioHooks({
@@ -267,7 +348,8 @@ installStudioHooks({
       return false;
     }
     if (participant && (id === 'file:save' || HOST_ONLY_COMMANDS.includes(id))) {
-      toast(HOST_ONLY_TEXT);
+      if (GUEST_SAVE_COMMANDS.includes(id) && maySaveCopy()) void saveCopy();
+      else toast(closedText(id));
       return false;
     }
     if (!started) return true;
@@ -564,6 +646,10 @@ async function boot(): Promise<void> {
         void seedDictionary();
         break;
       case 'train':
+        panel.render();
+        break;
+      case 'guestSave':
+        updateSaving();
         panel.render();
         break;
       case 'waiting':
