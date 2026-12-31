@@ -25,6 +25,7 @@ import { SymbolsDialog } from '@/ui/symbols-dialog';
 import { FieldInsertDialog } from '@/ui/field-insert-dialog';
 import { FieldEditDialog } from '@/ui/field-edit-dialog';
 import { TableCellPropsDialog } from '@/ui/table-cell-props-dialog';
+import { CellBorderBgDialog } from '@/ui/cell-border-bg-dialog';
 import { PageSetupDialog } from '@/ui/page-setup-dialog';
 import { MemoEditError, requireMemoSuccess } from '@/core/memo-editor';
 import {
@@ -36,8 +37,8 @@ import {
   loadStoredLocalFonts,
 } from '@/core/local-fonts';
 import type { DocumentPosition, SelectionRect } from '@/core/types';
-import type { OperationDescriptor } from '@/engine/command';
-import { cellPathForEdit } from '@/engine/command';
+import type { EditCommand, OperationDescriptor } from '@/engine/command';
+import { cellPathForEdit, SetCellBorderFillCommand } from '@/engine/command';
 import { findResizeCompensationNeighbors } from '@/engine/table-resize-updates';
 import { defaultShortcuts, matchShortcut, type ShortcutDef } from '@/command/shortcut-map';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -56,6 +57,9 @@ import {
   type ParaAddr,
 } from '../../protocol/src/index.ts';
 import { callOriginal } from './capture.ts';
+import {
+  blockLines, NO_LINE, OUTSIDE, planLines, type BlockLines, type BorderBlock, type BorderTable, type BorderZone, type CellLines, type Line, type Side,
+} from './cell-borders.ts';
 import type { MemoEntry } from './memo-ref.ts';
 import {
   buildClip, CAPTION, cellCss, cellsInRange, cellsText, CLIP_KINDS, cropShare, cutRect, cutSizes, findZones, hasMore, modelComment, paraMarks, pastedLook, readClip,
@@ -3283,6 +3287,298 @@ export function installPageSetupLayout(arrange: (parts: PageSetupParts) => (() =
   };
 }
 
+/** What the 테두리 tab of 셀 테두리/배경 is built from (border-dialog.ts). */
+export interface BorderTabParts {
+  /** "하나의 셀처럼 적용": the block has no lines inside. */
+  asOne: boolean;
+  /** The lines of the cells the dialog is about, as they are drawn now. */
+  lines(): BlockLines;
+  /** rhwp's 적용 범위. */
+  scope: HTMLElement;
+}
+
+export interface BorderTab {
+  element: HTMLElement;
+  /** The directions to change, with their new lines. */
+  chosen(): Partial<Record<Side, Line>>;
+  /** 적용 범위 changed: the lines of the cells it is about now. */
+  refresh(lines: BlockLines): void;
+}
+
+/** Several commands of one table as one: one entry in the history, one undo step. */
+class TableBorderCommand implements EditCommand {
+  readonly type = 'setCellBorderFill'; // gates.ts REGION_COMMANDS
+  readonly timestamp = Date.now();
+  private readonly parts: readonly EditCommand[];
+  private readonly current: () => boolean;
+  private readonly caret: DocumentPosition;
+  private done: EditCommand[] = [];
+
+  /** `current`: the table is still the one `parts` were made for (the lock may have come later). */
+  constructor(parts: readonly EditCommand[], current: () => boolean, caret: DocumentPosition) {
+    this.parts = parts;
+    this.current = current;
+    this.caret = caret;
+  }
+
+  execute(wasm: WasmBridge): DocumentPosition {
+    this.done = [];
+    if (!this.current()) {
+      toast('다른 사람이 표를 바꾸어 테두리/배경을 적용하지 못했습니다. 다시 해 주세요.');
+      return { ...this.caret };
+    }
+    try {
+      for (const c of this.parts) {
+        c.execute(wasm);
+        if (!c.isNoOp?.()) this.done.push(c);
+      }
+    } catch (err) {
+      this.undo(wasm); // the part that failed took itself back
+      this.done = [];
+      throw err;
+    }
+    return { ...this.caret };
+  }
+
+  undo(wasm: WasmBridge): DocumentPosition {
+    for (const c of [...this.done].reverse()) c.undo(wasm);
+    return { ...this.caret };
+  }
+
+  discard(wasm: WasmBridge): void {
+    for (const c of this.done) c.discard?.(wasm);
+    this.done = [];
+  }
+
+  isNoOp(): boolean {
+    return this.done.length === 0;
+  }
+
+  mergeWith(): null {
+    return null;
+  }
+
+  snapshotResourceCount(): number {
+    return 0;
+  }
+}
+
+interface TableRef {
+  sec: number;
+  ppi: number;
+  ci: number;
+  cellPath?: PathStep[];
+}
+
+const LINE_KEYS = ['borderLeft', 'borderRight', 'borderTop', 'borderBottom'] as const;
+const linesOf = (p: Any) => LINE_KEYS.map((k) => (p[k] ? { type: p[k].type, width: p[k].width, color: p[k].color } : NO_LINE)) as unknown as BorderTable['cells'][number]['lines'];
+
+/** rhwp's command puts the same lines on all its cells; here every cell gets its own (and `look`, the same for all). */
+class CellLinesCommand extends SetCellBorderFillCommand {
+  private readonly lines: ReadonlyMap<number, CellLines>;
+
+  constructor(t: TableRef, cells: number[], look: Any, lines: ReadonlyMap<number, CellLines>, caret: DocumentPosition) {
+    super(t.sec, t.ppi, t.ci, { kind: 'cells', cellIdxes: cells }, { ...look, borderPaintSides: [false, false, false, false] }, caret, t.cellPath);
+    this.lines = lines;
+  }
+
+  override execute(wasm: WasmBridge): DocumentPosition {
+    const own = (cellIdx: number, look: Any) => {
+      const lines = this.lines.get(cellIdx) ?? [];
+      const props = { ...look, borderPaintSides: LINE_KEYS.map((_, i) => Boolean(lines[i])) };
+      LINE_KEYS.forEach((k, i) => lines[i] && (props[k] = lines[i]));
+      return props;
+    };
+    const bridge = wasm as Any;
+    return super.execute(new Proxy(bridge, {
+      get: (_t, key) => {
+        if (key === 'setCellProperties') return (sec: number, ppi: number, ci: number, cell: number, look: Any) => bridge.setCellProperties(sec, ppi, ci, cell, own(cell, look));
+        if (key === 'setCellPropertiesByPath') return (sec: number, ppi: number, path: PathStep[], cell: number, look: Any) => bridge.setCellPropertiesByPath(sec, ppi, path, cell, own(cell, look));
+        const v = bridge[key];
+        return typeof v === 'function' ? v.bind(bridge) : v;
+      },
+    }));
+  }
+}
+
+/** The lines of a table and of its zones. */
+function borderTable(t: TableRef): BorderTable {
+  const wasm = studio!.wasm;
+  const at = tableAt(t.sec, t.ppi, t.ci, t.cellPath);
+  const table = sizedPlaces(wasm, at);
+  return {
+    cells: table.map((c) => ({ ...c, lines: linesOf(wasm.getCellOwnPropertiesByPath(at.sec, at.ppi, at.path, c.cellIdx)) })),
+    zones: tableZones(wasm, at, at.path).map(({ props, ...z }) => ({ ...z, lines: linesOf(props) })),
+  };
+}
+
+/** Row, column and spans of every cell of a table. */
+function sizedPlaces(wasm: Any, at: TableAt): CellPlace[] {
+  const outer = at.path.slice(0, -1);
+  const own = at.path[at.path.length - 1]!;
+  const n = wasm.getTableDimensionsByPath(at.sec, at.ppi, JSON.stringify(at.path)).cellCount as number;
+  return Array.from({ length: n }, (_, cellIdx) => {
+    const { row, col, rowSpan, colSpan } = wasm.getCellInfoByPath(at.sec, at.ppi, JSON.stringify([...outer, { ...own, cellIndex: cellIdx }]));
+    return { cellIdx, row, col, rowSpan, colSpan };
+  });
+}
+
+const FILL_KEYS = ['fillType', 'fillColor', 'patternColor', 'patternType'] as const;
+const DIAGONAL_KEYS = ['diagonalLine', 'diagonalSlash', 'diagonalBackSlash', 'diagonalWidth', 'diagonalColor', 'centerLine'] as const;
+
+/**
+ * 셀 테두리/배경 (L, C, B, F with a block of cells) as in Hangul (user report 2026-12-31): `build` makes the 테두리 tab, which
+ * tells the outside of the block from its inside, and only what was changed in the dialog is applied. rhwp put the four
+ * lines on every cell, and with them the fill and the diagonals of the first one: changing a line of four cells of
+ * different colours made them all the colour of the first. "하나의 셀처럼" did the same to the block, and its lines, kept on
+ * the table and drawn over the cells' own, hid what was set for the cells later (planLines). One command, one undo step.
+ * Uses the dialog's private members by name (tableCtx, cellIdx, applyMode, selectionRange, panels, …ScopeRadios,
+ * buildScopeSection) and its [확인] with stand-ins for what fill, diagonals and scope were chosen: re-check on rhwp upgrades.
+ */
+export function installCellBorderDialog(build: (parts: BorderTabParts) => BorderTab): void {
+  const P = CellBorderBgDialog.prototype as Any;
+  interface Own {
+    tab: BorderTab;
+    table: BorderTable;
+    block(table: BorderTable): BorderBlock;
+    lines(): BlockLines;
+    used: Set<string>;
+  }
+  const dialogs = new WeakMap<object, Own>();
+  const radios = (d: Any) => [d.borderScopeRadios, d.bgScopeRadios, d.diagScopeRadios].filter(Array.isArray) as HTMLInputElement[][];
+  const origTab = P.buildBorderTab;
+  P.buildBorderTab = function (this: Any): HTMLElement {
+    try {
+      const table = borderTable(this.tableCtx);
+      const asOne = this.applyMode === 'asOne';
+      const range = this.selectionRange as CellRange | null;
+      const picked = range ? (studio!.ih as Any).cursor.getResolvedCellSelection?.() : null;
+      const block = (t: BorderTable): BorderBlock => {
+        const all = (this.borderScopeRadios as HTMLInputElement[] | undefined)?.find((r) => r.checked)?.value === 'all';
+        if (all) {
+          const [rows, cols] = [Math.max(...t.cells.map((c) => c.row + c.rowSpan)), Math.max(...t.cells.map((c) => c.col + c.colSpan))];
+          return { cells: new Set(t.cells.map((c) => c.cellIdx)), range: { startRow: 0, startCol: 0, endRow: rows - 1, endCol: cols - 1 } };
+        }
+        const one = t.cells.find((c) => c.cellIdx === this.cellIdx)!;
+        const own = range ?? { startRow: one.row, startCol: one.col, endRow: one.row + one.rowSpan - 1, endCol: one.col + one.colSpan - 1 };
+        const inside = picked?.cellIndices?.length ? (picked.cellIndices as number[])
+          : t.cells.filter((c) => c.row <= own.endRow && c.row + c.rowSpan > own.startRow && c.col <= own.endCol && c.col + c.colSpan > own.startCol).map((c) => c.cellIdx);
+        return { cells: new Set(inside), range: own };
+      };
+      const lines = () => {
+        const all = blockLines(table, block(table));
+        return asOne ? Object.fromEntries(OUTSIDE.filter((s) => s in all).map((s) => [s, all[s]])) : all;
+      };
+      const scope = this.buildScopeSection('border') as HTMLElement;
+      const tab = build({ asOne, lines, scope });
+      dialogs.set(this, { tab, table, block, lines, used: new Set() });
+      return tab.element;
+    } catch (e) {
+      console.warn('[cowork] 셀 테두리/배경', e);
+      return origTab.call(this);
+    }
+  };
+  const origPreview = P.updateBorderPreview;
+  P.updateBorderPreview = function (this: Any) {
+    if (!dialogs.has(this)) origPreview.call(this);
+  };
+  const origShow = P.show;
+  P.show = function (this: Any) {
+    origShow.call(this);
+    const own = dialogs.get(this);
+    if (!own) return;
+    // which tabs were used: what nobody touched is not applied to the other cells
+    for (const panel of (this.panels ?? []) as HTMLElement[]) {
+      const note = (e: Event) => {
+        if (e.type !== 'click' || (e.target as Element).closest('input, select, button, label')) own.used.add(panel.dataset.tab ?? '');
+      };
+      for (const type of ['input', 'change', 'click']) panel.addEventListener(type, note);
+    }
+    // 적용 범위 is one setting, shown on every tab
+    for (const r of radios(this).flat()) {
+      r.addEventListener('change', () => {
+        for (const other of radios(this).flat()) other.checked = other.value === r.value;
+        own.tab.refresh(own.lines());
+      });
+    }
+  };
+  const origConfirm = P.onConfirm;
+  P.onConfirm = function (this: Any): unknown {
+    const own = dialogs.get(this);
+    const ih = studio?.ih as Any;
+    if (!own || !ih) return origConfirm.call(this);
+    const caret = ih.getCursorPosition() as DocumentPosition;
+    // rhwp's own [확인], its command caught: what the 배경 and 대각선 tabs say
+    let made: Any = null;
+    const { services } = this;
+    this.services = { getInputHandler: () => ({ getCursorPosition: () => caret, executeOperation: (d: Any) => (made = d.command) }) };
+    try {
+      origConfirm.call(this);
+    } finally {
+      this.services = services;
+    }
+    if (!made?.props) return false;
+    const look: Any = {};
+    for (const [tab, keys] of [['background', FILL_KEYS], ['diagonal', DIAGONAL_KEYS]] as const) {
+      if (own.used.has(tab)) for (const k of keys) if (made.props[k] !== undefined) look[k] = made.props[k];
+    }
+    const ref = this.tableCtx as TableRef;
+    const places = (t: { cells: readonly CellPlace[] }) => t.cells.map((c) => `${c.row},${c.col},${c.rowSpan},${c.colSpan}`).join(' ');
+    const was = places(own.table);
+    const at = tableAt(ref.sec, ref.ppi, ref.ci, ref.cellPath);
+    const current = () => {
+      try {
+        return places({ cells: sizedPlaces(studio!.wasm, at) }) === was;
+      } catch {
+        return false;
+      }
+    };
+    const table = current() ? borderTable(ref) : own.table;
+    const parts = borderEdits(ref, table, own.block(table), own.tab.chosen(), look, made.target.kind === 'zone', caret);
+    if (!parts.length) return true;
+    const desc = { kind: 'command', command: new TableBorderCommand(parts, current, caret) } as OperationDescriptor;
+    operationTables.set(desc, regionOfTable(ref.sec, ref.ppi, ref.ci, ref.cellPath));
+    try {
+      ih.executeOperation(desc);
+      return true;
+    } catch (err) {
+      console.warn('[cowork] 셀 테두리/배경', err);
+      return false;
+    }
+  };
+}
+
+/** The commands that give the block its new lines (`set`) and `look` (fill, diagonals), for each cell or as one cell. */
+function borderEdits(ref: TableRef, t: BorderTable, block: BorderBlock, set: Partial<Record<Side, Line>>, look: Any, asOne: boolean, caret: DocumentPosition): EditCommand[] {
+  const parts: EditCommand[] = [];
+  const zoneCommand = (range: BorderBlock['range'], props: Any) =>
+    new SetCellBorderFillCommand(ref.sec, ref.ppi, ref.ci, { kind: 'zone', range: { startRow: range.startRow, startCol: range.startCol, endRow: range.endRow, endCol: range.endCol } }, props, caret, ref.cellPath);
+  const cellCommand = (cells: number[], own: Any, lines: ReadonlyMap<number, CellLines>) => new CellLinesCommand(ref, cells, own, lines, caret);
+  const r = block.range;
+  const zone: BorderZone | undefined = asOne
+    ? t.zones.find((z) => z.startRow === r.startRow && z.startCol === r.startCol && z.endRow === r.endRow && z.endCol === r.endCol) : undefined;
+  // as one cell: the lines go to the zone; "선 없음" there would leave those of the cells, so they go as well
+  const direct = !asOne || zone ? set : Object.fromEntries(Object.entries(set).filter(([, l]) => l.type === 0));
+  const plan = planLines(t, block, direct, zone);
+  for (const { zone: z, sides } of plan.zones) {
+    parts.push(zoneCommand(z, { borderFillId: z.border, ...Object.fromEntries(sides.map((i) => [LINE_KEYS[i]!, NO_LINE])) }));
+  }
+  if (plan.keep.size) parts.push(cellCommand([...plan.keep.keys()], {}, plan.keep));
+  if (!asOne) {
+    const cells = Object.keys(look).length ? [...block.cells] : [...plan.cells.keys()];
+    if (cells.length) parts.push(cellCommand(cells, look, plan.cells));
+    return parts;
+  }
+  if (Object.keys(look).length || Object.values(set).some((l) => zone || l.type !== 0)) {
+    // a new zone says nothing about the lines that were not chosen: those of the cells go on showing there
+    const lines = Object.fromEntries(OUTSIDE.map((s, i) => [LINE_KEYS[i]!, set[s] ?? (zone ? undefined : NO_LINE)]).filter(([, l]) => l));
+    parts.push(zoneCommand(r, { borderFillId: zone?.border ?? 0, ...lines, ...look }));
+  }
+  const gone = new Map([...plan.cells].map(([i, l]) => [i, l.map((x) => (x?.type === 0 ? x : undefined)) as CellLines] as const).filter(([, l]) => l.some(Boolean)));
+  if (gone.size) parts.push(cellCommand([...gone.keys()], {}, gone));
+  return parts;
+}
+
 /** Section of the caret (body, cell, note, header / footer). */
 function caretSection(): number {
   const a = caretAddr();
@@ -3514,8 +3810,23 @@ function topDialog(): HTMLElement | null {
  * rhwp's 문단 모양 (Alt+T) and 셀 나누기 left the focus in the document: Esc or Tab did nothing to the dialog, and
  * what was typed went into the text behind it. [설정] gets the focus, as rhwp's other dialogs do it; in 셀 나누기
  * the number of rows. (문자표 leaves it in the document on purpose: typing goes on between the characters.)
+ * Tab goes round the fields and buttons of the dialog: rhwp dropped it on a button, and its dialogs open on [확인], so it
+ * led nowhere; from the last field it left the dialog. (Dialogs with a Tab of their own keep that.)
  */
 function installDialogFocus(): void {
+  (ModalDialog.prototype as Any).onTabKey = function (this: Any, e: KeyboardEvent): boolean {
+    if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return false;
+    const stops = [...(this.dialog as HTMLElement).querySelectorAll<HTMLElement>(`${FIELD}, button, a[href], [tabindex]`)].filter(
+      (el) => el.tabIndex >= 0 && visible(el) && !(el as HTMLInputElement).disabled && (!isRadio(el) || el === radioStop(el)),
+    );
+    const from = document.activeElement as HTMLElement | null;
+    const at = stops.indexOf(isRadio(from) ? radioStop(from) : from!);
+    const to = stops[(at + (e.shiftKey ? (at < 0 ? 0 : -1) : 1) + stops.length) % stops.length];
+    if (!to) return false;
+    to.focus();
+    if (to instanceof HTMLInputElement && /^(text|number|search)$/.test(to.type)) to.select();
+    return true;
+  };
   const split = CellSplitDialog.prototype as Any;
   const showSplit = split.show;
   split.show = function (this: Any) {
@@ -3536,6 +3847,12 @@ function installDialogFocus(): void {
 }
 
 const FIELD = 'input:not([type=hidden]), select, textarea';
+const isRadio = (el: Element | null): el is HTMLInputElement => el instanceof HTMLInputElement && el.type === 'radio';
+/** The one button of a radio group Tab stops at: the chosen one, else the first. */
+function radioStop(el: HTMLInputElement): HTMLInputElement {
+  const group = [...(el.closest('.dialog-wrap') ?? document).querySelectorAll<HTMLInputElement>('input[type=radio]')].filter((r) => el.name && r.name === el.name && visible(r) && !r.disabled);
+  return group.find((r) => r.checked) ?? group[0] ?? el;
+}
 
 function visible(el: Element): boolean {
   return (el as HTMLElement).offsetParent !== null;

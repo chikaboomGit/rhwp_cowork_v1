@@ -1655,10 +1655,14 @@ async function main(): Promise<void> {
     await focusDoc(kim);
     await kim.page.keyboard.press('ArrowDown'); // paragraph 0 belongs to lee now
     await sleep(300);
+    const held = await Promise.all(peers.map((p) => p.page.evaluate(() => {
+      const g = (window as Any).__rhwpCowork;
+      return JSON.stringify({ me: g.session.you?.id, caret: g.caret?.(), locks: g.session.locks() });
+    })));
     await kim.page.keyboard.type('Z');
     await converge(peers);
     const after = (await state(park)).runs as Array<{ runs: Array<{ author: string }> }>;
-    assert.ok(after.length > 0 && after.every((e) => e.runs.every((r) => r.author === sKim.you)), 'only edits after the checkpoint are highlighted');
+    assert.ok(after.length > 0 && after.every((e) => e.runs.every((r) => r.author === sKim.you)), `only edits after the checkpoint are highlighted; before typing: ${held.join(' | ')}`);
     console.log('✔ checkpoint saved a confirmed copy and reset the highlights');
 
     // participants do not save, export or print (0.9.3): every such command only explains, nothing is
@@ -2123,6 +2127,25 @@ async function locksChecks({ host, browser, base, peers }: OwnSession): Promise<
   await lineIs('undone again', 0, l0);
   await converge(peers);
   console.log('✔ a click while someone else has the whole document: no reload, and the place is locked afterwards');
+
+  // kim goes away: the paragraph is free once the lock ended, and stays free while the host types elsewhere (every edit
+  // draws kim's caret again, which took the lock again for a minute); kim's next key takes it back
+  const settings = (host.hub as Any).opts as { idleLockMs: number };
+  const usual = settings.idleLockMs;
+  const kimHolds = () => kim.page.evaluate(() => (window as Any).__rhwpCowork.session.myLock('para')?.target.addr.para === 0);
+  settings.idleLockMs = 1_500;
+  for (const p of [h, kim]) await p.page.evaluate(() => ((window as Any).__rhwpCowork.session.settings.idleLockMs = 1_500));
+  await waitFor('the lock of kim, who is away, ended', async () => !(await kimHolds()), 5_000);
+  for (const c of 'abc') {
+    await kb.type(c);
+    await sleep(400);
+    assert.ok(!(await kimHolds()), 'somebody who is away does not take the paragraph again');
+  }
+  await kim.page.keyboard.press('ArrowRight');
+  await waitFor('kim is back', kimHolds, 3_000);
+  await converge(peers);
+  settings.idleLockMs = usual;
+  console.log('✔ somebody away does not take a paragraph again when others edit; a key takes it back');
 }
 
 type TestCell = { row: number; col: number; text: string; box: { left: number; top: number; width: number; height: number }; look: Any };
@@ -2440,6 +2463,62 @@ async function tablesChecks({ host, browser, base, peers }: OwnSession): Promise
   await chord(h, ['Control'], 'KeyZ');
   await gridIs('undone', now);
   console.log('✔ tables: L, C, B, F, P with a block of cells open their dialogs (Korean IME too); copied cells bring their colours; a paste from Hangul into a cell');
+
+  // 테두리 (user report 2026-12-31): outside and inside of the block apart, the colours of the cells stay, one undo step
+  /** Width index of the lines of the four cells of the block 0,1 - 1,2: left right top bottom, on every PC. */
+  const linesAre = async (what: string, want: string) => {
+    let got: string[] = [];
+    await waitFor(`${what}: lines ${want}`, async () => {
+      got = await Promise.all(peers.map(async (q) => (await tables(q))[0]!.filter((c) => c.row < 2 && (c.col === 1 || c.col === 2))
+        .map((c) => ['Left', 'Right', 'Top', 'Bottom'].map((side) => { const l = (c.look.props as Any)[`border${side}`]; return l.type === 1 ? l.width : `(${l.type})`; }).join('')).join(' ')));
+      return got.every((g) => g === want);
+    }, 8_000).catch((e) => {
+      throw new Error(`${e.message}\n  got ${got.join(' and ')}`);
+    });
+  };
+  /** The focus goes on with Tab until it is on the item called `name`. */
+  const tabTo = async (name: string) => {
+    for (let i = 0; i < 40; i++) {
+      if ((await h.page.evaluate(() => { const a = document.activeElement!; return a.getAttribute('aria-label') ?? a.textContent!.trim(); })) === name) return;
+      await kb.press('Tab');
+    }
+    throw new Error(`Tab does not reach ${name}`);
+  };
+  await linesAre('before', '1111 1111 1111 1111');
+  await block([0, 1], [1, 2]);
+  await kb.press('KeyL');
+  await waitFor('셀 테두리/배경', async () => (await dialogShown()) !== '', 5_000);
+  await tabTo('바깥쪽'); // keys only
+  await kb.press('Space');
+  await h.page.select('.rc-bd select', '7'); // 0.5 mm goes to the pressed button at once (선 모양 바로 적용)
+  await tabTo('안쪽');
+  await kb.press('Space');
+  await h.page.click('.rc-bd-types input[aria-label="파선"]'); // to all that are down
+  await tabTo('바깥쪽');
+  await kb.press('Space'); // off: the old lines
+  await kb.press('Enter'); // on a button of the dialog Enter presses that
+  await kb.press('Space');
+  await tabTo('확인');
+  await kb.press('Enter');
+  await linesAre('안쪽', '1(2)1(2) (2)11(2) 1(2)(2)1 (2)1(2)1');
+  await fillsAre('안쪽', '.Y...YBB..BB');
+  await chord(h, ['Control'], 'KeyZ');
+  await linesAre('undone', '1111 1111 1111 1111');
+  await fillsAre('undone', '.Y...YBB..BB');
+  await block([0, 1], [1, 2]);
+  await kb.press('KeyL');
+  await waitFor('셀 테두리/배경', async () => (await dialogShown()) !== '', 5_000);
+  await h.page.select('.rc-bd select', '7');
+  await h.page.click('.rc-bd-btn[title="바깥쪽"]');
+  await h.page.click('.modal-overlay .dialog-btn-primary');
+  await linesAre('바깥쪽', '7171 1771 7117 1717'); // over the coloured area of F as well, whose own lines gave way
+  const zoneLines = async (q: Client) => (await tables(q))[0]!.filter((c) => c.row === 1 && c.col === 2).map((c) => { const z = c.look.zone as Any; return [z.borderLeft.type, z.borderTop.type]; }).join();
+  if ((await zoneLines(h)) !== (await zoneLines(kim))) throw new Error('the zones differ');
+  await fillsAre('바깥쪽', '.Y...YBB..BB');
+  await chord(h, ['Control'], 'KeyZ');
+  await linesAre('undone', '1111 1111 1111 1111');
+  await sameTables('borders');
+  console.log('✔ tables: 테두리 of a block: 바깥쪽 and 안쪽 apart, buttons by mouse and keys, the colours of the cells stay, one undo step');
 
   // the whole table copied: the pasted one has the same widths, looks and texts
   await pick();

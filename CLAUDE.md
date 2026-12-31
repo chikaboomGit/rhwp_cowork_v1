@@ -59,7 +59,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
 - Editing never stops for good (user report 2026-12-30, 0.9.6; docs/rhwp-internals.md 12-6). Alone (one connected person): no region /
   range / document lock is asked for, the hub accepts class C without one (`mayEditAll`, 10 s grace after someone joins).
   Every `lock` request is answered (`id`), ends after 10 s in the editor and is dropped with the connection or a resync
-  (`ClientSync.control(send, drop)`); all locks but the document lock expire when idle. Longest hold: a paragraph / table
+  (`ClientSync.control(send, drop)`); all locks but the document lock expire when idle, and an editor nobody touched for that long asks for none (`Gates.lastInput`; every remote edit draws the caret again). Longest hold: a paragraph / table
   somebody waits for (a refused `para` request stays as a want) changes hands after `maxHoldMs` (3 min; `rhwp-cowork.json`
   `maxHoldMinutes`, 0 = no limit): `{t:'yield'}` to the holder, who sends their typing and unlocks; taken after `yieldMs`
   (5 s) otherwise (`settleWants`). Nobody waiting: no limit. rhwp-studio blocks all editing after a failed edit it cannot
@@ -76,9 +76,9 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   `HANCOM_FORMAT_KEYS` (`shortcut-keys.ts`, put into rhwp's own `defaultShortcuts` by `addShortcuts`; Alt+Shift+B / I / U / P / S,
   Ctrl+Shift+C / R / T, user report 2026-12-31); letters for a block of cells (H W L C B F P, as in Hangul) into `CELL_BLOCK_KEYS` (`hwp-keymap.ts`). In a dialog a letter works without Alt where no
   text can be typed, digits on a list or radio button go to its number field, and a dialog that opens takes the focus
-  (`installDialogFocus`; 문자표 keeps it in the document on purpose). Line spacing in points is pt x 200 in the document
+  (`installDialogFocus`; 문자표 keeps it in the document on purpose); Tab goes round its fields and buttons (rhwp dropped it on a button). Line spacing in points is pt x 200 in the document
   (`LINE_SPACING_RAW_PER_PT`; rhwp's 문단 모양 wrote x 100), Alt+Shift+Z / A step it by 1 pt, percentages by 10 %.
-- Tables (user reports 2026-12-30/31, docs/rhwp-internals.md 12-7 to 12-9): sizes by the mouse (lines between cells, the eight
+- Tables (user reports 2026-12-30/31, docs/rhwp-internals.md 12-7 to 12-9, 12-11): sizes by the mouse (lines between cells, the eight
   handles of a selected table, a press on any outer edge selects it) are worked out from what is drawn, not from what the
   cells store (`table-size.ts`); the operation names its table for the region lock (`operationTable`). Copied tables and
   cell blocks travel as Hangul's clipboard model plus our notes (`table-clip.ts`, `data-rhwp-model` / `data-rhwp-cells`
@@ -92,11 +92,15 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   the cells anew; tables inside a cell get whole rows / columns of one size (`equalTracks`). A call whose result depends on
   what this PC draws carries it (`WireCall.expect`, `drawnOutcome`): a PC that gets something else loads the document
   again, and the hub takes a new base at once instead of having it replayed.
+  셀 테두리/배경 (L C B F; user report 2026-12-31): the 테두리 tab is ours (`border-dialog.ts`, `installCellBorderDialog`), as in
+  Hangul: outside and inside lines of the block apart, only pressed directions and used tabs are applied (rhwp gave every
+  cell the lines, fill and diagonals of the first). Lines of a zone hide those of its cells, so a zone gives up a side that
+  would hide a new line (`planLines`, `cell-borders.ts`). Several commands, one undo step (`TableBorderCommand`).
 - Presenter mode (0.9.5, user decisions 2026-12-22, `presenter.ts`): a button above the [공동편집] chip. Anyone takes the
   presenter role (`present`), pressing again or leaving ends it (`hub.setPresenter`); the presenter's screen centre goes out
   as a `ViewSpot` (page index + position in the page at zoom 1; `viewSpot`/`scrollForSpot` in the adapter), at most every
   120 ms (hub drops < 40 ms), to everyone else, who glide it to their centre (300 ms ease-out, a jump first when farther
-  than two screens; user request: smooth, need not be instant) and keep their own zoom; attendees scroll freely until the next move. Nothing is stored; newcomers get the presenter and the last spot after their welcome.
+  than two screens; user request: smooth, need not be instant) and keep their own zoom; attendees scroll freely until the next move (their own scrolling ends a running glide). Nothing is stored; newcomers get the presenter and the last spot after their welcome.
 - 편집 용지 per section (user decision 2026-12-23, `installPageSetupScope` in the adapter): F7 opens the caret's section (rhwp's
   `file:page-setup` always opened section 0) and 적용 범위 is 현재 구역 / 문서 전체 / 새 구역으로 (rhwp ignored it). 새 구역으로
   is one snapshot op (one undo step): `splitSection` at the caret, then `setPageDef` of the new section. `setPageDef`,
@@ -248,7 +252,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   model server `llm-gateway.ts`, relay log `log-file.ts`, tunnel encryption `tunnel-cipher.ts`.
 - `packages/client/` — Vite entry that wraps rhwp-studio: `main.ts` (wiring), `capture.ts` + `op-catalog.ts` (recording edits),
   `remote-apply.ts` (in-place replay, undo policy), `gates.ts` (lock acquisition before edits), `session.ts` (WebSocket/ClientSync),
-  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (one card per section; + `qr-dialog.ts`, invite link QR codes), `form-dialog.ts` (양식 > 양식으로 저장…), `page-margins.ts` (F7 편집 용지 margins around a page preview, as in Hangul; rhwp's own boxes moved, Tab in reading order), `symbol-favorites.ts` (문자표 자주 쓰는 문자: kept per PC in the profile, `favoriteSymbols` in protocol; `profile.json` `symbols`), `zoom-buttons.ts` (zoom − % + left of the chip), `table-size.ts` / `table-clip.ts` (pure: table sizes by the mouse, tables on the clipboard), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
+  `overlays.ts` (lock bars, author highlights, change strip next to the scroll bar), `share-panel.ts` (one card per section; + `qr-dialog.ts`, invite link QR codes), `form-dialog.ts` (양식 > 양식으로 저장…), `page-margins.ts` (F7 편집 용지 margins around a page preview, as in Hangul; rhwp's own boxes moved, Tab in reading order), `symbol-favorites.ts` (문자표 자주 쓰는 문자: kept per PC in the profile, `favoriteSymbols` in protocol; `profile.json` `symbols`), `zoom-buttons.ts` (zoom − % + left of the chip), `table-size.ts` / `table-clip.ts` (pure: table sizes by the mouse, tables on the clipboard), `border-dialog.ts` / `cell-borders.ts` (테두리 tab of 셀 테두리/배경; pure: which line goes where), `hwp-keymap.ts`, `autocomplete.ts` (suggestion box, Tab/Esc, feedback watch),
   `format-copy.ts` (Alt+C "모양 복사" dialog; keeps the copied format, InputHandler internals in the adapter).
 - `packages/join-page/` — ES5 join page (must render in IE11).
 - `packages/desktop/` — Electron shell (host/participant modes, start screen, tray, `rhwp-cowork://`, installed fonts `fonts.ts`,

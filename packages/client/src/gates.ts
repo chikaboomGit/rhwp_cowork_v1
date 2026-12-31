@@ -198,11 +198,14 @@ export class Gates {
   private asked: { addr: ParaAddr; at: number } | null = null;
   /** The caret came to its paragraph while someone else had the whole document: its lock is asked for once that ends. */
   private missed = false;
+  /** When this PC's user last pressed a key or a button, or gave a command. */
+  private lastInput = 0;
 
   constructor(session: CoworkSession, applier: RemoteApplier) {
     this.session = session;
     this.applier = applier;
     window.setInterval(() => this.releaseIdle(), 400);
+    for (const type of ['keydown', 'pointerdown']) window.addEventListener(type, () => (this.lastInput = Date.now()), true);
   }
 
   // ------------------------------------------------------------ queries
@@ -289,6 +292,7 @@ export class Gates {
         toast(why);
         return false;
       }
+      this.lastInput = Date.now();
       this.followCaret(); // (re)acquire after an idle expiry; typing goes on optimistically
       return true;
     }
@@ -402,10 +406,14 @@ export class Gates {
 
   // ------------------------------------------------------- caret locks
 
-  /** The caret moved: take the lock of its paragraph (and of a selected object). */
+  /**
+   * The caret moved: take the lock of its paragraph (and of a selected object). The caret is also drawn again after
+   * every edit of the others: somebody away for longer than locks last does not take the paragraph again for that.
+   */
   onCaretMove(): void {
     window.clearTimeout(this.caretTimer);
     this.caretTimer = window.setTimeout(() => {
+      if (Date.now() - this.lastInput > this.session.settings.idleLockMs) return;
       this.followCaret();
       const o = selectedObject();
       if (o && !this.pending && !this.session.alone()) {

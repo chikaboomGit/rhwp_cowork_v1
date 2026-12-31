@@ -32,6 +32,7 @@ import {
   installStudioHooks,
   installSymbolsDialog,
   installFieldNamePicker,
+  installCellBorderDialog,
   installPageSetupLayout,
   installPageSetupScope,
   pageSizes,
@@ -63,6 +64,7 @@ import { runFormatCopy, runFormatPaste } from './format-copy.ts';
 import { autocompleteOn, SharePanel, type ShellFirewall } from './share-panel.ts';
 import { showFormSaveDialog } from './form-dialog.ts';
 import { attachFieldPicker } from './field-picker.ts';
+import { buildBorderTab } from './border-dialog.ts';
 import { arrangePageMargins } from './page-margins.ts';
 import { addFavoriteSymbols } from './symbol-favorites.ts';
 import { offerFormFill } from './form-fill.ts';
@@ -410,6 +412,7 @@ async function boot(): Promise<void> {
   );
   installFieldNamePicker(attachFieldPicker); // "자동 채우기" drop-downs above the field name boxes
   installFieldInsertReasons(); // 필드 입력 refused by the engine says why
+  installCellBorderDialog(buildBorderTab); // 셀 테두리/배경: outside and inside of a block, only what was changed
   installPageSetupLayout(arrangePageMargins); // 편집 용지 (F7): margins around a page preview, as in Hangul
   installPageSetupScope(); // 편집 용지: the caret's section, 적용 범위 현재 구역 / 문서 전체 / 새 구역으로
   if (window.rhwpCoworkShell) await detectInstalledFonts(window.rhwpCoworkShell.fonts);

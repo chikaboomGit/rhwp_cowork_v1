@@ -81,14 +81,19 @@ export function installPresenter(session: CoworkSession): void {
   let tries = 0;
   let retry = 0;
   let frame = 0;
-  let glide: { from: { top: number; left: number }; to: { top: number; left: number }; start: number } | null = null;
+  let glide: { from: { top: number; left: number }; to: { top: number; left: number }; start: number; at: number } | null = null;
   const step = (now: number) => {
     frame = 0;
     const g = glide;
     if (!g) return;
+    if (Math.abs((viewScroll()?.top ?? g.at) - g.at) > 2) {
+      glide = null; // the attendee scrolled meanwhile: theirs, until the presenter moves again
+      return;
+    }
     const t = Math.min(1, (now - g.start) / GLIDE_MS);
     const e = 1 - (1 - t) ** 3;
     setViewScroll(g.from.top + (g.to.top - g.from.top) * e, g.from.left + (g.to.left - g.from.left) * e);
+    g.at = viewScroll()?.top ?? g.at;
     if (t < 1) frame = requestAnimationFrame(step);
     else glide = null;
   };
@@ -112,7 +117,7 @@ export function installPresenter(session: CoworkSession): void {
       from = { top: to.top - Math.sign(to.top - from.top) * now.height, left: to.left };
       setViewScroll(from.top, from.left);
     }
-    glide = { from, to, start: performance.now() };
+    glide = { from, to, start: performance.now(), at: viewScroll()?.top ?? from.top };
     if (!frame) frame = requestAnimationFrame(step);
   };
 
