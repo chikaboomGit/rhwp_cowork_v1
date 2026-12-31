@@ -2,14 +2,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildClip, cellCss, cellsInRange, cellsText, colorRef, cropShare, uprightSize, cutSizes, hasMore, modelComment, paraMarks, readClip, readComment, trackSizes,
-  type ClipCell, type ClipMark, type ClipPlace, type ClipSource,
+  buildClip, cellCss, cellsInRange, cellsText, colorRef, cropShare, cutRect, cutSizes, findZones, hasMore, modelComment, paraMarks, pastedLook, readClip, readComment, trackSizes,
+  uprightSize,
+  type ClipCell, type ClipMark, type ClipPlace, type ClipSource, type ClipZone,
 } from '../../packages/client/src/table-clip.ts';
 
 type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 
 interface FakePara { text: string; marks?: ClipMark[]; tables?: Record<number, FakeTable>; char?: Any; para?: Any; runs?: Array<[number, number, number]> }
-interface FakeTable { cells: Array<ClipCell & { props?: Any; paras: FakePara[] }>; props?: Any }
+interface FakeTable { cells: Array<ClipCell & { props?: Any; paras: FakePara[] }>; props?: Any; zones?: ClipZone[] }
 
 const cell = (cellIdx: number, row: number, col: number, text: string, more: Any = {}) =>
   ({ cellIdx, row, col, rowSpan: 1, colSpan: 1, paras: [{ text }], ...more });
@@ -36,6 +37,7 @@ function source(body: FakePara[]): ClipSource {
     tableProps: (p, c) => ({ tableWidth: 2000, tableHeight: 600, pageBreak: 2, treatAsChar: true, ...table(p, c).props }),
     cells: (p, c) => table(p, c).cells.map(({ cellIdx, row, col, rowSpan, colSpan }) => ({ cellIdx, row, col, rowSpan, colSpan })),
     cellProps: (p, c, i) => ({ width: 1000, height: 300, fillType: 'none', borderFillId: 7, ...table(p, c).cells[i]!.props }),
+    zones: (p, c) => table(p, c).zones ?? [],
     paraCount: (p, c, i) => table(p, c).cells[i]!.paras.length,
     page: () => ({ width: 59528, height: 84188, marginLeft: 8504, landscape: false }),
     numbering: () => null,
@@ -202,4 +204,65 @@ test('the size of a turned picture before it was turned', () => {
     assert.ok(Math.abs(w - 4000) < 4 && Math.abs(h - 2000) < 4, `${angle}: ${w} x ${h}`);
   }
   assert.deepEqual(uprightSize({ width: 100, height: 5000, rotationAngle: 30 }), [100, 5000]); // no such box: left as it is
+});
+
+const rect = (startRow: number, startCol: number, endRow: number, endCol: number) => ({ startRow, startCol, endRow, endCol });
+/** What the engine can tell of zones (the lowest first): the one uppermost on each cell, and whether there is one of these cells. */
+const engine = (cells: readonly ClipCell[], zones: Array<[number, ReturnType<typeof rect>]>) => ({
+  top: new Map(cells.flatMap((c) => {
+    const z = zones.filter(([, r]) => c.row >= r.startRow && c.row <= r.endRow && c.col >= r.startCol && c.col <= r.endCol).at(-1);
+    return z ? [[c.cellIdx, z[0]] as const] : [];
+  })),
+  exists: (r: Any) => zones.some(([, z]) => JSON.stringify(z) === JSON.stringify({ startRow: r.startRow, startCol: r.startCol, endRow: r.endRow, endCol: r.endCol })),
+});
+
+test('colours over several cells are found again from what each cell shows', () => {
+  const { cells } = plain(4, 4);
+  const find = (zones: Array<[number, ReturnType<typeof rect>]>) => {
+    const { top, exists } = engine(cells, zones);
+    return findZones(cells, top, exists).map(({ border, ...r }) => [border, r]);
+  };
+  assert.deepEqual(find([]), []);
+  assert.deepEqual(find([[9, rect(1, 0, 2, 3)]]), [[9, rect(1, 0, 2, 3)]]);
+  assert.deepEqual(find([[9, rect(0, 0, 0, 1)], [9, rect(2, 2, 3, 3)]]), [[9, rect(0, 0, 0, 1)], [9, rect(2, 2, 3, 3)]], 'the same look twice');
+  assert.deepEqual(find([[9, rect(0, 0, 3, 3)], [8, rect(1, 1, 2, 2)]]), [[9, rect(0, 0, 3, 3)], [8, rect(1, 1, 2, 2)]], 'the lower one first');
+  // the lower one's first cell is covered: what can be seen of it is kept
+  const seen = find([[9, rect(0, 0, 1, 3)], [8, rect(0, 0, 0, 0)]]);
+  const shown = (zones: Any[], r: number, c: number) => zones.filter(([, z]) => r >= z.startRow && r <= z.endRow && c >= z.startCol && c <= z.endCol).at(-1)?.[0];
+  for (const c of cells) assert.equal(shown(seen, c.row, c.col), c.row === 0 && c.col === 0 ? 8 : c.row < 2 ? 9 : undefined, `cell ${c.row},${c.col}`);
+});
+
+test('colours over several cells come along with a table and with a part of it', () => {
+  const t = plain(3, 3);
+  t.zones = [{ ...rect(1, 0, 2, 1), border: 9, props: { width: 1000, borderFillId: 9, fillType: 'solid', fillColor: '#00ccff', borderLeft: { type: 1 }, verticalAlign: 1 } }];
+  const clipOf = (range?: Any) => readClip(buildClip(source([withTable(t)]), { kind: 'table', at, control: 0, ...(range ? { range } : {}) }).json, {}).clip;
+  const whole = clipOf();
+  const zones = whole.paras[0]!.inner[0]!.table!.zones!;
+  assert.deepEqual(zones.map(({ props: _p, ...z }) => z), [{ ...rect(1, 0, 2, 1), border: 9 }]);
+  assert.deepEqual(whole.pool[zones[0]!.props], { fillType: 'solid', fillColor: '#00ccff', borderLeft: { type: 1 } }, 'only how it is painted');
+  assert.equal(hasMore(whole.paras), true);
+  const part = clipOf(rect(0, 1, 1, 2)).paras[0]!.inner[0]!.table!;
+  assert.deepEqual(part.zones!.map(({ props: _p, ...z }) => z), [{ ...rect(1, 0, 1, 0), border: 9 }], 'counted from the first cell of the block');
+  const rest = clipOf(rect(0, 0, 0, 2));
+  assert.equal(rest.paras[0]!.inner[0]!.table!.zones, undefined);
+  assert.equal(hasMore(rest.paras), false);
+  assert.equal(cutRect(rect(0, 0, 1, 1), rect(2, 2, 3, 3)), null);
+});
+
+test('cells pasted over others give them colour, lines and margins, not their size', () => {
+  const props = {
+    width: 1000, height: 300, fillType: 'solid', fillColor: '#ffcc00', patternType: -1, borderLeft: { type: 1 }, diagonalLine: 1, centerLine: 'NONE',
+    verticalAlign: 1, applyInnerMargin: true, paddingLeft: 141, isHeader: true, cellProtect: true, textDirection: 1,
+  };
+  assert.deepEqual(pastedLook(props), {
+    fillType: 'solid', fillColor: '#ffcc00', patternType: -1, borderLeft: { type: 1 }, diagonalLine: 1, centerLine: 'NONE', verticalAlign: 1, applyInnerMargin: true, paddingLeft: 141,
+  });
+});
+
+test('the HTML of a cell without a colour of its own shows the one it lies in', () => {
+  const size = { width: 1000, height: 300 };
+  const zone = { fillType: 'solid', fillColor: '#00ccff' };
+  assert.equal(cellCss({ fillType: 'none' }, {}, size, zone)['background-color'], '#00ccff');
+  assert.equal(cellCss({ fillType: 'solid', fillColor: '#ffcc00' }, {}, size, zone)['background-color'], undefined, 'rhwp writes the cell\'s own');
+  assert.equal(cellCss({ fillType: 'none' }, {}, size)['background-color'], undefined);
 });

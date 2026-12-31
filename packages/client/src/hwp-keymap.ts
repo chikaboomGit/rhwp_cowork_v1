@@ -10,6 +10,7 @@
 // document, or a key event the browser reports only as "Process").
 
 import {
+  addShortcuts,
   cellBlockCommand,
   commitComposition,
   confirmDialogOnEnter,
@@ -18,13 +19,14 @@ import {
   dialogPlainLetter,
   dispatchCommand,
   formatShortcutsHeldBack,
+  labelShortcut,
   relabelShortcut,
   shortcutCommand,
   textarea,
   toast,
   toggleCharShapeAttr,
 } from './rhwp-adapter.ts';
-import { hiddenShortcutKey, physicalKey } from './shortcut-keys.ts';
+import { HANCOM_FORMAT_KEYS, hiddenShortcutKey, physicalKey } from './shortcut-keys.ts';
 
 /** Run `fn` with the syllable being composed committed first (its text is recorded before the command). */
 function afterComposition(fn: () => void): void {
@@ -82,12 +84,18 @@ export const HANCOM_CTRL_FKEYS: Record<string, { cmd: string; rhwpLabel: string;
 };
 
 /**
- * Letters for a block of cells (F5 or the mouse), whatever the IME makes of them; the menu names them. S (셀 나누기) and
- * M (셀 합치기) are rhwp's own, H and W it only had in the menu (installEqualCells).
+ * Letters for a block of cells (F5 or the mouse), whatever the IME makes of them, as in Hangul's list of shortcuts ("셀 블록
+ * 상태에서"). S (셀 나누기) and M (셀 합치기) are rhwp's own, H and W it only had in the menu (installEqualCells), the others
+ * went into the cell as text (user report 2026-12-30). `tab`: where the dialog opens; `label`: for menus that name no key.
  */
-export const CELL_BLOCK_KEYS: Record<string, string> = {
-  KeyH: 'table:cell-height-equal',
-  KeyW: 'table:cell-width-equal',
+export const CELL_BLOCK_KEYS: Record<string, { cmd: string; tab?: string; label?: string }> = {
+  KeyH: { cmd: 'table:cell-height-equal' },
+  KeyW: { cmd: 'table:cell-width-equal' },
+  KeyL: { cmd: 'table:border-each', label: 'L' },
+  KeyC: { cmd: 'table:border-each', tab: 'background' },
+  KeyB: { cmd: 'table:border-one', label: 'B' },
+  KeyF: { cmd: 'table:border-one', tab: 'background' },
+  KeyP: { cmd: 'table:cell-props', label: 'P' },
 };
 
 /** 파일 > 문서 닫기 (Ctrl+F4 as in Hangul), registered by main.ts in the desktop app only. */
@@ -197,7 +205,9 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
     endChord(false);
     if (back) textarea()?.focus({ preventScroll: true });
   });
+  addShortcuts(HANCOM_FORMAT_KEYS);
   for (const k of Object.values(HANCOM_CTRL_FKEYS)) relabelShortcut(k.cmd, k.rhwpLabel, k.label);
+  for (const k of Object.values(CELL_BLOCK_KEYS)) if (k.label) labelShortcut(k.cmd, k.label);
   // desktop app: Alt+Space is taken in the main process (before Windows' window menu) and arrives here
   opts.onShellKey?.((key) => void typeSpecialSpace(key));
   window.addEventListener(
@@ -229,7 +239,7 @@ export function installHwpKeymap(opts: { desktop: boolean; onShellKey?: (cb: (ke
       const doc = textarea();
       const inDoc = Boolean(doc && document.activeElement === doc);
       const cellCommand = inDoc && !e.ctrlKey && !e.altKey && !e.metaKey ? CELL_BLOCK_KEYS[e.code] : undefined;
-      if (cellCommand && cellBlockCommand(e, cellCommand)) {
+      if (cellCommand && cellBlockCommand(e, cellCommand.cmd, cellCommand.tab)) {
         e.preventDefault();
         e.stopImmediatePropagation();
         return;

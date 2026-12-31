@@ -1,7 +1,8 @@
 // Shortcuts pressed while the Korean IME is on (user report 2026-12-30: Alt+Shift+Z / A did nothing).
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { test } from 'node:test';
-import { hiddenShortcutKey, physicalKey } from '../../packages/client/src/shortcut-keys.ts';
+import { HANCOM_FORMAT_KEYS, hiddenShortcutKey, physicalKey } from '../../packages/client/src/shortcut-keys.ts';
 
 const ev = (code: string, mods = '', over: Partial<{ key: string; isComposing: boolean }> = {}) => ({
   key: 'Process',
@@ -30,4 +31,17 @@ test('shortcuts hidden by the IME are recognised; typing and the browser clipboa
   assert.equal(hiddenShortcutKey(ev('KeyC', 'c')), null);
   assert.equal(hiddenShortcutKey(ev('KeyV', 'c')), null);
   assert.equal(hiddenShortcutKey(ev('KeyC', 'cs')), 'c');
+});
+
+const MAP = new URL('../../vendor/rhwp/rhwp-studio/src/command/shortcut-map.ts', import.meta.url);
+
+test("Hangul's keys put into rhwp's list: none of them is taken there, and each runs its command", { skip: !existsSync(MAP) }, async () => {
+  const { defaultShortcuts, matchShortcut } = await import(MAP.href);
+  const press = (k: (typeof HANCOM_FORMAT_KEYS)[number][0], key: string) => ({ key, code: k.code, ctrlKey: Boolean(k.ctrl), altKey: Boolean(k.alt), shiftKey: true, metaKey: false });
+  for (const [k, cmd] of HANCOM_FORMAT_KEYS) assert.equal(matchShortcut(press(k, k.key.toUpperCase()), defaultShortcuts), null, `${cmd}: rhwp has a use for its key now`);
+  const all = [...defaultShortcuts, ...HANCOM_FORMAT_KEYS];
+  for (const [k, cmd] of HANCOM_FORMAT_KEYS) {
+    assert.equal(matchShortcut(press(k, k.key.toUpperCase()), all), cmd);
+    assert.equal(matchShortcut(press(k, 'ㅠ'), all), cmd, 'with the Korean keyboard');
+  }
 });

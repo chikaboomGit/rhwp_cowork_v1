@@ -39,7 +39,7 @@ import type { DocumentPosition, SelectionRect } from '@/core/types';
 import type { OperationDescriptor } from '@/engine/command';
 import { cellPathForEdit } from '@/engine/command';
 import { findResizeCompensationNeighbors } from '@/engine/table-resize-updates';
-import { defaultShortcuts, matchShortcut } from '@/command/shortcut-map';
+import { defaultShortcuts, matchShortcut, type ShortcutDef } from '@/command/shortcut-map';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   bodyAddr,
@@ -55,9 +55,11 @@ import {
   type ContainerAddr,
   type ParaAddr,
 } from '../../protocol/src/index.ts';
+import { callOriginal } from './capture.ts';
 import type { MemoEntry } from './memo-ref.ts';
 import {
-  buildClip, CAPTION, cellCss, cellsInRange, cellsText, CLIP_KINDS, cropShare, cutSizes, hasMore, modelComment, paraMarks, readClip, readComment, trackSizes, uprightSize,
+  buildClip, CAPTION, cellCss, cellsInRange, cellsText, CLIP_KINDS, cropShare, cutRect, cutSizes, findZones, hasMore, modelComment, paraMarks, pastedLook, readClip,
+  readComment, trackSizes, uprightSize,
   type CellLook, type CellRange, type Clip, type ClipCell, type ClipField, type ClipMark, type ClipPlace, type ClipSource, type ClipTarget,
   type ParaLook, type PathStep, type TableLook,
 } from './table-clip.ts';
@@ -451,7 +453,7 @@ export function installStudioHooks(hooks: StudioHooks): void {
     if (opDepth === 0 && !hooks.beforeOperation(desc, () => this.executeOperation(desc))) return undefined;
     opDepth++;
     try {
-      return origExec.call(this, desc);
+      return origExec.call(this, desc.kind === 'snapshot' && desc.operationType === 'pasteHwpJson' ? keepingCaret(this, desc) : desc);
     } catch (err) {
       if (opDepth > 1 || !hooks.retryRefused(desc)) throw err;
       // held like an operation whose lock is still asked for: it runs again once the studio is ready
@@ -608,6 +610,21 @@ function installEditRecovery(hooks: StudioHooks): void {
 }
 
 /**
+ * rhwp gives up on Hangul's clipboard model (always inside a cell, in the body when it cannot read it) by returning
+ * undefined, where null means that nothing changed: the caret was gone then, and the HTML it goes on with had no place to go.
+ * Nothing copied in Hangul could be pasted into a cell ("rejected: invalid", found 2026-12-31).
+ */
+function keepingCaret(ih: Any, desc: Any): Any {
+  return {
+    ...desc,
+    operation: (wasm: Any) => {
+      const selected = ih.cursor.hasSelection();
+      return desc.operation(wasm) ?? (selected && !ih.cursor.hasSelection() ? ih.cursor.getPosition() : null);
+    },
+  };
+}
+
+/**
  * 글자 모양 (Alt+L) without a block (user report 2026-12-30): rhwp-studio's command ends without a dialog when
  * nothing is selected. As in Hangul, the dialog opens with the format the next typing will get, and [설정]
  * goes the way of the toolbar and the shortcuts (kept for the next typing; an empty paragraph, a cell block
@@ -651,6 +668,11 @@ function stepFixedLineSpacing(dir: number): boolean {
   const next = Math.max(type === 'SpaceOnly' ? 0 : 1, Math.round(pt * 10) / 10 + dir);
   ih.applyParaFormat({ lineSpacing: Math.round(next * LINE_SPACING_RAW_PER_PT), lineSpacingType: type });
   return true;
+}
+
+/** More shortcuts, in the one list all of rhwp's key handling reads (body, header, cell blocks). */
+export function addShortcuts(more: ReadonlyArray<readonly [ShortcutDef, string]>): void {
+  defaultShortcuts.push(...more.map(([def, cmd]): [ShortcutDef, string] => [{ ...def }, cmd]));
 }
 
 /**
@@ -1125,14 +1147,21 @@ function installEqualCells(): void {
   }
 }
 
-/** A letter pressed while a block of cells is selected runs `id` (as rhwp's own S and M do); false = no block. */
-export function cellBlockCommand(e: KeyboardEvent, id: string): boolean {
+/**
+ * A letter pressed while a block of cells is selected runs `id` (as rhwp's own S and M do), and opens its dialog at `tab`;
+ * false = no block.
+ */
+export function cellBlockCommand(e: KeyboardEvent, id: string, tab?: string): boolean {
   const ih = studio?.ih as Any;
   if (!ih?.cursor.isInCellSelectionMode() || ih.cursor.isProtectedCellSelectionMode()) return false;
   if (e.repeat) return true;
   // the Korean IME may go on composing the letter although its key was taken: rhwp's guard keeps that out of the document
   ih._cellBlockLetterImeGuard?.arm({ key: /^[a-z]$/i.test(e.key) ? e.key : 'Process', isComposing: e.isComposing, keyCode: e.keyCode });
-  dispatchCommand(id);
+  if (!dispatchCommand(id)) {
+    if (id === 'table:border-one') toast('여러 셀에 하나의 셀처럼 적용하려면 두 칸 이상을 블록으로 잡아 주세요.');
+  } else if (tab) {
+    document.querySelector<HTMLElement>(`.modal-overlay:last-of-type .dialog-tab[data-tab="${tab}"]`)?.click();
+  }
   return true;
 }
 
@@ -1261,7 +1290,6 @@ const cellPlace = (p: ClipPlace, control: number, cell: number, para = 0): ClipP
 });
 const placeKey = (sec: number, para: number, path: readonly PathStep[]) => `${sec}:${para}:${path.map((s) => `${s.controlIndex}/${s.cellIndex}/${s.cellParaIndex}`).join(':')}`;
 
-/** Reads the open document for the clipboard. One per copy: the lists of objects and fields are taken once. */
 /**
  * The size a picture's cut is counted in ([width, height]), which the picture's properties do not tell: the pages say it
  * next to the cut. Null when they do not, the engine then guesses it from the picture itself.
@@ -1293,6 +1321,7 @@ function cropReferences(wasm: Any): (p: ClipPlace, props: Any) => [number, numbe
   };
 }
 
+/** Reads the open document for the clipboard. One per copy: the lists of objects and fields are taken once. */
 function clipSource(wasm: Any): ClipSource {
   const doc = mainDoc();
   const cropReference = cropReferences(wasm);
@@ -1355,6 +1384,7 @@ function clipSource(wasm: Any): ClipSource {
       return Array.from({ length: n }, (_, i) => ({ cellIdx: i, ...wasm.getCellInfoByPath(p.sec, p.ppi, JSON.stringify(inTable(p, c, i))) }) as ClipCell);
     },
     cellProps: (p, c, i) => wasm.getCellOwnPropertiesByPath(p.sec, p.ppi, inTable(p, c), i),
+    zones: (p, c) => tableZones(wasm, p, inTable(p, c)),
     paraCount: (p, c, i) => Number(doc.getCellParagraphCountByPath(p.sec, p.ppi, JSON.stringify(inTable(p, c, i)))),
     page: (sec) => wasm.getPageDef(sec),
     numbering: (id) => (wasm.getNumberingList() as Any[]).find((n) => n.id === id) ?? null,
@@ -1371,6 +1401,49 @@ function clipSource(wasm: Any): ClipSource {
       return { props, mime: wasm.getControlImageMime(p.sec, p.ppi, c, path), base64: base64(data) };
     },
   };
+}
+
+/**
+ * The zones of a table ("하나의 셀처럼 적용"). The engine has no list of them; it tells which one a cell shows, and, asked to
+ * take away a zone, whether there is one: it checks everything before it changes anything, and the second entry (a border
+ * fill no document has) is always refused. So nothing is changed here, and the call is not one to record.
+ */
+function tableZones(wasm: Any, at: ClipPlace, path: readonly PathStep[]): ReturnType<ClipSource['zones']> {
+  const json = JSON.stringify(path);
+  const n = wasm.getTableDimensionsByPath(at.sec, at.ppi, json).cellCount as number;
+  const top = new Map<number, number>();
+  const props = new Map<number, Any>();
+  for (let i = 0; i < n; i++) {
+    const shown = wasm.getCellPropertiesByPath(at.sec, at.ppi, json, i);
+    if (shown.borderFillId === wasm.getCellOwnPropertiesByPath(at.sec, at.ppi, path, i).borderFillId) continue;
+    top.set(i, shown.borderFillId);
+    props.set(shown.borderFillId, shown);
+  }
+  if (!top.size) return [];
+  const cells = Array.from({ length: n }, (_, i) => ({ cellIdx: i, ...wasm.getCellInfoByPath(at.sec, at.ppi, JSON.stringify([...path.slice(0, -1), { ...path[path.length - 1]!, cellIndex: i }])) }) as ClipCell);
+  const exists = (r: { startRow: number; startCol: number; endRow: number; endCol: number }) => {
+    try {
+      callOriginal(mainDoc(), 'applyCellBorderFillIdsByPath', [at.sec, at.ppi, json, JSON.stringify({ zones: [{ ...r, id: null }, { startRow: 0, startCol: 0, endRow: 0, endCol: 0, id: 0xffff }] })]);
+    } catch (err) {
+      return String((err as Any)?.message ?? err).includes('borderFillId');
+    }
+    return false;
+  };
+  return findZones(cells, top, exists).map((z) => ({ ...z, props: props.get(z.border) }));
+}
+
+/** Give a table the zones of a copied one, from its cell `row0`, `col0` on. */
+function putZones(wasm: Any, at: ClipPlace, control: number, t: TableLook, pasted: Pasted, row0 = 0, col0 = 0): void {
+  if (!t.zones?.length) return;
+  const { path } = cellPlace(at, control, 0);
+  const { rowCount, colCount } = wasm.getTableDimensionsByPath(at.sec, at.ppi, JSON.stringify(path));
+  for (const { border, props, ...rect } of t.zones) {
+    const own = cutRect(rect, { startRow: 0, startCol: 0, endRow: rowCount - 1 - row0, endCol: colCount - 1 - col0 });
+    if (!own) continue;
+    const range = { startRow: own.startRow + row0, startCol: own.startCol + col0, endRow: own.endRow + row0, endCol: own.endCol + col0 };
+    if (pasted.same) wasm.applyCellBorderFillIdsByPath(at.sec, at.ppi, path, { cells: [], zones: [{ ...range, id: border }] });
+    else wasm.setCellZonePropertiesByPath(at.sec, at.ppi, path, range, pasted.clip.pool[props]);
+  }
 }
 
 function base64(bytes: Uint8Array): string {
@@ -1422,6 +1495,7 @@ function restoreLooks(wasm: Any, sec: number, para: number, offset: number, past
         });
       }
       if (fills.length) wasm.applyCellBorderFillIdsByPath(sec, at.ppi, cellPlace(at, control, 0).path, { cells: fills, zones: [] });
+      putZones(wasm, at, control, t, pasted);
       if (t.caption && !at.path.length) putCaption(wasm, at, control, t, pasted.same);
     });
   };
@@ -1535,6 +1609,7 @@ function buildTable(wasm: Any, at: ClipPlace, control: number, t: TableLook, pas
     fillCell(wasm, cellPlace(at, control, cell), c, pasted, html?.[i]);
   });
   if (fills.length) wasm.applyCellBorderFillIdsByPath(sec, ppi, path(0), { cells: fills, zones: [] });
+  putZones(wasm, at, control, t, pasted);
   // the engine has no captions for tables inside cells
 }
 
@@ -1566,6 +1641,11 @@ function dressTable(el: HTMLTableElement, src: ClipSource, at: ClipPlace, contro
   const part = cellsInRange(all, range);
   const props = new Map(all.map((c) => [c.cellIdx, src.cellProps(at, control, c.cellIdx)]));
   const sizes = cutSizes(all, part, (i) => ({ width: Number(props.get(i).width) || 0, height: Number(props.get(i).height) || 0 }));
+  const zones = src.zones(at, control);
+  const zoneOf = (cellIdx: number) => {
+    const c = all.find((x) => x.cellIdx === cellIdx)!;
+    return zones.filter((z) => z.props.fillType !== 'none' && c.row >= z.startRow && c.row <= z.endRow && c.col >= z.startCol && c.col <= z.endCol).at(-1)?.props;
+  };
   const rows: HTMLTableRowElement[] = [];
   for (const c of part) {
     const td = byCell.get(c.cellIdx);
@@ -1575,7 +1655,7 @@ function dressTable(el: HTMLTableElement, src: ClipSource, at: ClipPlace, contro
       if (span > 1) td.setAttribute(name, String(span));
       else td.removeAttribute(name);
     }
-    for (const [name, value] of Object.entries(cellCss(props.get(c.cellIdx), table, sizes.get(c.cellIdx)!))) td.style.setProperty(name, value);
+    for (const [name, value] of Object.entries(cellCss(props.get(c.cellIdx), table, sizes.get(c.cellIdx)!, zoneOf(c.cellIdx)))) td.style.setProperty(name, value);
     if (range?.without?.has(c.cellIdx)) td.textContent = '';
     const inner = td.querySelectorAll<HTMLTableElement>(':scope > table');
     let k = 0;
@@ -1628,14 +1708,17 @@ export function bodyTables() {
   return marks.filter((m) => !m.path.length).map((m) => {
     const at: ClipPlace = { sec: m.section, ppi: m.para, path: [] };
     const clip = JSON.parse(buildClip(src, { kind: 'table', at, control: m.control }).json).rhwp as Clip;
+    const zones = clip.paras[0]!.inner[0]!.table!.zones ?? [];
     const boxes = cellBoxes(wasm, { sec: at.sec, ppi: at.ppi, path: cellPlace(at, m.control, 0).path as PathStep[] });
     return clip.paras[0]!.inner[0]!.table!.cells.map((c, i) => {
       const b = boxes.find((x) => x.row === c.row && x.col === c.col);
       const { borderFillId: _b, ...props } = clip.pool[c.props] as Any;
+      const zone = zones.filter((z) => cutRect(z, { startRow: c.row, startCol: c.col, endRow: c.row, endCol: c.col })).at(-1);
+      const under = zone && (clip.pool[zone.props] as Any);
       const { fontSize, bold, textColor } = src.charProps(cellPlace(at, m.control, src.cells(at, m.control)[i]!.cellIdx), 0) as Any;
       return {
         row: c.row, col: c.col, text: c.paras.map((p) => p.text).join('\n'), box: b && pageRectToScreen({ pageIndex: b.pageIndex, x: b.x, y: b.y, width: b.w, height: b.h }),
-        look: { rowSpan: c.rowSpan, colSpan: c.colSpan, width: c.width, height: c.height, props, format: c.paras[0]!.format, font: { fontSize, bold, textColor } },
+        look: { rowSpan: c.rowSpan, colSpan: c.colSpan, width: c.width, height: c.height, props, zone: under ?? null, fill: props.fillType !== 'none' ? props.fillColor : under && under.fillType !== 'none' ? under.fillColor : null, format: c.paras[0]!.format, font: { fontSize, bold, textColor } },
       };
     });
   });
@@ -1710,7 +1793,10 @@ const caretIn = (pos: Any, at: ClipPlace, charOffset: number) => {
   return { ...pos, charOffset, cellIndex: pos.cellPath?.length ? pos.cellIndex : own.cellIndex, cellParaIndex: pos.cellPath?.length ? pos.cellParaIndex : own.cellParaIndex, ...(pos.cellPath?.length ? { cellPath: at.path } : {}) };
 };
 
-/** Fill the cells from the caret's cell (or the block's first) on with a copied block. False: not in a table. */
+/**
+ * Fill the cells from the caret's cell (or the block's first) on with a copied block: texts, colours and lines, as Hangul's
+ * 덮어쓰기 (user report 2026-12-30: the colours stayed behind); the cells keep their sizes. False: not in a table.
+ */
 function pasteCells(ih: Any, pasted: Pasted): boolean {
   const t = caretTable(ih);
   const from = pasted.clip.paras[0]?.inner[0]?.table;
@@ -1738,7 +1824,11 @@ function pasteCells(ih: Any, pasted: Pasted): boolean {
       const cell = cellPlace(t.at, t.control, job.cell);
       wasm.deleteRangeInCellByPath(t.at.sec, t.at.ppi, steps(cell), 0, 0, last, end);
       fillCell(wasm, cell, job.look, pasted, job.td);
+      const { path } = cellPlace(t.at, t.control, 0);
+      wasm.setCellPropertiesByPath(t.at.sec, t.at.ppi, path, job.cell, pastedLook(pasted.clip.pool[job.look.props]));
+      if (job.look.rich && pasted.same) wasm.applyCellBorderFillIdsByPath(t.at.sec, t.at.ppi, path, { cells: [{ cellIdx: job.cell, id: job.look.border }], zones: [] });
     }
+    putZones(wasm, t.at, t.control, from, pasted, row0, col0);
     return t.block ? pos : caretIn(pos, cellPlace(t.at, t.control, t.cell), 0);
   });
   if (t.block) ih.updateCellSelection();
@@ -1793,6 +1883,46 @@ function runOnTable(ih: Any, operationType: string, region: ReturnType<typeof re
 
 /** The paste under way, when it has more to it than the engine's model (restoreLooks). */
 let pasting: Pasted | null = null;
+/** The HTML of a paste from Hangul under way: beside its model, for the colours the engine does not take from that. */
+let fromHangul: string | null = null;
+
+/** The colour a copied HTML cell has, as '#rrggbb'. */
+function cellColor(td: HTMLTableCellElement): string | null {
+  const css = td.style.backgroundColor || td.getAttribute('bgcolor');
+  const canvas = css ? document.createElement('canvas').getContext('2d') : null;
+  if (!canvas) return null;
+  canvas.fillStyle = '#ffffff';
+  canvas.fillStyle = css!; // it writes any way to name a colour as #rrggbb, one that shines through as rgba()
+  return String(canvas.fillStyle).startsWith('#') ? String(canvas.fillStyle) : null;
+}
+
+/**
+ * Colours over several cells ("하나의 셀처럼 적용") in a table copied in Hangul: the engine reads that model without its zones.
+ * The HTML beside it has the colour each cell shows: cells pasted without any get it.
+ */
+function colourFromHtml(wasm: Any, sec: number, para: number, offset: number, html: string): void {
+  const tables = [...fragment(html).querySelectorAll('table')].filter((t) => !t.parentElement?.closest('table'));
+  if (!tables.some((t) => [...t.rows].some((tr) => [...tr.cells].some(cellColor)))) return;
+  const src = clipSource(wasm);
+  const count = wasm.getParagraphCount(sec) as number;
+  for (let ppi = para; ppi < count && tables.length; ppi++) {
+    const at: ClipPlace = { sec, ppi, path: [] };
+    for (const m of src.marks(at)) {
+      if (m.kind !== '표' || m.control === null || (ppi === para && m.at < offset) || !tables.length) continue;
+      const tds = [...tables.shift()!.rows].flatMap((tr) => [...tr.cells]);
+      const cells = cellsInRange(src.cells(at, m.control), undefined);
+      if (tds.length !== cells.length) continue; // not the same table
+      const { path } = cellPlace(at, m.control, 0);
+      cells.forEach((c, i) => {
+        const color = cellColor(tds[i]!);
+        if (!color || color === '#ffffff') return;
+        const { width: _w, height: _h, borderFillId: _b, fieldName: _f, ...own } = src.cellProps(at, m.control!, c.cellIdx);
+        if (own.fillType !== 'none') return;
+        wasm.setCellPropertiesByPath(sec, ppi, path, c.cellIdx, { ...pastedLook(own), fillType: 'solid', fillColor: color, patternType: -1 });
+      });
+    }
+  }
+}
 
 function installTableClipboard(): void {
   const I = InputHandler.prototype as Any;
@@ -1871,7 +2001,12 @@ function installTableClipboard(): void {
       }
     }
     if (cursor.isInCellSelectionMode()) this.exitCellSelectionMode();
-    return origPaste.call(this, e);
+    if (!own && !cursor.isInCell() && html.includes('[data-hwpjson]')) fromHangul = html;
+    try {
+      return origPaste.call(this, e);
+    } finally {
+      fromHangul = null;
+    }
   };
 
   // within the paste's own edit: one undo step, one change for the others
@@ -1885,6 +2020,13 @@ function installTableClipboard(): void {
         this.runInBatch(() => restoreLooks(this, sec, para, offset, now));
       } catch (err) {
         console.warn('[cowork] pasted table without its patterns and numbers:', err);
+      }
+    } else if (fromHangul && JSON.parse(result).ok) {
+      try {
+        const copied = fromHangul;
+        this.runInBatch(() => colourFromHtml(this, sec, para, offset, copied));
+      } catch (err) {
+        console.warn('[cowork] pasted table without some of its colours:', err);
       }
     }
     return result;
@@ -2748,6 +2890,21 @@ export function relabelShortcut(id: string, from: string, to: string): void {
       const label = el.querySelector<HTMLElement>('.md-shortcut');
       if (label?.textContent?.includes(from)) label.textContent = label.textContent.replace(from, to);
       if (el.title.includes(from)) el.title = el.title.replace(from, to);
+    }
+  });
+}
+
+/** Show `key` behind a command in the menu bar and the context menus, which name none for it. */
+export function labelShortcut(id: string, key: string): void {
+  void studioReady.then((s) => {
+    const def = s.dispatcher?.registry?.get?.(id);
+    if (def) def.shortcutLabel ??= key;
+    for (const el of document.querySelectorAll<HTMLElement>(`.md-item[data-cmd="${id}"]`)) {
+      if (el.querySelector('.md-shortcut')) continue;
+      const label = document.createElement('span');
+      label.className = 'md-shortcut';
+      label.textContent = key;
+      el.append(label);
     }
   });
 }

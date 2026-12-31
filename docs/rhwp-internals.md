@@ -202,6 +202,7 @@
   - Ctrl+K,{H,B,N}
   - **Ctrl+M,{A,Z,N,S,M}**: 한글의 Ctrl+N,x를 대신합니다. 브라우저가 Ctrl+N을 가져가기 때문입니다.
   - Ctrl+G,{C,T,P,W,Q}, Alt+V,T
+- **더한 키(2026-12-31)**: rhwp에 명령은 있는데 한글의 키가 없던 것을 `shortcut-keys.ts` `HANCOM_FORMAT_KEYS`에 두고, `addShortcuts`가 studio의 `defaultShortcuts` 배열에 넣는다. studio의 키 처리(본문, 머리말, 셀 블록)가 모두 이 배열을 보므로 한 번만 넣으면 된다. Alt+Shift+B/I/U/P/S(진하게, 기울임, 밑줄, 위·아래 첨자), Ctrl+Shift+C/R/T(가운데·오른쪽·배분 정렬, rhwp는 브라우저 때문에 Alt+Shift+C/H/D로 옮겨 둠). 한글의 Alt+Shift+C(보통 모양)는 rhwp의 가운데 정렬과 겹쳐 넣지 않았다. 위로 올릴 때 rhwp가 이 키를 쓰기 시작했으면 `tests/unit/shortcut-keys.test.ts`가 알려 준다.
 - **한글과 다른 점**: `Ctrl+N,T`(표 만들기)는 rhwp에 연결이 없습니다. `table:create`는 단축키가 없습니다.
   - **결정**: 오버레이 키맵(`packages/client/src/hwp-keymap.ts`)이 전용 프로그램(Electron)에서 한글식 `Ctrl+N,{T,A,Z,N,S,M,P}`를 해당 명령 ID로 연결합니다. 브라우저에서는 Ctrl+M,x 대체를 안내합니다.
 - **IME 조합 중 Enter**: rhwp는 조합 중 keydown(229)의 탐색 키를 `_pendingNavAfterIME`·`_imeNavigationGuard`에 보류했다가 `onCompositionEnd` → `processPendingNav`에서 처리하는데, Enter는 "조합 확정 Enter는 줄바꿈을 추가하지 않는다"며 버립니다. 그래서 한글은 Enter를 두 번 눌러야 줄이 바뀝니다.
@@ -334,17 +335,22 @@
 - **싣는 것**(`table-clip.ts` `buildClip`): 엔진은 한글이 클립보드 HTML에 넣는 문서 모델(`[data-hwpjson]`, `src/document_core/hwpjson`, HWPX를 JSON으로 옮긴 것)을 한 번의 편집으로 붙일 수 있다. 우리 표도 이 모델로 써서 HTML 주석 `data-rhwp-model`에 싣는다. 이름을 바꾼 까닭은 studio가 `[data-hwpjson]`을 보면 우리보다 먼저 처리하기 때문이고, 본문에 붙일 때 원래 이름으로 되돌려 넘긴다. 셀 블록이면 `data-rhwp-cells`도 붙는다. 다른 프로그램에는 HTML과 탭으로 나눈 글이 간다.
 - **모델에 말이 없는 것**(그러데이션, 문단 번호, 캡션 …)은 모델 옆 `rhwp`에 적어 두고 붙인 뒤 같은 편집 안에서 되살린다(`restoreLooks`). 모양 번호를 그대로 쓰므로 같은 문서 핸들일 때만(`docName()`).
 - **칸 안에 붙일 때**: 엔진은 칸 안의 붙여넣기에서 표를 글로 편다. 그래서 표를 새로 만들어 칸마다 채운다(`buildTable`/`fillCell`, 작업 `pasteCellTable`). 셀 블록은 커서 칸부터 채운다(`pasteCellBlock`). 다른 문서에서 온 것은 칸마다 HTML로 넣는다(`putForeign`). 모두 `runInBatch` 안에서 하는 스냅샷 작업 하나다: 밖에서 하면 호출마다 쪽을 다시 나눠(무거운 문서는 0.7초씩) 멈춘 것처럼 된다.
+- **여러 칸에 걸친 색과 선**(2026-12-31, "하나의 셀처럼 적용", HWPX `cellzone`): 칸이 아니라 표에 따로 저장되고, 칸 자신의 속성(`getCellOwnPropertiesByPath`)에는 없다. 그래서 복사하면 색이 사라졌다. 그릴 때는 구역을 먼저 칠하고 칸의 색을 그 위에 칠하며, 구역의 선은 칸의 선보다 앞선다. 엔진의 `hwpjson`도 구역을 읽지 않는다(`body.rs`의 "표본 없음").
+  - 구역 목록을 주는 함수가 없다. `getCellPropertiesByPath`는 칸에 보이는 맨 위 구역의 모양을 주므로 두 값의 `borderFillId`가 다르면 구역이 있는 칸이다. 범위는 `applyCellBorderFillIdsByPath`에 "이 범위의 구역을 없애라"와 늘 거절되는 항목(`id: 0xffff`)을 함께 주어 알아낸다: 오류가 `borderFillId`를 말하면 그런 구역이 있고, "제거할 zone"이면 없다. **엔진은 전부 검사한 뒤에 적용하므로 문서는 바뀌지 않는다**(내보낸 문서가 같은 것으로 확인). 기록에 남지 않게 `callOriginal`로 부른다. 찾는 일은 `findZones`, 심는 일은 `putZones`(같은 문서면 모양 번호, 아니면 `setCellZonePropertiesByPath`).
+  - 셀 블록을 다른 칸에 붙일 때(`pasteCells`)는 글자만 옮겼다. 이제 `pastedLook`(색, 선, 세로 정렬, 안쪽 여백)과 구역도 옮긴다. 칸 크기, 제목 줄, 칸 보호는 옮기지 않는다. 색 없는 칸을 구역 안의 칸에 붙이면 그 구역의 색이 계속 보인다.
+  - `KTX.hwp`(studio의 예제)의 구역 표 5개(238칸, 구역 107칸 포함)를 붙여 칸마다 같은 것을 확인했다. 복사는 60 ms.
+- **한글에서 복사한 것**(2026-12-31): ① 칸 안에서는 아무것도 붙지 않았다. studio가 문서 모델 붙이기를 포기할 때 `null`(바뀐 것 없음)이 아니라 `undefined`를 돌려줘 커서 위치가 지워지고, 이어지는 `pasteHtml`이 자리 없이 불려 허브가 `invalid`로 거절했다. `keepingCaret`이 `null`로 바꾼다. ② 본문에 붙인 표에서 구역의 색은 엔진이 버리므로, 색 없이 들어간 칸에 한글이 함께 준 HTML의 배경색을 준다(`colourFromHtml`, 흰색은 빼고, 칸 수가 같은 표만). 실제 한글의 클립보드가 아니라 우리 모델을 한글 이름으로 바꾼 것으로 시험했다.
 - **자리 세기**: `getControlCodes`의 `offset`은 글자 자리다. 단, 글자가 없는 문단에서는 개체 수를 센다. 커서 자리는 줄 안의 개체를 한 글자로 센다(`paraMarks`의 `offset`과 `at`).
 - **그림**: 잘림은 그림 속성에 "원래 크기에서 잘라 낸 양"으로 나오지만, 실제 기준은 따로 저장된 전체 크기(`imgDim`)이고 속성에는 없다(원래 크기는 픽셀당 100, 잘림은 75인 파일이 많음). 쪽 정보(`getPageFlowImageOps`, 없으면 `getPageLayerTree`)의 `crop` 옆 `originalSizeHu`에서 읽는다(`cropReferences`). `getPageLayerTreeWithProfile`은 화면 글꼴 폭을 쓰는 문서에서 거절되므로 쓰지 않는다. 회전한 그림의 `width`/`height`는 돌린 뒤의 바깥 상자라, 돌리기 전 크기를 되돌려 계산한다(`uprightSize`). 엔진은 저장 행렬이 있으면 대칭·회전을 행렬에서 읽으므로 행렬도 맞게 쓴다. 투명도는 모델에서 0~255다. 칸 안에는 `insertPictureInCell`로 넣는다(`insertPicture`에 칸 경로를 주면 바깥 표 옆에 들어감).
 - **엔진의 한계**: 중첩 표에는 캡션을 달 수 없다. `createTableInCellByPath`는 빈 문단이면 뒤에 빈 문단을 하나 더 만든다. 캡션 번호 바로 뒤의 빈칸을 지우면 번호가 사라진다.
 - **메뉴의 [붙이기]**는 `execCommand('paste')`라 브라우저가 막는다(rhwp도 같음). 잘라내기·복사 메뉴는 된다.
 - **하이라이트**: 글자마다 자리를 재는 하이라이트가 칸 200개짜리 표에서 입력마다 1.25초 걸렸다. 한 표에 30 ms(`TABLE_BUDGET_MS`)를 넘기면 칸 단위로 칠한다(`overlays.ts`, 0.02초).
-- 위로 올릴 때: 위 이름들과 `hwpjson`의 필드(`body.rs`)가 그대로인지, 엔진이 칸 안의 표 붙여넣기를 하게 됐는지 본다. 시험은 `tests/unit/table-size.test.ts`, `table-clip.test.ts`, e2e `--tables`.
+- 위로 올릴 때: 위 이름들과 `hwpjson`의 필드(`body.rs`)가 그대로인지, 엔진이 칸 안의 표 붙여넣기를 하게 됐는지, 구역 목록을 주는 함수가 생겼는지(없으면 `applyCellBorderFillIdsByPath`가 여전히 전부 검사한 뒤 적용하고 오류 문구가 같은지) 본다. 시험은 `tests/unit/table-size.test.ts`, `table-clip.test.ts`, e2e `--tables`.
 
 ## 12-9. 셀 높이를 같게 / 셀 너비를 같게 (2026-12-30)
 
 - **문제**: studio의 메뉴에 두 명령(`table:cell-height-equal`, `table:cell-width-equal`)과 단축키 표시 H·W가 있지만, 늘 흐리게 나오고 실행할 내용도 없다("HWP/HWPX cannot persist independent per-row or per-column geometry"). 셀 블록의 글자 키는 S와 M만 받는다. 엔진에는 한글처럼 나누는 `equalizeTableCellSizes(sec, ppi, ci, startRow, startCol, endRow, endCol, 'width'|'height')`가 있다.
-- **우리 처리**(`rhwp-adapter.ts` `installEqualCells`/`equalBlock`, 계산은 `table-size.ts` `equalRefusal`/`equalCells`): 두 명령의 `canExecute`와 `execute`를 채운다. H·W 키는 `hwp-keymap.ts` `CELL_BLOCK_KEYS`가 글쇠 자리로 받는다(한글 입력 상태의 "Process" 포함). 스냅샷 작업 하나(`equalizeTableCells`)이고 표 하나만 잠근다(`REGION_SNAPSHOTS`).
+- **우리 처리**(`rhwp-adapter.ts` `installEqualCells`/`equalBlock`, 계산은 `table-size.ts` `equalRefusal`/`equalCells`): 두 명령의 `canExecute`와 `execute`를 채운다. H·W 키는 `hwp-keymap.ts` `CELL_BLOCK_KEYS`가 글쇠 자리로 받는다(한글 입력 상태의 "Process" 포함). 같은 표에 L·C(`table:border-each`의 테두리·배경 탭), B·F(`table:border-one`의 테두리·배경 탭), P(`table:cell-props`)도 있다(2026-12-31, 전에는 글자가 칸에 써졌다). 근거는 [한컴의 단축키 일람](https://help.hancom.com/hoffice/webhelp/9.0/ko_kr/hwp/view/toolbar/shortcut(table).htm)의 "셀 블록 상태에서". A(표 자동 채우기)는 rhwp에 기능이 없다. 스냅샷 작업 하나(`equalizeTableCells`)이고 표 하나만 잠근다(`REGION_SNAPSHOTS`).
 - **칸 번호가 바뀐다**: 엔진은 표의 줄을 새로 나눠 블록 밖의 칸을 제자리에 두므로, 칸 번호가 새로 매겨진다(결과의 `cellMap`: 옛 번호 → 새 번호). 커서와 셀 블록은 이 표로 옮긴다. 블록은 studio가 커서를 되돌린 뒤라야 하므로 `queueMicrotask`에서 다시 잡는다.
 - **높이는 그려진 높이로 나눈다**: 엔진은 문서를 불러올 때의 줄 높이를 따로 기억해 두고 쓰는데, PC마다 불러온 때가 달라 결과가 갈린다. 그래서 먼저 첫 칸 하나를 "너비"로 나눠(바뀌는 것 없음) 그 기억을 지운 뒤 높이를 나눈다. 줄마다 칸 경계가 다른 표에서는 이 앞 호출이 거절되지만 무시해도 된다.
 - **PC마다 다를 수 있는 결과**(`WireCall.expect`): 폭 정보가 없는 글꼴은 화면에서 잰 폭으로 줄을 나누므로, 다른 PC에서는 한 줄이 더 생겨 칸 순서까지 달라질 수 있다. 그래서 호출에 결과(엔진의 답과 모든 칸의 저장 높이, `drawnOutcome`)를 실어 보낸다. 받는 PC의 결과가 다르면 `remote-apply.ts` `exec`가 예외를 내고 그 PC만 문서를 다시 불러온다. 허브는 이런 호출을 다시 실행할 수 없는 것으로 보고 곧바로 새 바탕을 받는다(`trackHandles`). 바탕을 만들던 PC가 다시 불러오겠다고 하면 다음 사람에게 맡긴다(`resync` → `nextProvider`). 불러올 때의 재실행은 모두 같은 바탕에서 시작하므로 `expect`를 보지 않는다.

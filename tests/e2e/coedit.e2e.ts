@@ -2007,6 +2007,19 @@ async function locksChecks({ host, browser, base, peers }: OwnSession): Promise<
   await kb.type('20');
   await kb.press('Enter');
   await waitFor('자간 20', async () => (await ask(h, 'spacingAt', 1, 2)) === 20);
+  // Hangul's keys for characters and paragraphs that rhwp has none for (user report 2026-12-31: Alt+Shift+B)
+  const is = (what: string, prop: string, want: boolean) => waitFor(`${what}: ${prop} ${want}`, async () => ((await ask(h, 'charLook', 1, 2)) as Any)[prop] === want);
+  for (const [code, prop] of [['KeyB', 'bold'], ['KeyI', 'italic'], ['KeyU', 'underline'], ['KeyP', 'superscript'], ['KeyS', 'subscript']] as const) {
+    await chord(h, ['Alt', 'Shift'], code);
+    await is(`Alt+Shift+${code}`, prop, true);
+    await imeKey(code, 1 | 8);
+    await is(`Alt+Shift+${code} with the IME on`, prop, false);
+  }
+  for (const [code, name] of [['KeyC', 'center'], ['KeyR', 'right'], ['KeyT', 'distribute'], ['KeyM', 'justify']] as const) {
+    await chord(h, ['Control', 'Shift'], code);
+    await waitFor(`Ctrl+Shift+${code}: ${name}`, () => h.page.evaluate((id: string) => document.getElementById(id)!.classList.contains('active'), `btn-align-${name}`));
+  }
+  console.log('✔ Alt+Shift+B / I / U / P / S and Ctrl+Shift+C / R / T as in Hangul, with the IME on too');
   await ask(h, 'command', 'page:header-create');
   await kb.type('head');
   await sleep(200);
@@ -2361,6 +2374,73 @@ async function tablesChecks({ host, browser, base, peers }: OwnSession): Promise
   await sameTables('cells');
   console.log('✔ tables: a block of cells cut (Ctrl+X, mouse block and F5), pasted from the caret on, undone');
 
+  // letters with a block of cells, as in Hangul (user report 2026-12-31: L was typed into the cell)
+  const dialogShown = () => h.page.evaluate(() => {
+    const d = [...document.querySelectorAll('.modal-overlay')].at(-1);
+    return d ? `${d.querySelector('.dialog-title')!.textContent!.replace('×', '')} ${d.querySelector('.dialog-tab.active')?.textContent}` : '';
+  });
+  const now = 'a0|a1|a2|a3 / b0|b1|b2|b3 / |c1|c2|c3!';
+  for (const [key, want] of [['KeyL', '셀 테두리/배경 테두리'], ['KeyC', '셀 테두리/배경 배경'], ['KeyB', '셀 테두리/배경 테두리'], ['KeyF', '셀 테두리/배경 배경'], ['KeyP', '표/셀 속성 셀']] as const) {
+    for (const press of [() => kb.press(key), () => imeKey(key)]) {
+      await block([0, 1], [1, 2]);
+      await press();
+      await waitFor(`${key}: ${want}`, async () => (await dialogShown()) === want, 5_000);
+      await kb.press('Escape');
+      await waitFor(`${key}: closed`, async () => (await dialogShown()) === '', 5_000);
+    }
+  }
+  await gridIs('no letter typed', now);
+  /** The block's colour, through the dialog of `key`: C = each cell its own, F = one for all of them ("하나의 셀처럼 적용"). */
+  const colour = async (key: 'KeyC' | 'KeyF', value: string) => {
+    await kb.press(key);
+    await waitFor('셀 테두리/배경', async () => (await dialogShown()) !== '', 5_000);
+    await h.page.evaluate((v: string) => {
+      const d = [...document.querySelectorAll('.modal-overlay')].at(-1)!;
+      const input = d.querySelector('.dialog-tab-panel[data-tab="background"] input[type=color]') as HTMLInputElement;
+      input.value = v;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      (d.querySelector('.dialog-footer button') as HTMLElement).click();
+    }, value);
+  };
+  /** The colours everybody sees in table `n`, a letter for each cell. */
+  const fillsAre = async (what: string, want: string, n = 0) => {
+    let got: string[] = [];
+    await waitFor(`${what}: colours ${want}`, async () => {
+      got = await Promise.all(peers.map(async (q) => ((await tables(q))[n] ?? []).map((c) => ({ '#ffcc00': 'Y', '#00ccff': 'B' })[String(c.look.fill)] ?? (c.look.fill ? '?' : '.')).join('')));
+      return got.every((g) => g === want);
+    }, 8_000).catch((e) => {
+      throw new Error(`${e.message}\n  got ${got.join(' and ')}`);
+    });
+  };
+  await block([0, 1], [1, 1]);
+  await colour('KeyC', '#ffcc00');
+  await fillsAre('C', '.Y...Y......');
+  await block([1, 2], [2, 3]);
+  await colour('KeyF', '#00ccff');
+  await fillsAre('F', '.Y...YBB..BB');
+  // copied cells take their colours along, onto other cells too (user report 2026-12-31)
+  await block([1, 1], [1, 2]);
+  await chord(h, ['Control'], 'KeyC');
+  await sleep(200);
+  await click(2, 0);
+  await chord(h, ['Control'], 'KeyV');
+  await gridIs('cells pasted onto others', 'a0|a1|a2|a3 / b0|b1|b2|b3 / b1|b2|c2|c3!');
+  await fillsAre('cells pasted onto others', '.Y...YBBYBBB');
+  await chord(h, ['Control'], 'KeyZ');
+  await gridIs('undone', now);
+  await fillsAre('undone', '.Y...YBB..BB');
+  // copied in Hangul, pasted into a cell: rhwp lost the caret, and nothing was pasted
+  await h.page.evaluate(() => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', '한글에서');
+    clipboardData.setData('text/html', '<html><body><p>한글에서</p></body></html><!--[data-hwpjson]{"cs":{}}-->');
+    document.activeElement!.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  });
+  await gridIs('pasted from Hangul', now.replace('|c1', '한글에서|c1'));
+  await chord(h, ['Control'], 'KeyZ');
+  await gridIs('undone', now);
+  console.log('✔ tables: L, C, B, F, P with a block of cells open their dialogs (Korean IME too); copied cells bring their colours; a paste from Hangul into a cell');
+
   // the whole table copied: the pasted one has the same widths, looks and texts
   await pick();
   await chord(h, ['Control'], 'KeyC');
@@ -2397,6 +2477,7 @@ async function tablesChecks({ host, browser, base, peers }: OwnSession): Promise
   await kb.press('Enter');
   await chord(h, ['Control'], 'KeyV');
   await gridIs('block as a table', 'a2|a3 / b2|b3', 2);
+  await fillsAre('block as a table', '..BB', 2);
   assert.deepEqual(await widths(2), (await widths()).slice(2), 'with the widths of its cells');
   await sameTables('all');
   assert.deepEqual(await h.page.evaluate(() => (window as Any).__toasts), [], 'no complaints');

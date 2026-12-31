@@ -202,6 +202,8 @@ const autocomplete = new Autocomplete({
   ratioAt(para: number, off: number) {
     return (bodyCharProps({ sec: 0, path: [], para }, off)?.ratios as number[] | undefined)?.[0] ?? null;
   },
+  /** Tests: every property of the body character at `off` of paragraph `para` (section 0). */
+  charLook: (para: number, off: number) => bodyCharProps({ sec: 0, path: [], para }, off),
   /** Tests: font size of the character at `off` of any body or table-cell paragraph. */
   fontSizeIn(addr: ParaAddr, off: number) {
     return charPropsAt(addr, off)?.fontSize ?? null;

@@ -9,6 +9,22 @@ export function physicalKey(code: string): string | null {
   return PUNCTUATION[code] ?? null;
 }
 
+/**
+ * Hangul's shortcuts for characters and paragraphs that rhwp has a command for but no key (user report 2026-12-31:
+ * Alt+Shift+B did nothing), or only another one: it aligns with Alt+Shift+H / C / D because browsers use Ctrl+Shift+R / C / T
+ * (Ctrl+Shift+T never reaches the page there). Not taken: Alt+Shift+C (보통 모양), which is rhwp's 가운데 정렬.
+ */
+export const HANCOM_FORMAT_KEYS: ReadonlyArray<readonly [{ key: string; code: string; alt?: boolean; ctrl?: boolean; shift: true }, string]> = [
+  [{ key: 'b', code: 'KeyB', alt: true, shift: true }, 'format:bold'],
+  [{ key: 'i', code: 'KeyI', alt: true, shift: true }, 'format:italic'],
+  [{ key: 'u', code: 'KeyU', alt: true, shift: true }, 'format:underline'],
+  [{ key: 'p', code: 'KeyP', alt: true, shift: true }, 'format:superscript'],
+  [{ key: 's', code: 'KeyS', alt: true, shift: true }, 'format:subscript'],
+  [{ key: 'c', code: 'KeyC', ctrl: true, shift: true }, 'format:align-center'],
+  [{ key: 'r', code: 'KeyR', ctrl: true, shift: true }, 'format:align-right'],
+  [{ key: 't', code: 'KeyT', ctrl: true, shift: true }, 'format:align-distribute'],
+];
+
 /** Ctrl+C / X / V belong to the browser: a repeated key event would not copy. */
 const CLIPBOARD_KEYS = new Set(['KeyC', 'KeyX', 'KeyV']);
 

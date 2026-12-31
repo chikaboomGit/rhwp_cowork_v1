@@ -2,8 +2,8 @@
 //
 // rhwp's HTML has no cell sizes, so a pasted table shared out the page's width. The engine can also paste the document
 // model Hangul puts into its clipboard HTML ([data-hwpjson], src/document_core/hwpjson: HWPX as JSON) in one edit;
-// buildClip() writes that model for our own tables. What the model has no word for but the open document still holds
-// (gradients, number formats) is noted beside it (`rhwp`) and put back after the paste. Inside cells the engine takes no
+// buildClip() writes that model for our own tables. What the model has no word for (gradients, colours over several
+// cells, number formats) is noted beside it (`rhwp`) and put back after the paste. Inside cells the engine takes no
 // model: the table is built there again from the looks noted (rhwp-adapter.ts). The HTML, with the sizes added
 // (cellCss), is for other programs.
 //
@@ -57,6 +57,23 @@ export function paraMarks(raw: ReadonlyArray<{ kind: string; offset: number; wid
   });
 }
 
+export interface CellRect {
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+}
+
+/**
+ * A colour and lines over several cells at once ("하나의 셀처럼 적용", HWPX cellzone). The cells themselves know nothing of
+ * it; a colour of their own lies over it. Both ends are included.
+ */
+export interface ClipZone extends CellRect {
+  /** Its border fill. */
+  border: number;
+  props: Any;
+}
+
 /** A 누름틀 of a paragraph (getFieldList). */
 export interface ClipField {
   control: number;
@@ -78,6 +95,8 @@ export interface ClipSource {
   tableProps(p: ClipPlace, control: number): Any;
   cells(p: ClipPlace, control: number): ClipCell[];
   cellProps(p: ClipPlace, control: number, cellIdx: number): Any;
+  /** The lowest first. */
+  zones(p: ClipPlace, control: number): ClipZone[];
   paraCount(p: ClipPlace, control: number, cellIdx: number): number;
   /** The page of section `sec` (getPageDef). */
   page(sec: number): Any;
@@ -120,6 +139,8 @@ export interface CellLook extends ClipCell {
 export interface TableLook {
   props: Any;
   cells: CellLook[];
+  /** `props`: a place in Clip.pool. */
+  zones?: Array<CellRect & { border: number; props: number }>;
   caption?: { before: string; after: string; shape: number; chars: number };
 }
 
@@ -131,11 +152,7 @@ export interface Clip {
 }
 
 /** A block of cells (F5, dragged over): only these are copied. */
-export interface CellRange {
-  startRow: number;
-  startCol: number;
-  endRow: number;
-  endCol: number;
+export interface CellRange extends CellRect {
   /** Cells taken out of the block with Ctrl+click: copied empty. */
   without?: ReadonlySet<number>;
 }
@@ -180,6 +197,61 @@ export function cutSizes(all: readonly ClipCell[], part: readonly ClipCell[], si
     });
   }
   return out;
+}
+
+const within = (row: number, col: number, r: CellRect) => row >= r.startRow && row <= r.endRow && col >= r.startCol && col <= r.endCol;
+
+/** The part of `r` inside `range`, counted from the range's first cell; null when they do not meet. */
+export function cutRect(r: CellRect, range: CellRect): CellRect | null {
+  const [startRow, startCol, endRow, endCol] = [Math.max(r.startRow, range.startRow), Math.max(r.startCol, range.startCol), Math.min(r.endRow, range.endRow), Math.min(r.endCol, range.endCol)];
+  if (startRow > endRow || startCol > endCol) return null;
+  return { startRow: startRow - range.startRow, startCol: startCol - range.startCol, endRow: endRow - range.startRow, endCol: endCol - range.startCol };
+}
+
+/**
+ * The zones of a table, the lowest first. The engine tells only which zone lies uppermost on a cell (`top`: its border
+ * fill, cells without one left out) and whether there is a zone of exactly these rows and columns (`exists`).
+ */
+export function findZones(cells: readonly ClipCell[], top: ReadonlyMap<number, number>, exists: (r: CellRect) => boolean): Array<CellRect & { border: number }> {
+  const out: Array<CellRect & { border: number }> = [];
+  for (const border of new Set(top.values())) {
+    const mine = cells.filter((c) => top.get(c.cellIdx) === border).sort((a, b) => a.row - b.row || a.col - b.col);
+    const bottom = Math.max(...mine.map((c) => c.row + c.rowSpan - 1));
+    const right = Math.max(...mine.map((c) => c.col + c.colSpan - 1));
+    const done = new Set<ClipCell>();
+    for (const c of mine) {
+      if (done.has(c)) continue;
+      let zone: CellRect | null = null;
+      for (let endRow = bottom; endRow >= c.row && !zone; endRow--) {
+        for (let endCol = right; endCol >= c.col && !zone; endCol--) {
+          const r = { startRow: c.row, startCol: c.col, endRow, endCol };
+          if (exists(r)) zone = r;
+        }
+      }
+      zone ??= seenFrom(mine, c); // its first cell lies under another zone
+      out.push({ ...zone, border });
+      for (const x of mine) if (within(x.row, x.col, zone)) done.add(x);
+    }
+  }
+  const over = (a: CellRect & { border: number }, b: CellRect) => cells.some((c) => top.get(c.cellIdx) === a.border && within(c.row, c.col, a) && within(c.row, c.col, b));
+  return out.sort((a, b) => (a.border === b.border ? 0 : over(a, b) ? 1 : over(b, a) ? -1 : 0));
+}
+
+/** The largest block of `cells` with `first` in its corner. */
+function seenFrom(cells: readonly ClipCell[], first: ClipCell): CellRect {
+  const has = (row: number, col: number) => cells.some((c) => within(row, col, { startRow: c.row, startCol: c.col, endRow: c.row + c.rowSpan - 1, endCol: c.col + c.colSpan - 1 }));
+  let endCol = first.col;
+  while (has(first.row, endCol + 1)) endCol++;
+  let endRow = first.row;
+  while (Array.from({ length: endCol - first.col + 1 }, (_, i) => first.col + i).every((col) => has(endRow + 1, col))) endRow++;
+  return { startRow: first.row, startCol: first.col, endRow, endCol };
+}
+
+/** The properties of a cell or zone that say how it is painted. */
+const PAINT = /^(border(Left|Right|Top|Bottom)|fill\w+|pattern\w+|diagonal\w+|centerLine)$/;
+/** What a cell pasted over another gives it besides its text: colour, lines, margins, the text's position. Its size stays. */
+export function pastedLook(props: Any): Any {
+  return Object.fromEntries(Object.entries(props).filter(([k]) => PAINT.test(k) || /^(verticalAlign|applyInnerMargin|padding\w+)$/.test(k)));
 }
 
 /** Tab-separated text of a table, as spreadsheets write it. */
@@ -245,6 +317,13 @@ class Model {
       keys.set(json, key);
     }
     return key;
+  }
+
+  /** The place of a cell's properties in the clip's pool. */
+  private pooled(props: Any): number {
+    const same = JSON.stringify(props);
+    if (!this.cellKeys.has(same)) this.cellKeys.set(same, this.cellPool.push(props) - 1);
+    return this.cellKeys.get(same)!;
   }
 
   border(p: Any): string {
@@ -444,6 +523,11 @@ class Model {
     });
     const rows = Math.max(0, ...cells.map((c) => c.row + c.rowSpan));
     const cols = Math.max(0, ...cells.map((c) => c.col + c.colSpan));
+    const zones = this.src.zones(p, control).flatMap(({ border, props: q, ...rect }) => {
+      const part = range ? cutRect(rect, range) : rect;
+      return part ? [{ ...part, border, props: this.pooled(Object.fromEntries(Object.entries(q).filter(([k]) => PAINT.test(k)))) }] : [];
+    });
+    if (zones.length) look.zones = zones;
     const tr: Any[][] = Array.from({ length: rows }, () => []);
     for (const c of cells) {
       const q = props.get(c.cellIdx);
@@ -453,10 +537,8 @@ class Model {
         range?.without?.has(c.cellIdx) ? this.paragraph(inside(0), 0, 0) : this.paragraph(inside(k)));
       const size = sizes.get(c.cellIdx)!;
       const { width: _w, height: _h, borderFillId, fieldName, ...rest } = q;
-      const same = JSON.stringify(rest);
-      if (!this.cellKeys.has(same)) this.cellKeys.set(same, this.cellPool.push(rest) - 1);
       look.cells.push({
-        ...c, ...size, props: this.cellKeys.get(same)!, field: String(fieldName ?? ''), paras: paras.map((x) => x.look),
+        ...c, ...size, props: this.pooled(rest), field: String(fieldName ?? ''), paras: paras.map((x) => x.look),
         border: num(borderFillId), ...((q.fillType !== 'none' && q.fillType !== 'solid') || num(q.patternType, -1) > -1 ? { rich: true } : {}),
       });
       const head = `slh${this.n++}`;
@@ -574,7 +656,7 @@ export function readClip(json: string, page: Any): { model: string; clip: Clip; 
 
 /** Is there anything in it the engine's model leaves out? */
 export function hasMore(paras: readonly ParaLook[]): boolean {
-  return paras.some((p) => p.inner.some(({ table: t }) => t && (t.caption || t.cells.some((c) => c.rich || c.paras.some((q) => q.head) || hasMore(c.paras)))));
+  return paras.some((p) => p.inner.some(({ table: t }) => t && (t.caption || t.zones?.length || t.cells.some((c) => c.rich || c.paras.some((q) => q.head) || hasMore(c.paras)))));
 }
 
 /** The clipboard model of `target`, with its looks in it (readClip), and the objects it had to leave out. */
@@ -675,8 +757,11 @@ const pt = (hu: number) => `${(hu / 100).toFixed(2)}pt`; // 7200 to the inch, 72
 const LINE_MM = [0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 1, 1.5, 2, 3, 4, 5];
 const LINE_CSS: Record<number, string> = { 2: 'dashed', 3: 'dotted', 7: 'dotted', 8: 'double', 9: 'double', 10: 'double', 11: 'double' };
 
-/** The style of a cell in copied HTML: its size, margins, position of the text and lines (rhwp writes none of the first). */
-export function cellCss(cell: Any, table: Any, size: { width: number; height: number }): Record<string, string> {
+/**
+ * The style of a cell in copied HTML: its size, margins, position of the text and lines (rhwp writes none of the first),
+ * and the colour of the zone it lies in.
+ */
+export function cellCss(cell: Any, table: Any, size: { width: number; height: number }, zone?: Any): Record<string, string> {
   const own = cell.applyInnerMargin ? cell : table;
   const css: Record<string, string> = {
     width: pt(size.width),
@@ -691,5 +776,6 @@ export function cellCss(cell: Any, table: Any, size: { width: number; height: nu
       ? `${((LINE_MM[num(b.width)] ?? 0.12) / 0.3528).toFixed(2)}pt ${LINE_CSS[type] ?? 'solid'} ${b.color}`
       : 'none';
   }
+  if (cell.fillType === 'none' && zone?.fillType === 'solid') css['background-color'] = zone.fillColor;
   return css;
 }
