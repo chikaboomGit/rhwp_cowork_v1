@@ -33,6 +33,7 @@ import {
   installSymbolsDialog,
   installFieldNamePicker,
   installCellBorderDialog,
+  installCellPropsDialog,
   installPageSetupLayout,
   installPageSetupScope,
   pageSizes,
@@ -410,6 +411,7 @@ async function boot(): Promise<void> {
       },
     }),
   );
+  installCellPropsDialog(); // 표/셀 속성: all cells of the block, only what was changed (before the next one, which reads the name)
   installFieldNamePicker(attachFieldPicker); // "자동 채우기" drop-downs above the field name boxes
   installFieldInsertReasons(); // 필드 입력 refused by the engine says why
   installCellBorderDialog(buildBorderTab); // 셀 테두리/배경: outside and inside of a block, only what was changed

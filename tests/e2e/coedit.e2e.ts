@@ -2520,6 +2520,70 @@ async function tablesChecks({ host, browser, base, peers }: OwnSession): Promise
   await sameTables('borders');
   console.log('✔ tables: 테두리 of a block: 바깥쪽 and 안쪽 apart, buttons by mouse and keys, the colours of the cells stay, one undo step');
 
+  // 표/셀 속성 (P) is for all cells of the block (user report 2026-12-31), and changes only what was changed in it
+  const cellTab = (what: 'button' | 'check' | 'number' | 'shown', name: string, value = '') =>
+    h.page.evaluate((w: string, n: string, v: string) => {
+      const p = document.querySelector('.tcp-dialog .dialog-tab-panel[data-tab=cell]')!;
+      const active = [...p.querySelectorAll('.dialog-btn-group')][0]!.querySelector('.active')?.textContent ?? '';
+      if (w === 'button') ([...p.querySelectorAll('button')].find((b) => b.textContent === n) as HTMLElement).click();
+      if (w === 'check') ([...p.querySelectorAll('label.dialog-checkbox')].find((l) => l.textContent!.includes(n))!.querySelector('input') as HTMLElement).click();
+      if (w === 'number') ([...p.querySelectorAll('input[type=number]')][['너비', '높이', '왼쪽', '오른쪽', '위쪽', '아래쪽'].indexOf(n)] as HTMLInputElement).value = v;
+      return active;
+    }, what, name, value);
+  const props = async () => {
+    await kb.press('KeyP');
+    await h.page.waitForSelector('.tcp-dialog .rc-cp-note', { timeout: 5_000 });
+  };
+  const okProps = () => h.page.click('.tcp-dialog .dialog-btn-primary');
+  /** Vertical alignment (0 1 2, + with margins of its own) of every cell, on every PC. */
+  const alignsAre = async (what: string, want: string) => {
+    let got: string[] = [];
+    await waitFor(`${what}: ${want}`, async () => {
+      got = await Promise.all(peers.map(async (q) => (await tables(q))[0]!.map((c) => `${(c.look.props as Any).verticalAlign}${(c.look.props as Any).applyInnerMargin ? '+' : ''}`).join('')));
+      return got.every((g) => g === want);
+    }, 8_000).catch((e) => {
+      throw new Error(`${e.message}\n  got ${got.join(' and ')}`);
+    });
+  };
+  await alignsAre('before', '111111111111');
+  await block([0, 1], [1, 2]);
+  await props();
+  await cellTab('button', '아래쪽');
+  await okProps();
+  await alignsAre('아래쪽', '122112211111');
+  await block([0, 0], [2, 1]);
+  await props();
+  assert.equal(await cellTab('shown', ''), '', 'the cells differ: no alignment is shown');
+  await cellTab('check', '안 여백');
+  await cellTab('number', '왼쪽', '3.0');
+  await okProps();
+  await alignsAre('안 여백', '1+2+211+2+211+1+11');
+  await fillsAre('안 여백', '.Y...YBB..BB');
+  const [w4, h4] = [await widths(), await heights()];
+  await block([1, 1], [1, 2]);
+  await props();
+  await cellTab('check', '셀 크기');
+  await cellTab('number', '너비', '25.0');
+  await cellTab('number', '높이', '14.0');
+  await okProps();
+  await waitFor('셀 크기: whole columns and rows', async () => {
+    const [w, hh] = [await widths(), await heights()];
+    return Math.abs(w[1]! - 7087) < 2 && Math.abs(w[2]! - 7087) < 2 && w[0] === w4[0] && w[3] === w4[3] && Math.abs(hh[1]! - 52.9) < 1.5 && hh[0] === h4[0] && hh[2] === h4[2];
+  }, 8_000);
+  await sameTables('표/셀 속성');
+  await chord(h, ['Control'], 'KeyZ');
+  await waitFor('sizes back', async () => String(await widths()) === String(w4) && String(await heights()) === String(h4));
+  await chord(h, ['Control'], 'KeyZ');
+  await alignsAre('margins back', '122112211111');
+  await chord(h, ['Control'], 'KeyZ');
+  await alignsAre('alignment back', '111111111111');
+  await block([0, 1], [1, 2]);
+  await props();
+  await okProps(); // nothing changed: nothing to undo
+  await sleep(300);
+  await sameTables('표/셀 속성, nothing changed');
+  console.log('✔ tables: 표/셀 속성 changes all cells of a block, only what was changed; sizes go to whole rows and columns; one undo step each');
+
   // the whole table copied: the pasted one has the same widths, looks and texts
   await pick();
   await chord(h, ['Control'], 'KeyC');

@@ -381,6 +381,15 @@
 - **확인**: 두 사람이 바깥쪽, 안쪽, 가운데, 모두, 없음, 모든 셀, 하나의 셀처럼, 구역 위, 병합한 칸, `Ctrl`+클릭으로 뺀 칸, 칸 안의 표, 선과 색 함께, 키보드만으로 바꾼 뒤 두 화면이 같고 되돌리기와 다시 실행이 맞는지 보았다. HWPX로 저장해 다시 열어도 같았다. `KTX.hwp`의 표 4개(최대 238칸, 구역 107칸)는 적용에 25 ms 이하. 저장한 파일을 실제 한글로 열어 보지는 않았다. 시험은 `tests/unit/cell-borders.test.ts`, e2e `--tables`.
 - 위로 올릴 때: studio가 안쪽 선을 따로 다루게 됐는지, 이름으로 쓰는 비공개 멤버(`tableCtx`, `cellIdx`, `applyMode`, `selectionRange`, `panels`, `borderScopeRadios`·`bgScopeRadios`·`diagScopeRadios`, `buildScopeSection`, `buildBorderTab`, `updateBorderPreview`, `onConfirm`, `services`)가 그대로인지, `SetCellBorderFillCommand`가 여전히 `setCellProperties(ByPath)`를 칸마다 부르는지 본다.
 
+## 12-12. 표/셀 속성(P): 잡은 칸 모두, 바꾼 것만 (2026-12-31)
+
+- **문제**(`ui/table-cell-props-dialog.ts`, 재현으로 확인): 블록을 잡아도 커서가 있는 칸 하나에만 적용한다. 또 [확인]은 창에 보이는 값을 모두 보내므로, 그대로 여러 칸에 보내면 안 여백·정렬·필드 이름까지 첫 칸과 같아진다. 셀 너비는 그 칸의 저장값만 바꿔서 줄이면 화면에 나타나지 않는다(열의 너비는 가장 넓은 칸을 따름).
+- **우리 처리**(`rhwp-adapter.ts` `installCellPropsDialog`): 창은 studio 것이다. 열 때 잡은 칸들의 값을 모아, 서로 다른 항목은 비운다(체크 상자는 `indeterminate`). [확인]에서는 보인 값과 달라진 항목만 칸마다 보낸다. 값은 studio의 `onConfirm`을 그대로 부르되, 쓰는 곳(`wasm`, `services`, `eventBus`)을 잠시 바꿔 받아 읽는다. 표 전체의 설정은 "아무것도 안 바꿨을 때 보낼 값"을 열 때 받아 두고 그것과 달라진 것만 보낸다. 스냅샷 작업 하나(`objectProps`)이고 표 하나만 잠근다. 창이 열린 사이에 칸 배치가 바뀌었으면 적용하지 않는다(`unchangedCells`).
+- **셀 크기**(`table-size.ts` `setCellSize`): [한컴 도움말](https://help.hancom.com/hoffice120/ko-KR/Hwp/table/tableattribute/table(cellattribute).htm)의 "줄 전체의 높이와 칸 전체 너비"를 따라, 고른 칸이 든 열과 줄 전체를 `resizeTableCells(ByPath)`로 바꾼다. 여러 열에 걸친 칸은 마지막 열이 모자란 만큼을 맡고, 그 열에 고른 한 칸짜리가 있으면 그 칸의 크기가 앞선다. 높이는 그려진 높이로 보여 주고 계산한다(저장된 높이는 글자보다 낮은 일이 많음).
+- 표를 통째로 선택하고 여는 창(`mode` 'table', 탭 6개)은 studio 그대로다. 그 창의 [셀] 탭은 첫 칸에만 적용되고, 테두리 탭의 [선 모양 바로 적용]은 연결된 곳이 없다.
+- **확인**: 두 사람이 정렬, 안 여백, 크기, 이름, 셀 보호, 제목 셀, 값이 섞인 칸, `Ctrl`+클릭으로 뺀 칸, 병합한 칸, 칸 안의 표, 표 여백과 함께, 한 칸만, 아무것도 안 바꿈을 해 보고 두 화면과 되돌리기가 맞는지 보았다. HWPX로 저장해 다시 열어도 같았다. 시험은 `tests/unit/table-size.test.ts`, e2e `--tables`.
+- 위로 올릴 때: studio가 블록을 스스로 다루게 됐는지, 이름으로 쓰는 비공개 멤버(`tableCtx`, `cellIdx`, `mode`, `wasm`, `services`, `eventBus`, `panels`, `populateFields`, `cell…` 칸들)와 셀 탭의 항목이 그대로인지 본다. 새 항목이 생기면 `fieldsOf`에 넣어야 적용된다.
+
 ## 13. 실기 검증이 남은 항목 (0단계 체크리스트)
 
 2026-12-14에 개발용 WASM(LTO 끔)과 `tests/e2e/coedit.e2e.ts`(chrome-headless-shell 159, 호스트와 참여자 3명)로 확인한 결과입니다.

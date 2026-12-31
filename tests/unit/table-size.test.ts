@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { columnLineCells, drawnHeights, equalCells, equalRefusal, MIN_CELL, moveRightEdge, moveRowBorder, scaleTable, tableSize, type CellBox, type CellPlace, type CellSizeUpdate, type DividedTable, type SizedTable } from '../../packages/client/src/table-size.ts';
+import { columnLineCells, drawnHeights, equalCells, equalRefusal, MIN_CELL, moveRightEdge, moveRowBorder, scaleTable, setCellSize, tableSize, type CellBox, type CellPlace, type CellSizeUpdate, type DividedTable, type SizedTable } from '../../packages/client/src/table-size.ts';
 
 type Stored = CellPlace & { width: number; height: number; content: number };
 
@@ -253,4 +253,48 @@ test('what cannot be made equal is told', () => {
   assert.match(equalRefusal(nested(merged), block(0, 0, 1, 1), 'height')!, /칸 안에 든 표/);
   assert.equal(equalRefusal(nested(merged), block(1, 0, 1, 1), 'height') === null, false);
   assert.equal(equalRefusal(nested(grid(3, 3, 1000, 500)), block(0, 0, 1, 2), 'height'), null);
+});
+
+test('셀 크기: the whole columns and rows of the chosen cells get the size, the others keep theirs', () => {
+  const t = grid(3, 3, 1000, 800);
+  assert.equal(setCellSize(t, new Set([4, 5]), { width: 3000, height: 2500 }), true);
+  assert.deepEqual(t.cells.map((c) => t.stored(c.cellIdx).width), [5000, 3000, 3000, 5000, 3000, 3000, 5000, 3000, 3000]);
+  near(t.rows()[0]!, 1000);
+  near(t.rows()[1]!, 2500);
+  near(t.rows()[2]!, 1000);
+});
+
+test('셀 크기: only the width, or only the height, when only that is given; the same size again changes nothing', () => {
+  const t = grid(2, 2, 1000, 800);
+  assert.equal(setCellSize(t, new Set([0]), { width: 3000 }), true);
+  assert.deepEqual(t.cells.map((c) => t.stored(c.cellIdx)), [3000, 5000, 3000, 5000].map((width) => ({ width, height: 1000 })));
+  const edits = t.edits;
+  assert.equal(setCellSize(t, new Set([0]), { width: 3000 }), false);
+  assert.equal(setCellSize(t, new Set([0]), {}), false);
+  assert.equal(t.edits, edits);
+});
+
+test('셀 크기 of merged cells: the last column makes up the size; a chosen cell of one column says its own', () => {
+  const merged = () => table([
+    { cellIdx: 0, row: 0, col: 0, rowSpan: 1, colSpan: 2, width: 10000, height: 1000, content: 800 },
+    { cellIdx: 1, row: 0, col: 2, rowSpan: 1, colSpan: 1, width: 5000, height: 1000, content: 800 },
+    { cellIdx: 2, row: 1, col: 0, rowSpan: 1, colSpan: 1, width: 5000, height: 1000, content: 800 },
+    { cellIdx: 3, row: 1, col: 1, rowSpan: 1, colSpan: 1, width: 5000, height: 1000, content: 800 },
+    { cellIdx: 4, row: 1, col: 2, rowSpan: 1, colSpan: 1, width: 5000, height: 1000, content: 800 },
+  ]);
+  const alone = merged();
+  setCellSize(alone, new Set([0]), { width: 12000 });
+  assert.deepEqual(alone.cells.map((c) => alone.stored(c.cellIdx).width), [12000, 5000, 5000, 7000, 5000]);
+  const both = merged();
+  setCellSize(both, new Set([0, 2, 3]), { width: 4000 });
+  assert.deepEqual(both.cells.map((c) => both.stored(c.cellIdx).width), [8000, 5000, 4000, 4000, 5000]);
+});
+
+test('셀 크기: no row goes below its text, no cell below the smallest size', () => {
+  const t = grid(2, 2, 2000, 1500);
+  setCellSize(t, new Set([0]), { width: 1, height: 100 });
+  near(t.rows()[0]!, 1500);
+  near(t.rows()[1]!, 2000);
+  assert.equal(t.stored(0).width, MIN_CELL);
+  assert.equal(t.stored(2).width, MIN_CELL);
 });

@@ -341,3 +341,47 @@ function equalTracks(t: SizedTable, b: CellBlock, axis: Axis): boolean {
   const each = Math.max(MIN_CELL, Math.round(sum(drawnRows(t), a, z + 1) / (z - a + 1)));
   return store(t, new Map(cells.map((c) => [c.cellIdx, each])), t.drawn());
 }
+
+/**
+ * 셀 크기 적용 of 표/셀 속성, as in Hangul: the whole columns and rows of the chosen cells get the size, in every row
+ * and column of the table, not the cells alone. A cell over several columns (rows) gets it from its last one that no
+ * other chosen cell has given a size. Text keeps a row as high as it needs. False when nothing changed.
+ */
+export function setCellSize(t: SizedTable, chosen: ReadonlySet<number>, size: { width?: number; height?: number }): boolean {
+  let changed = false;
+  if (size.width !== undefined) {
+    const by = trackChanges(t.cells, chosen, tracks(t.cells, (c) => t.stored(c.cellIdx).width, true), size.width, true);
+    changed = apply(t, t.cells.filter((c) => touched(by, c.col, c.colSpan)).map((c) => ({
+      cellIdx: c.cellIdx,
+      // cells of one column may be stored with different widths; those of a single column all get the size itself
+      widthDelta: Math.round(c.colSpan === 1 ? by.get(c.col)!.to - t.stored(c.cellIdx).width : growth(by, c.col, c.colSpan)),
+    })));
+  }
+  if (size.height !== undefined) {
+    const by = trackChanges(t.cells, chosen, drawnRows(t), size.height, false);
+    const now = t.drawn();
+    const to = t.cells.filter((c) => touched(by, c.row, c.rowSpan))
+      .map((c) => [c.cellIdx, c.rowSpan === 1 ? by.get(c.row)!.to : (now.get(c.cellIdx) ?? t.stored(c.cellIdx).height) + growth(by, c.row, c.rowSpan)] as const);
+    changed = store(t, new Map(to), now) || changed;
+  }
+  return changed;
+}
+
+type TrackChanges = ReadonlyMap<number, { from: number; to: number }>;
+const touched = (by: TrackChanges, at: number, span: number) => Array.from({ length: span }, (_, i) => at + i).some((i) => by.has(i));
+const growth = (by: TrackChanges, at: number, span: number) =>
+  Array.from({ length: span }, (_, i) => by.get(at + i)).reduce((a, x) => a + (x ? x.to - x.from : 0), 0);
+
+/** The columns (rows) that change so that each chosen cell is `size` wide (high). */
+function trackChanges(cells: readonly CellPlace[], chosen: ReadonlySet<number>, now: readonly number[], size: number, horizontal: boolean): TrackChanges {
+  const by = new Map<number, { from: number; to: number }>();
+  const own = cells.filter((c) => chosen.has(c.cellIdx)).map((c) => (horizontal ? { at: c.col, span: c.colSpan } : { at: c.row, span: c.rowSpan }));
+  for (const { at, span } of own.sort((a, b) => a.span - b.span)) {
+    const all = Array.from({ length: span }, (_, i) => at + i);
+    const last = all.filter((i) => !by.has(i)).at(-1);
+    if (last === undefined) continue;
+    const others = all.filter((i) => i !== last).reduce((a, i) => a + (by.get(i)?.to ?? now[i] ?? 0), 0);
+    by.set(last, { from: now[last] ?? 0, to: Math.max(MIN_CELL, Math.round(size - others)) });
+  }
+  return by;
+}

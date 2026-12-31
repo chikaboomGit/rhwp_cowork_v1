@@ -68,7 +68,7 @@ import {
   type ParaLook, type PathStep, type TableLook,
 } from './table-clip.ts';
 import {
-  columnLineCells, drawnHeights, equalCells, equalRefusal, moveRightEdge, moveRowBorder, scaleTable, tableSize,
+  columnLineCells, drawnHeights, equalCells, equalRefusal, moveRightEdge, moveRowBorder, scaleTable, setCellSize, tableSize,
   type Axis, type CellBox, type CellPlace, type CellSizeUpdate, type DividedTable, type SizedTable,
 } from './table-size.ts';
 
@@ -3305,6 +3305,8 @@ export interface BorderTab {
   refresh(lines: BlockLines): void;
 }
 
+const tableChanged = (what: string) => `다른 사람이 표를 바꾸어 ${what}을 적용하지 못했습니다. 다시 해 주세요.`;
+
 /** Several commands of one table as one: one entry in the history, one undo step. */
 class TableBorderCommand implements EditCommand {
   readonly type = 'setCellBorderFill'; // gates.ts REGION_COMMANDS
@@ -3324,7 +3326,7 @@ class TableBorderCommand implements EditCommand {
   execute(wasm: WasmBridge): DocumentPosition {
     this.done = [];
     if (!this.current()) {
-      toast('다른 사람이 표를 바꾸어 테두리/배경을 적용하지 못했습니다. 다시 해 주세요.');
+      toast(tableChanged('테두리/배경'));
       return { ...this.caret };
     }
     try {
@@ -3423,6 +3425,28 @@ function sizedPlaces(wasm: Any, at: TableAt): CellPlace[] {
   });
 }
 
+/** The cells a dialog is about: those of the block (without cells left out with Ctrl+click), else the caret's cell. */
+function chosenCells(cells: readonly CellPlace[], cellIdx: number, range: CellRange | null, picked: Any): BorderBlock {
+  const one = cells.find((c) => c.cellIdx === cellIdx)!;
+  const own = range ?? { startRow: one.row, startCol: one.col, endRow: one.row + one.rowSpan - 1, endCol: one.col + one.colSpan - 1 };
+  const inside = picked?.cellIndices?.length ? (picked.cellIndices as number[])
+    : cells.filter((c) => c.row <= own.endRow && c.row + c.rowSpan > own.startRow && c.col <= own.endCol && c.col + c.colSpan > own.startCol).map((c) => c.cellIdx);
+  return { cells: new Set(inside), range: own };
+}
+
+/** Whether the cells of the table are still where they were (a dialog was open, or a lock had to be waited for). */
+function unchangedCells(at: TableAt, cells: readonly CellPlace[]): () => boolean {
+  const places = (l: readonly CellPlace[]) => l.map((c) => `${c.row},${c.col},${c.rowSpan},${c.colSpan}`).join(' ');
+  const was = places(cells);
+  return () => {
+    try {
+      return places(sizedPlaces(studio!.wasm, at)) === was;
+    } catch {
+      return false;
+    }
+  };
+}
+
 const FILL_KEYS = ['fillType', 'fillColor', 'patternColor', 'patternType'] as const;
 const DIAGONAL_KEYS = ['diagonalLine', 'diagonalSlash', 'diagonalBackSlash', 'diagonalWidth', 'diagonalColor', 'centerLine'] as const;
 
@@ -3459,11 +3483,7 @@ export function installCellBorderDialog(build: (parts: BorderTabParts) => Border
           const [rows, cols] = [Math.max(...t.cells.map((c) => c.row + c.rowSpan)), Math.max(...t.cells.map((c) => c.col + c.colSpan))];
           return { cells: new Set(t.cells.map((c) => c.cellIdx)), range: { startRow: 0, startCol: 0, endRow: rows - 1, endCol: cols - 1 } };
         }
-        const one = t.cells.find((c) => c.cellIdx === this.cellIdx)!;
-        const own = range ?? { startRow: one.row, startCol: one.col, endRow: one.row + one.rowSpan - 1, endCol: one.col + one.colSpan - 1 };
-        const inside = picked?.cellIndices?.length ? (picked.cellIndices as number[])
-          : t.cells.filter((c) => c.row <= own.endRow && c.row + c.rowSpan > own.startRow && c.col <= own.endCol && c.col + c.colSpan > own.startCol).map((c) => c.cellIdx);
-        return { cells: new Set(inside), range: own };
+        return chosenCells(t.cells, this.cellIdx, range, picked);
       };
       const lines = () => {
         const all = blockLines(table, block(table));
@@ -3523,16 +3543,7 @@ export function installCellBorderDialog(build: (parts: BorderTabParts) => Border
       if (own.used.has(tab)) for (const k of keys) if (made.props[k] !== undefined) look[k] = made.props[k];
     }
     const ref = this.tableCtx as TableRef;
-    const places = (t: { cells: readonly CellPlace[] }) => t.cells.map((c) => `${c.row},${c.col},${c.rowSpan},${c.colSpan}`).join(' ');
-    const was = places(own.table);
-    const at = tableAt(ref.sec, ref.ppi, ref.ci, ref.cellPath);
-    const current = () => {
-      try {
-        return places({ cells: sizedPlaces(studio!.wasm, at) }) === was;
-      } catch {
-        return false;
-      }
-    };
+    const current = unchangedCells(tableAt(ref.sec, ref.ppi, ref.ci, ref.cellPath), own.table.cells);
     const table = current() ? borderTable(ref) : own.table;
     const parts = borderEdits(ref, table, own.block(table), own.tab.chosen(), look, made.target.kind === 'zone', caret);
     if (!parts.length) return true;
@@ -3545,6 +3556,183 @@ export function installCellBorderDialog(build: (parts: BorderTabParts) => Border
       console.warn('[cowork] 셀 테두리/배경', err);
       return false;
     }
+  };
+}
+
+const PADDINGS = { paddingLeft: 'left', paddingRight: 'right', paddingTop: 'top', paddingBottom: 'bottom' } as const;
+
+/**
+ * 표/셀 속성 (P) for all cells of the block, as in Hangul (user report 2026-12-31): rhwp changed the caret's cell only. Its
+ * [확인] also sends everything the dialog shows, which would give all of them the margins, alignment and field name of
+ * the first, so only what was changed is applied; where the cells differ the dialog shows nothing. 셀 크기 goes to whole
+ * rows and columns (setCellSize). The values are rhwp's own (its [확인] with stand-ins for what it writes to). Uses the
+ * dialog's private members by name (tableCtx, cellIdx, mode, wasm, services, eventBus, cellProps, panels, the cell…
+ * fields): re-check on rhwp upgrades. With a selected table (mode 'table') the dialog stays rhwp's.
+ */
+export function installCellPropsDialog(): void {
+  const P = TableCellPropsDialog.prototype as Any;
+  /** One setting of the 셀 tab: what it says now (null: nothing), and showing that the cells differ. */
+  interface Field {
+    says(): string | null;
+    blank(): void;
+  }
+  interface Own {
+    at: TableAt;
+    current: () => boolean;
+    cells: ReadonlySet<number>;
+    fields: Record<string, Field>;
+    shown: Record<string, string | null>;
+    /** The table's settings as [확인] would send them with nothing changed. */
+    table: Any;
+  }
+  const dialogs = new WeakMap<object, Own>();
+  const origConfirm = P.onConfirm;
+  /** What rhwp's [확인] would write. */
+  const written = (d: Any): { cell: Any; table: Any } => {
+    const out = { cell: {} as Any, table: {} as Any };
+    const { wasm, services, eventBus } = d;
+    const cell = (...a: unknown[]) => (out.cell = a.at(-1));
+    const table = (...a: unknown[]) => (out.table = a.at(-1));
+    Object.assign(d, {
+      wasm: { setCellProperties: cell, setCellPropertiesByPath: cell, setTableProperties: table, setTablePropertiesByPath: table },
+      services: undefined,
+      eventBus: { emit: () => undefined },
+    });
+    try {
+      origConfirm.call(d);
+    } finally {
+      Object.assign(d, { wasm, services, eventBus });
+    }
+    return out;
+  };
+  const fieldsOf = (d: Any): Record<string, Field> => {
+    const check = (el: HTMLInputElement): Field => ({
+      says: () => (el.disabled || el.indeterminate ? null : String(el.checked)),
+      blank: () => {
+        el.checked = false;
+        el.indeterminate = true;
+      },
+    });
+    const box = (el: HTMLInputElement, on?: HTMLInputElement): Field => ({
+      says: () => (on && !on.checked ? null : el.value.trim() || null),
+      blank: () => (el.value = ''),
+    });
+    const buttons = (list: HTMLButtonElement[]): Field => ({
+      says: () => {
+        const i = list.findIndex((b) => b.classList.contains('active'));
+        return i < 0 ? null : String(i);
+      },
+      blank: () => list.forEach((b) => b.classList.remove('active')),
+    });
+    const name = d.cellFieldNameInput as HTMLInputElement;
+    return {
+      width: box(d.cellWidthInput, d.cellApplySizeCheck),
+      height: box(d.cellHeightInput, d.cellApplySizeCheck),
+      applyInnerMargin: check(d.cellPaddingCheck),
+      ...Object.fromEntries(Object.entries(PADDINGS).map(([k, side]) => [k, box(d.cellPaddingInputs[side], d.cellPaddingCheck)])),
+      verticalAlign: buttons(d.cellVAlignBtns),
+      textDirection: buttons(d.cellTextDirBtns),
+      lineWrap: check(d.cellSingleLineCheck),
+      isHeader: check(d.cellHeaderCheck),
+      cellProtect: check(d.cellProtectCheck),
+      fieldName: {
+        says: () => name.value,
+        blank: () => {
+          name.value = '';
+          name.placeholder = '칸마다 다름';
+        },
+      },
+      editableInForm: check(d.cellEditableCheck),
+    };
+  };
+  const origShow = P.show;
+  P.show = function (this: Any) {
+    origShow.call(this);
+    if (this.mode !== 'cell') return;
+    try {
+      const ref = this.tableCtx as TableRef;
+      const wasm = this.wasm as Any;
+      const at = tableAt(ref.sec, ref.ppi, ref.ci, ref.cellPath);
+      const places = sizedPlaces(wasm, at);
+      const c = (studio!.ih as Any).cursor;
+      const picked = c.isInCellSelectionMode() ? c.getResolvedCellSelection?.() : null;
+      const { cells } = chosenCells(places, this.cellIdx, picked?.range ?? null, picked);
+      const fields = fieldsOf(this);
+      // as high as the rows are drawn: a row is often stored lower than its text
+      const high = sizedTable(wasm, at).drawn();
+      const mm = (hu: number) => ((Number(hu) * 25.4) / 7200).toFixed(1);
+      const say = (p: Any, cellIdx: number, key: string): string =>
+        key === 'height' ? mm(high.get(cellIdx) ?? p.height) : key === 'width' || key in PADDINGS ? mm(p[key]) : key === 'lineWrap' ? String(p.lineWrap === 1) : String(p[key] ?? '');
+      const all = [...cells].map((i) => ({ i, p: wasm.getCellPropertiesByPath(at.sec, at.ppi, JSON.stringify(at.path), i) as Any }));
+      const first = all.find(({ i }) => i === this.cellIdx) ?? all[0]!;
+      const differ = Object.keys(fields).filter((k) => all.some(({ i, p }) => say(p, i, k) !== say(first.p, first.i, k)));
+      const own: Own = { at, current: unchangedCells(at, places), cells, fields, shown: {}, table: written(this).table };
+      (this.cellHeightInput as HTMLInputElement).value = say(first.p, first.i, 'height');
+      for (const k of differ) fields[k]!.blank();
+      if (cells.size > 1) {
+        const note = document.createElement('div');
+        note.className = 'rc-cp-note';
+        note.textContent = `잡은 칸 ${cells.size}개에 바꾼 항목만 적용합니다.${differ.length ? ' 비어 있는 항목은 칸마다 값이 다릅니다.' : ''}`;
+        (this.panels as HTMLElement[]).find((x) => x.dataset.tab === 'cell')?.firstElementChild?.prepend(note);
+      }
+      // the boxes behind a check mark that is off say nothing yet: what they hold is what they show
+      for (const [k, f] of Object.entries(fields)) own.shown[k] = f.says();
+      for (const k of ['width', 'height'] as const) own.shown[k] = (this[k === 'width' ? 'cellWidthInput' : 'cellHeightInput'] as HTMLInputElement).value || null;
+      for (const [k, side] of Object.entries(PADDINGS)) own.shown[k] = (this.cellPaddingInputs[side] as HTMLInputElement).value || null;
+      dialogs.set(this, own);
+    } catch (e) {
+      console.warn('[cowork] 표/셀 속성', e);
+      this.populateFields(); // as rhwp shows it: the caret's cell alone
+    }
+  };
+  P.onConfirm = function (this: Any): unknown {
+    const own = dialogs.get(this);
+    const ih = studio?.ih as Any;
+    if (!own || !ih) return origConfirm.call(this);
+    const { cell, table } = written(this);
+    const changed = Object.entries(own.fields).filter(([k, f]) => {
+      const now = f.says();
+      return now !== null && now !== own.shown[k];
+    });
+    const size: { width?: number; height?: number } = {};
+    const look: Any = {};
+    for (const [k, f] of changed) {
+      if (k === 'width' || k === 'height') size[k] = cell[k];
+      else look[k] = k === 'lineWrap' ? (f.says() === 'true' ? 1 : 0) : cell[k];
+    }
+    const whole = Object.fromEntries(Object.entries(table as Any).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(own.table[k])));
+    const some = (o: object) => Object.keys(o).length > 0;
+    if (!some(look) && !some(size) && !some(whole)) return true;
+    const { at, cells } = own;
+    const desc = {
+      kind: 'snapshot',
+      operationType: 'objectProps',
+      operation: (wasm: Any) => {
+        if (!own.current()) {
+          toast(tableChanged('표/셀 속성'));
+          return null;
+        }
+        const nested = at.path.length > 1;
+        const ci = at.path[0]!.controlIndex;
+        if (some(look)) {
+          wasm.runInBatch(() => {
+            for (const i of cells) {
+              if (nested) wasm.setCellPropertiesByPath(at.sec, at.ppi, at.path, i, look);
+              else wasm.setCellProperties(at.sec, at.ppi, ci, i, look);
+            }
+          });
+        }
+        if (some(size)) setCellSize(sizedTable(wasm, at), cells, size);
+        if (some(whole)) {
+          if (nested) wasm.setTablePropertiesByPath(at.sec, at.ppi, at.path, whole);
+          else wasm.setTableProperties(at.sec, at.ppi, ci, whole);
+        }
+        return ih.getCursorPosition();
+      },
+    } as unknown as OperationDescriptor;
+    operationTables.set(desc, regionOfTable(at.sec, at.ppi, (this.tableCtx as TableRef).ci, at.path));
+    ih.executeOperation(desc);
+    return true;
   };
 }
 

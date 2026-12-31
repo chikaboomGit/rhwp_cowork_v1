@@ -78,7 +78,7 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   text can be typed, digits on a list or radio button go to its number field, and a dialog that opens takes the focus
   (`installDialogFocus`; 문자표 keeps it in the document on purpose); Tab goes round its fields and buttons (rhwp dropped it on a button). Line spacing in points is pt x 200 in the document
   (`LINE_SPACING_RAW_PER_PT`; rhwp's 문단 모양 wrote x 100), Alt+Shift+Z / A step it by 1 pt, percentages by 10 %.
-- Tables (user reports 2026-12-30/31, docs/rhwp-internals.md 12-7 to 12-9, 12-11): sizes by the mouse (lines between cells, the eight
+- Tables (user reports 2026-12-30/31, docs/rhwp-internals.md 12-7 to 12-9, 12-11, 12-12): sizes by the mouse (lines between cells, the eight
   handles of a selected table, a press on any outer edge selects it) are worked out from what is drawn, not from what the
   cells store (`table-size.ts`); the operation names its table for the region lock (`operationTable`). Copied tables and
   cell blocks travel as Hangul's clipboard model plus our notes (`table-clip.ts`, `data-rhwp-model` / `data-rhwp-cells`
@@ -96,6 +96,9 @@ Unfinished work agreed in conversation (pending releases, plans waiting for inpu
   Hangul: outside and inside lines of the block apart, only pressed directions and used tabs are applied (rhwp gave every
   cell the lines, fill and diagonals of the first). Lines of a zone hide those of its cells, so a zone gives up a side that
   would hide a new line (`planLines`, `cell-borders.ts`). Several commands, one undo step (`TableBorderCommand`).
+  표/셀 속성 (P; user request 2026-12-31, `installCellPropsDialog`): rhwp's dialog, for all cells of the block and only the
+  items changed in it (a new item of its 셀 tab must be added to `fieldsOf`); 셀 크기 goes to whole rows and columns
+  (`setCellSize`), as in Hangul.
 - Presenter mode (0.9.5, user decisions 2026-12-22, `presenter.ts`): a button above the [공동편집] chip. Anyone takes the
   presenter role (`present`), pressing again or leaving ends it (`hub.setPresenter`); the presenter's screen centre goes out
   as a `ViewSpot` (page index + position in the page at zoom 1; `viewSpot`/`scrollForSpot` in the adapter), at most every
